@@ -1,0 +1,33 @@
+.movie { margin: 24px 0; overflow-wrap: anywhere }
+.movie-screen { position: relative; margin-top: 12px; background: #000; border-radius: 12px; overflow: hidden }
+.movie-surface { touch-action: manipulation; user-select: none }
+.movie video { width: 100%; max-height: 65vh; display: block; min-height: 180px; object-fit: contain }
+.movie-controls { display: flex; align-items: center; gap: 10px; padding: 12px; background: #151b1beF; transition: opacity .25s }
+.movie-controls input { margin: 0; padding: 0; width: 100px }
+.movie-controls input[aria-label="Seek movie"] { flex: 1; min-width: 60px }
+.movie-controls span { white-space: nowrap; font-size: 13px }
+.movie-controls button { font-size: 13px; padding: 10px }
+.movie-controls select { width: auto; margin: 0; padding: 8px }
+.member-control select { max-width: 150px; margin: 0 }
+.playing.quiet .movie-controls { opacity: 0; pointer-events: none }
+.movie-overlay { display: none }
+
+/* Native fullscreen uses the same watch-room surface as browser fullscreen.
+   The fixed container leaves room for future overlays without document scroll. */
+html.native-fullscreen:has(.movie), html:fullscreen:has(.movie) { overflow: hidden; background: #000 }
+html.native-fullscreen:has(.movie) #root, html:fullscreen:has(.movie) #root { width: 100%; max-width: none; margin: 0 }
+html.native-fullscreen:has(.movie) #root > header, html:fullscreen:has(.movie) #root > header,
+html.native-fullscreen .room:has(.movie) > :not(.movie), html:fullscreen .room:has(.movie) > :not(.movie) { display: none }
+.movie:fullscreen, html.native-fullscreen .movie, html:fullscreen .movie {
+  position: fixed; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; background: #000; z-index: 100; overflow: hidden;
+}
+.movie:fullscreen > :not(.movie-screen), html.native-fullscreen .movie > :not(.movie-screen), html:fullscreen .movie > :not(.movie-screen) { display: none }
+.movie:fullscreen .movie-screen, html.native-fullscreen .movie-screen, html:fullscreen .movie-screen { width: 100%; height: 100%; margin: 0; border-radius: 0 }
+.movie:fullscreen .movie-surface, html.native-fullscreen .movie-surface, html:fullscreen .movie-surface { width: 100%; height: 100% }
+.movie:fullscreen video, html.native-fullscreen .movie video, html:fullscreen .movie video { width: 100%; height: 100%; max-height: none; min-height: 0; object-fit: contain }
+.movie:fullscreen .movie-controls, html.native-fullscreen .movie-controls, html:fullscreen .movie-controls {
+  position: absolute; bottom: 0; left: 0; right: 0; padding: 16px; background: linear-gradient(transparent, #000c); z-index: 2;
+}
+.movie:fullscreen .quiet .movie-controls, html.native-fullscreen .quiet .movie-controls, html:fullscreen .quiet .movie-controls { opacity: 0; pointer-events: none }
+.movie:fullscreen .movie-overlay, html.native-fullscreen .movie-overlay, html:fullscreen .movie-overlay { display: block; position: absolute; top: 16px; left: 16px; z-index: 1; color: white; pointer-events: none }
+@media(max-width: 650px) { .movie-controls { flex-wrap: wrap } .movie-controls input[aria-label="Seek movie"] { flex-basis: 50% } }

@@ -1,0 +1,142 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { newerSnapshot, type Playback } from './Sync'
+
+export type Device = { connection: string; platform: string; browser?: string; verifiedLocal?: boolean }
+export type Member = { id: string; name: string; host: boolean; online: boolean; device?: Device }
+export type RoomNotification = { id: number; kind: string; name?: string; at: number }
+export type Session = { host: true; addresses: string[] } | { host: false; token: string; remote?: boolean }
+export type View = {
+  notifications?: RoomNotification[]
+  playback?: Playback
+  serverTime?: number
+  control?: { allowed: boolean; everyone: boolean; overrides?: Record<string, boolean> }
+  movie?: { id: string; name: string; size: number; type: string }
+  status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
+  self?: string
+  code?: string
+  approval?: boolean
+  members?: Member[]
+  waiting?: Member[]
+}
+
+export type PlaybackCommand =
+  | { action: 'play' | 'pause' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
+  | { action: 'control-all'; allowed: boolean }
+  | { action: 'control-member'; id: string; allowed: boolean | null }
+  | { action: 'playback-error' }
+
+export type SeekAck = { id: string; accepted: boolean; revision: number }
+
+export const local = ['localhost', '127.0.0.1'].includes(location.hostname)
+export const desktop = local && new URLSearchParams(location.search).has('desktop')
+
+const guestKey = 'vibesync.guest.v1'
+
+export function restoreGuest(): Session | undefined {
+  try {
+    const token = sessionStorage.getItem(guestKey)
+    if (token && /^[A-Za-z0-9_-]{43}$/.test(token)) return { host: false, token, remote: desktop && sessionStorage.getItem('vibesync.remote') === 'true' }
+    clearGuest()
+  } catch { /* The join screen explains blocked browser storage. */ }
+}
+
+export function saveGuest(token: string, remote = false) {
+  try {
+    sessionStorage.setItem(guestKey, token)
+    sessionStorage.setItem('vibesync.remote', String(remote))
+  } catch {
+    throw new Error('Allow site storage in this browser to join with refresh recovery.')
+  }
+}
+
+export function clearGuest() {
+  try { sessionStorage.removeItem(guestKey); sessionStorage.removeItem('vibesync.remote') } catch { /* Storage may have been disabled. */ }
+}
+
+export async function post<T = void>(route: string, body: object = {}): Promise<T> {
+  const res = await fetch('/api/' + route, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8000),
+  })
+  const data = res.status === 204 ? undefined : await res.json()
+  if (!res.ok) throw new Error(data?.error ?? 'Request failed.')
+  return data
+}
+
+export function message(error: unknown) {
+  if (error instanceof TypeError || error instanceof DOMException)
+    return 'Cannot reach the host. Check your Wi-Fi connection and try again.'
+  return error instanceof Error ? error.message : 'Something went wrong. Try again.'
+}
+
+// Only the opaque guest credential is retained in sessionStorage. Admission
+// and identity always come from the server, including after a page refresh.
+export function useLive(session: Session) {
+  const [view, setView] = useState<View>()
+  const [connected, setConnected] = useState(false)
+  const [clockOffset, setClockOffset] = useState(0)
+  const [seekAck, setSeekAck] = useState<SeekAck>()
+  const active = useRef<WebSocket | null>(null)
+  const latest = useRef<View | undefined>(undefined)
+  const sendPlayback = useCallback((command: PlaybackCommand) => {
+    if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
+    active.current.send(JSON.stringify(command))
+    return true
+  }, [])
+  useEffect(() => {
+    let stopped = false
+    let socket: WebSocket
+    let retry: number
+    let delay = 500
+    function connect() {
+      socket = new WebSocket('ws://' + location.host + (session.host || !session.remote ? '/api/live' : '/api/desktop/live'))
+      const current = socket
+      socket.onopen = () => socket.send(JSON.stringify(session.host ? { host: true } : { token: session.token }))
+      socket.onmessage = event => {
+        if (stopped || current !== socket) return
+        const message: View & { ack?: SeekAck } = JSON.parse(event.data)
+        if (message.ack) { setSeekAck(message.ack); return }
+        const next = message
+        if (!newerSnapshot(latest.current?.playback, next.playback)) return
+        latest.current = next
+        active.current = current
+        if (next.serverTime !== undefined) setClockOffset(next.serverTime - performance.now())
+        setView(next)
+        setConnected(true)
+        delay = 500
+        if (!['admitted', 'pending'].includes(next.status)) {
+          stopped = true
+          active.current = null
+          if (!session.host) clearGuest()
+        }
+      }
+      socket.onclose = () => {
+        if (current !== socket) return
+        active.current = null
+        if (stopped) return
+        setConnected(false)
+        retry = window.setTimeout(connect, delay)
+        delay = Math.min(5000, delay * 2)
+      }
+    }
+    connect()
+    // Release the old socket promptly on reload and support back/forward cache.
+    const pause = () => { clearTimeout(retry); active.current = null; socket.onclose = null; socket.close() }
+    const resume = (event: PageTransitionEvent) => { if (event.persisted && !stopped) connect() }
+    window.addEventListener('pagehide', pause)
+    window.addEventListener('pageshow', resume)
+    return () => {
+      stopped = true
+      active.current = null
+      latest.current = undefined
+      window.removeEventListener('pagehide', pause)
+      window.removeEventListener('pageshow', resume)
+      clearTimeout(retry)
+      socket.onmessage = socket.onopen = null
+      socket.close()
+    }
+  }, [session])
+  return { view, connected, clockOffset, sendPlayback, seekAck }
+}

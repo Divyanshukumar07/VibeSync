@@ -1,0 +1,274 @@
+// Package server adapts the room service to same-origin LAN browsers.
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+
+	"time"
+
+	"vibesync/internal/room"
+)
+
+const cookieName = "vs_owner"
+
+type api struct {
+	rooms           *room.Store
+	addresses       []string
+	limits          *limits
+	desktopVerified func(*http.Request) bool
+}
+
+func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...http.Handler) http.Handler {
+	a := api{rooms: rooms, addresses: addresses, limits: &limits{}}
+	if len(desktop) > 0 {
+		if verifier, ok := desktop[0].(interface{ VerifiedDesktop(*http.Request) bool }); ok {
+			a.desktopVerified = verifier.VerifiedDesktop
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/media-session", a.mediaSession)
+	mux.HandleFunc("GET /api/movie/{id}", a.movie)
+	mux.HandleFunc("POST /api/host", a.host)
+	mux.HandleFunc("POST /api/create", a.create)
+	mux.HandleFunc("POST /api/admin", a.admin)
+	mux.HandleFunc("POST /api/logs", func(w http.ResponseWriter, r *http.Request) {
+		if !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		respond(w, 200, map[string]string{"path": a.rooms.Logger.Path()})
+	})
+	mux.HandleFunc("POST /api/join", a.join)
+	mux.HandleFunc("POST /api/leave", a.leave)
+	mux.HandleFunc("GET /api/live", a.live)
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, 200, map[string]string{"service": "VibeSync", "status": "ok"})
+	})
+	mux.HandleFunc("GET /api/probe", a.probe)
+	if len(desktop) > 0 {
+		mux.Handle("/api/desktop/", desktop[0])
+	}
+	mux.Handle("/api/", http.NotFoundHandler())
+	mux.Handle("/", web)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if !localRequest(r) || (r.Method == "POST" && !sameOrigin(r)) ||
+			((r.URL.Path == "/api/live" || r.URL.Path == "/api/probe") && !sameOrigin(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			category, maximum := "api", 120
+			if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
+				category, maximum = "entry", 20
+			}
+			if !a.limits.allow(endpoint(r.RemoteAddr), category, maximum, time.Now()) {
+				w.Header().Set("Retry-After", "60")
+				fail(w, 429, errors.New("Too many requests. Wait a minute and try again."))
+				return
+			}
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; connect-src 'self' ws://"+r.Host+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func endpoint(addr string) netip.Addr {
+	ap, _ := netip.ParseAddrPort(addr)
+	return ap.Addr().Unmap()
+}
+
+// Validate both the TCP endpoints and Host. Never trust forwarding headers.
+// Requiring the actual interface address also blocks arbitrary DNS aliases.
+func localRequest(r *http.Request) bool {
+	local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok {
+		return false
+	}
+	dest, err := netip.ParseAddrPort(local.String())
+	if err != nil {
+		return false
+	}
+	ip := dest.Addr().Unmap()
+	remote := endpoint(r.RemoteAddr)
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil || port != strconv.Itoa(int(dest.Port())) {
+		return false
+	}
+	if ip.IsLoopback() {
+		return remote.IsLoopback() && (host == "localhost" || host == ip.String())
+	}
+	return ip.Is4() && (ip.IsPrivate() || ip.IsLinkLocalUnicast()) && host == ip.String() &&
+		(remote.IsPrivate() || remote.IsLinkLocalUnicast())
+}
+
+func sameOrigin(r *http.Request) bool {
+	origins := r.Header.Values("Origin")
+	return len(origins) == 1 && origins[0] == "http://"+r.Host
+}
+
+func isLocalHost(r *http.Request) bool {
+	host, _, _ := net.SplitHostPort(r.Host)
+	return endpoint(r.RemoteAddr).IsLoopback() && (host == "localhost" || host == "127.0.0.1")
+}
+
+func owner(r *http.Request) string {
+	if c, err := r.Cookie(cookieName); err == nil && isLocalHost(r) {
+		return c.Value
+	}
+	return ""
+}
+
+func setOwner(w http.ResponseWriter, token string) {
+	c := http.Cookie{Name: cookieName, Value: token, Path: "/api", HttpOnly: true, SameSite: http.SameSiteStrictMode}
+	if token == "" {
+		c.MaxAge = -1
+	}
+	http.SetCookie(w, &c)
+}
+
+func respond(w http.ResponseWriter, code int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func fail(w http.ResponseWriter, code int, err error) {
+	respond(w, code, map[string]string{"error": err.Error()})
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+	d.DisallowUnknownFields()
+	if r.Header.Get("Content-Type") != "application/json" || d.Decode(v) != nil || d.Decode(new(any)) != io.EOF {
+		fail(w, 400, errors.New("Invalid request."))
+		return false
+	}
+	return true
+}
+
+func (a api) host(w http.ResponseWriter, r *http.Request) {
+	if !isLocalHost(r) {
+		fail(w, 403, room.ErrDenied)
+		return
+	}
+	active := a.rooms.IsOwner(owner(r))
+	info := map[string]any{"active": active}
+	if active {
+		info["addresses"] = a.addresses
+	}
+	respond(w, 200, info)
+}
+
+func (a api) create(w http.ResponseWriter, r *http.Request) {
+	if !isLocalHost(r) {
+		fail(w, 403, room.ErrDenied)
+		return
+	}
+	var body struct {
+		Name     string
+		Approval *bool
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.Approval == nil {
+		fail(w, 400, room.ErrAction)
+		return
+	}
+	token, err := a.rooms.Create(body.Name, *body.Approval)
+	if err != nil {
+		fail(w, 400, err)
+		return
+	}
+	setOwner(w, token)
+	respond(w, 201, map[string]any{"addresses": a.addresses})
+}
+
+func (a api) join(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Code, Name string }
+	if !decode(w, r, &body) {
+		return
+	}
+	token, err := a.rooms.Join(body.Code, body.Name)
+	if err != nil {
+		fail(w, 400, err)
+		return
+	}
+	respond(w, 201, map[string]string{"token": token})
+}
+
+func (a api) leave(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Token string }
+	if !decode(w, r, &body) {
+		return
+	}
+	if err := a.rooms.Leave(body.Token); err != nil {
+		fail(w, 403, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a api) admin(w http.ResponseWriter, r *http.Request) {
+	var c room.Command
+	if !decode(w, r, &c) {
+		return
+	}
+	if err := a.rooms.Admin(owner(r), c); err != nil {
+		if err == room.ErrDenied {
+			fail(w, 403, err)
+		} else {
+			fail(w, 400, err)
+		}
+		return
+	}
+	if c.Action == "end" {
+		setOwner(w, "")
+	}
+	w.WriteHeader(204)
+}
+
+// Offer active private IPv4 links, preferring Wi-Fi over virtual adapters.
+// Multiple eligible networks remain selectable by the host.
+func Addresses(port int) []string {
+	var wifi, other []string
+	interfaces, _ := net.Interfaces()
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			prefix, err := netip.ParsePrefix(a.String())
+			if err != nil {
+				continue
+			}
+			ip := prefix.Addr()
+			if !ip.Is4() || !ip.IsPrivate() {
+				continue
+			}
+			link := "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(port))
+			name := strings.ToLower(iface.Name)
+			if strings.Contains(name, "wi-fi") || strings.Contains(name, "wlan") {
+				wifi = append(wifi, link)
+			} else {
+				other = append(other, link)
+			}
+		}
+	}
+	return append(wifi, other...)
+}
+
+func HTTPServer(port int, h http.Handler) *http.Server {
+	return &http.Server{Addr: ":" + strconv.Itoa(port), Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+}

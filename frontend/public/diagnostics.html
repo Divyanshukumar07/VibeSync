@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VibeSync connection check</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/diagnostics.css">
+  <script src="/diagnostics.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Connection check</h1>
+    <p>This checks only the VibeSync address you opened. It does not join a room or request camera or microphone access.</p>
+    <ul id="results" aria-live="polite"></ul>
+    <button id="retry">Check again</button>
+    <p>If a check fails, confirm the host server is running, both devices share a network, and the private network firewall permits VibeSync. Hotspot client isolation can block guests.</p>
+    <p>Opening this page on the host cannot prove another device can connect. Open this address on your guest device to check its connection.</p>
+    <a href="/">Back to VibeSync</a>
+  </main>
+</body>
+</html>

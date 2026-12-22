@@ -1,0 +1,366 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"vibesync/internal/discovery"
+	"vibesync/internal/room"
+)
+
+// Desktop owns only this app's guest connection. The remote room service remains
+// the sole authority for admission, identity and permissions.
+type Desktop struct {
+	picker            sync.Mutex
+	mu                sync.Mutex
+	bootstrap, secret string
+	target, token     string
+	client            *http.Client
+	fullscreen        func()
+	isFullscreen      func() bool
+	exitFullscreen    func()
+	openMovie         func(string) error
+	openLogs          func(string) error
+	slots             chan struct{}
+}
+
+func randomSecret() string {
+	var b [32]byte
+	rand.Read(b[:])
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+func newDesktop() *Desktop {
+	return &Desktop{bootstrap: randomSecret(), secret: randomSecret(), slots: make(chan struct{}, 16), client: &http.Client{
+		Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: 4 * time.Second},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Host redirects are not allowed.") },
+	}}
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func problem(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+func loopback(r *http.Request) bool {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	host, _, e := net.SplitHostPort(r.Host)
+	return err == nil && e == nil && peer.Addr().IsLoopback() && (host == "localhost" || host == "127.0.0.1")
+}
+func (d *Desktop) allowed(r *http.Request) bool {
+	c, err := r.Cookie("vs_desktop")
+	return loopback(r) && err == nil && c.Value == d.secret && len(r.Header.Values("Origin")) == 1 && r.Header.Get("Origin") == "http://"+r.Host
+}
+
+func (d *Desktop) VerifiedDesktop(r *http.Request) bool { return d.allowed(r) }
+
+func (d *Desktop) web(assets http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/desktop/start/") {
+			d.mu.Lock()
+			ok := r.Method == "GET" && loopback(r) && d.bootstrap != "" && strings.TrimPrefix(r.URL.Path, "/desktop/start/") == d.bootstrap
+			if ok {
+				d.bootstrap = ""
+			}
+			d.mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "vs_desktop", Value: d.secret, Path: "/api", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			http.Redirect(w, r, "/?desktop=1", http.StatusSeeOther)
+			return
+		}
+		assets.ServeHTTP(w, r)
+	})
+}
+
+func address(input string) (string, error) {
+	input = strings.TrimSpace(input)
+	if !strings.Contains(input, "://") {
+		input = "http://" + input
+	}
+	u, err := url.Parse(input)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" ||
+		(u.Path != "" && u.Path != "/") {
+		return "", errors.New("Enter a LAN IPv4 address and port, such as 192.168.1.5:8787.")
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil || !ip.Is4() || (!ip.IsPrivate() && !ip.IsLinkLocalUnicast()) {
+		return "", errors.New("Use the host's private LAN IPv4 address. Public addresses and hostnames are not supported.")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "8787"
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", errors.New("Invalid LAN port.")
+	}
+	return net.JoinHostPort(ip.String(), port), nil
+}
+
+func (d *Desktop) remote(ctx context.Context, target, route string, body any) (int, []byte, error) {
+	payload, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+target+"/api/"+route, bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Origin", "http://"+target)
+	req.Header.Set("Content-Type", "application/json")
+	// Never forward desktop/owner cookies, browser headers or proxy credentials.
+	res, err := d.client.Do(req)
+	if err != nil {
+		return 0, nil, errors.New("Cannot reach that room. Check the LAN address, port and host firewall.")
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+	if err != nil || len(data) > 4096 || !json.Valid(data) && res.StatusCode != 204 {
+		return 0, nil, errors.New("Invalid room response.")
+	}
+	return res.StatusCode, data, nil
+}
+
+func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/desktop/movie/") && (r.Method == "GET" || r.Method == "HEAD") {
+		d.movie(w, r)
+		return
+	}
+	if !d.allowed(r) {
+		problem(w, 403, "Desktop session unavailable.")
+		return
+	}
+	route := strings.TrimPrefix(r.URL.Path, "/api/desktop/")
+	if route == "open-logs" && r.Method == "POST" {
+		c, e := r.Cookie("vs_owner")
+		if e != nil || d.openLogs == nil {
+			problem(w, 403, "Host session required.")
+			return
+		}
+		if e = d.openLogs(c.Value); e != nil {
+			problem(w, 403, e.Error())
+			return
+		}
+		w.WriteHeader(204)
+		return
+	}
+	if route == "open" && r.Method == "POST" {
+		c, e := r.Cookie("vs_owner")
+		if e != nil || d.openMovie == nil {
+			problem(w, 403, "Host session required.")
+			return
+		}
+		if !d.picker.TryLock() {
+			problem(w, 409, "A movie picker is already open.")
+			return
+		}
+		defer d.picker.Unlock()
+		// The user may spend minutes browsing. Only this authenticated native
+		// dialog request suspends the ordinary API response deadline.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		if e = d.openMovie(c.Value); e != nil {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
+			problem(w, 400, e.Error())
+			return
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
+		w.WriteHeader(204)
+		return
+	}
+	if route == "live" && r.Method == "GET" {
+		d.live(w, r)
+		return
+	}
+	if r.Method != "POST" {
+		http.NotFound(w, r)
+		return
+	}
+	var body struct{ Name, Code, Address, Token string }
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF {
+		problem(w, 400, "Invalid request.")
+		return
+	}
+	if route == "fullscreen" {
+		if d.fullscreen != nil {
+			d.fullscreen()
+		}
+		w.WriteHeader(204)
+		return
+	}
+	if route == "fullscreen-state" {
+		writeJSON(w, http.StatusOK, map[string]bool{"fullscreen": d.isFullscreen != nil && d.isFullscreen()})
+		return
+	}
+	if route == "fullscreen-exit" {
+		if d.exitFullscreen != nil {
+			d.exitFullscreen()
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// Serialize joins so two requests cannot overwrite the active target.
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch route {
+	case "join":
+		if d.token != "" {
+			problem(w, 409, "Leave the current room before joining another.")
+			return
+		}
+		target := body.Address
+		var err error
+		body.Code = strings.ToUpper(strings.TrimSpace(body.Code))
+		if target == "" {
+			target, err = discovery.Find(r.Context(), body.Code)
+		} else {
+			target, err = address(target)
+		}
+		if err != nil {
+			problem(w, 400, err.Error())
+			return
+		}
+		status, data, err := d.remote(r.Context(), target, "join", map[string]string{"name": body.Name, "code": body.Code})
+		if err != nil {
+			problem(w, 502, err.Error())
+			return
+		}
+		if status != 201 {
+			problem(w, status, "Host declined the join. Check the room code and name, or wait before retrying.")
+			return
+		}
+		var reply struct{ Token string }
+		decodeErr := json.Unmarshal(data, &reply)
+		secretBytes, tokenErr := base64.RawURLEncoding.DecodeString(reply.Token)
+		if decodeErr != nil || tokenErr != nil || len(secretBytes) != 32 || len(reply.Token) != 43 {
+			problem(w, 502, "Invalid room response.")
+			return
+		}
+		d.target, d.token = target, reply.Token
+		writeJSON(w, 201, map[string]string{"token": d.token})
+	case "leave":
+		if d.token != "" {
+			_, _, _ = d.remote(r.Context(), d.target, "leave", map[string]string{"token": d.token})
+		}
+		d.target, d.token = "", ""
+		w.WriteHeader(204)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
+	select {
+	case d.slots <- struct{}{}:
+		defer func() { <-d.slots }()
+	default:
+		problem(w, 429, "Too many desktop connections.")
+		return
+	}
+	d.mu.Lock()
+	target, token := d.target, d.token
+	d.mu.Unlock()
+	up := websocket.Upgrader{CheckOrigin: d.allowed, HandshakeTimeout: 5 * time.Second}
+	c, err := up.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	c.SetReadLimit(1024)
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var hello struct {
+		Token string
+		Host  bool
+	}
+	if c.ReadJSON(&hello) != nil || hello.Host || hello.Token != token || token == "" {
+		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = c.WriteJSON(map[string]string{"status": "expired"})
+		return
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 4 * time.Second, Proxy: nil}
+	upstream, res, err := dialer.DialContext(r.Context(), "ws://"+target+"/api/live", http.Header{"Origin": {"http://" + target}})
+	if res != nil && res.Body != nil {
+		res.Body.Close()
+	}
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	upstream.SetReadLimit(64 * 1024)
+	upstream.SetPingHandler(func(data string) error {
+		upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
+		return upstream.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(5*time.Second))
+	})
+	upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if upstream.WriteJSON(map[string]string{"token": token, "transport": "desktop"}) != nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.SetReadDeadline(time.Time{})
+		defer upstream.Close()
+		for {
+			var command room.PlaybackCommand
+			if c.ReadJSON(&command) != nil {
+				return
+			}
+			switch command.Action {
+			case "play", "pause", "seek", "skip", "playback-error":
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(command) != nil {
+					return
+				}
+			}
+		}
+	}()
+	// The upstream host's ping/pong heartbeat detects LAN failure. The read loop
+	// responds to pings; the upstream room authorizes every playback command.
+	for {
+		upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
+		kind, data, err := upstream.ReadMessage()
+		if err != nil {
+			return
+		}
+		var status struct{ Status string }
+		if kind != websocket.TextMessage || json.Unmarshal(data, &status) != nil {
+			return
+		}
+		terminal := status.Status == "expired" || status.Status == "ended" || status.Status == "rejected"
+		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if c.WriteMessage(kind, data) != nil {
+			return
+		}
+		if terminal {
+			d.mu.Lock()
+			if d.token == token {
+				d.token, d.target = "", ""
+			}
+			d.mu.Unlock()
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}

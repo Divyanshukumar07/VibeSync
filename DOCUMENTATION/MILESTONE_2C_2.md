@@ -1,0 +1,22 @@
+# Milestone 2C.2 — Notifications, devices and logs
+
+Room events are retained in a 40-entry RAM-only history and included in authenticated WebSocket snapshots. Pending requests and rejections are visible to the host. Admitted members receive public join, departure and presence events. Individual permission changes are visible to the affected participant and host. The floating panel is part of the movie fullscreen surface and uses the same host moderation endpoints. The unread badge stays visible independently of the controls. The optional chime synthesizes two gentle sine tones locally after a browser gesture unlocks audio. Mute lasts for that browser session. Chat has not been implemented in the existing project, so no chat button or unread chat state is fabricated. When chat is implemented, its unread counter must be independent of this system event history.
+
+The host roster displays connection and platform information. The local app cookie establishes a verified local Windows app connection. Remote desktop adapter connections report their transport through the authenticated guest WebSocket, and are explicitly labeled as unverified potential helper candidates. Browser and platform names are informational UA interpretations. Neither reported transport nor UA information grants helper privileges. Remote executable attestation requires a separate trust mechanism before helper authorization can be implemented.
+
+Existing standard Go logging was directed to stderr, while the console server also printed to stdout. The operational event file is `%LOCALAPPDATA%\VibeSync\logs\vibesync.log`. The native host has an Open Logs button and the console host displays the path. Both the path endpoint and native opener enforce the owner identity, with a separate desktop-cookie requirement for the latter. Records contain a timestamp with `+05:30 IST` and a fixed event name only. Room IDs, tokens, names, chat, movie paths and movie contents are excluded. The active file rotates at 1 MiB and retains three backups. Windows instances share a short-lived exclusive file handle during rotation. Unavailable storage is reported without preventing room operation. Logs record operational events, not reconstructible room state.
+
+## Verification
+
+- Focused Go tests passed for history and visibility, live WebSocket join events, playback protocol, device classification, log rotation/redaction/IST, and host/desktop authorization of the log opener. TypeScript, Vite, desktop release/test and console builds passed.
+- A native host, native viewer and Chromium browser viewer ran together. The host displayed the verified local device, reported remote native device and browser label. Guests did not receive the host-only device details.
+- Agent Desktop accessibility snapshots identified the notifications control, host log button and the expanded fullscreen panel with individual Accept/Reject controls. A new browser guest was accepted without pausing the movie or leaving fullscreen; another was rejected. Unread clearing, persistent indicator, permission change, departure, disconnected viewer and redacted IST log contents passed. The mute test synthesized zero tones while muted and two tones after unmuting. Actual audible sound and default operating-system log viewer launch were not verified. A harness context-creation error was corrected and the outstanding scenarios passed on the resumed run.
+- Physical devices and disconnected-internet operation remain unverified. All test VibeSync processes were closed.
+
+## File map
+
+Added `backend/internal/logs/{logs.go,lock_windows.go,lock_other.go,logs_test.go}`, `backend/internal/room/{events.go,events_test.go}`, `backend/internal/server/{device.go,device_test.go}`, `frontend/src/{Notifications.tsx,notifications.css}`, `scripts/notifications-test.cjs` and this report.
+
+Modified `backend/internal/room/{store.go,sync.go}`, `backend/internal/server/{http.go,live.go,http_test.go}`, `backend/desktop/{app.go,app_test.go,main.go}`, `backend/cmd/vibesync/main.go`, `frontend/src/{client.ts,main.tsx,MoviePlayer.tsx}` and `scripts/sync-test.cjs`. No additional dependencies or SRS changes.
+
+The native focused test uses `VIBESYNC_NOTIFICATION_TEST=1` with `node scripts/sync-test.cjs` and the existing Playwright/Chromium setup. Select the printed `.tools/movie.mp4` fixture. Results are recorded in `.tools/notifications-results.txt` and `.tools/notifications-resume-results.txt`.

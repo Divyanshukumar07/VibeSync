@@ -1,0 +1,222 @@
+// Package discovery locates a room on IPv4 LANs without a directory service.
+package discovery
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/ipv4"
+)
+
+const Port = 48787
+const protocol = "vibesync/1"
+
+var group = &net.UDPAddr{IP: net.IPv4(239, 255, 87, 87), Port: Port}
+var ErrNotFound = errors.New("Room discovery failed. Check the code, Wi-Fi and firewall, or enter the host's LAN address below.")
+
+type packet struct {
+	Protocol string `json:"protocol"`
+	Code     string `json:"code,omitempty"`
+	Nonce    string `json:"nonce"`
+	Port     int    `json:"port,omitempty"`
+	Instance string `json:"instance,omitempty"`
+}
+
+func validCode(code string) bool {
+	return len(code) == 8 && strings.Trim(code, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789") == ""
+}
+func private(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	return ok && a.Unmap().Is4() && (a.IsPrivate() || a.IsLinkLocalUnicast())
+}
+func interfaces() map[int]net.IP {
+	result := make(map[int]net.IP)
+	all, _ := net.Interfaces()
+	for _, i := range all {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagMulticast == 0 || i.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addresses, _ := i.Addrs()
+		for _, a := range addresses {
+			ip, _, err := net.ParseCIDR(a.String())
+			if err == nil && private(ip) {
+				result[i.Index] = ip.To4()
+				break
+			}
+		}
+	}
+	return result
+}
+
+// Start listens on each usable interface. A closed app owns no discovery socket.
+// No room is advertised until a query exactly matches its active code.
+func Start(port int, match func(string) bool) (func(), error) {
+	var identity [16]byte
+	rand.Read(identity[:])
+	instance := hex.EncodeToString(identity[:])
+	var sockets []*net.UDPConn
+	var wg sync.WaitGroup
+	for index := range interfaces() {
+		iface, err := net.InterfaceByIndex(index)
+		if err != nil {
+			continue
+		}
+		c, err := net.ListenMulticastUDP("udp4", iface, group)
+		if err != nil {
+			continue
+		}
+		// Go disables multicast loopback by default. Enable it explicitly so two
+		// VibeSync instances on the same Windows PC can discover each other.
+		if ipv4.NewPacketConn(c).SetMulticastLoopback(true) != nil {
+			c.Close()
+			continue
+		}
+		sockets = append(sockets, c)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buffer := make([]byte, 513)
+			var window time.Time
+			count := 0
+			for {
+				n, peer, err := c.ReadFromUDP(buffer)
+				if err != nil {
+					return
+				}
+				if n > 512 || !private(peer.IP) {
+					continue
+				}
+				now := time.Now()
+				if now.Sub(window) >= time.Second {
+					window = now
+					count = 0
+				}
+				if count >= 10 {
+					continue
+				}
+				count++
+				var query packet
+				if json.Unmarshal(buffer[:n], &query) != nil || query.Protocol != protocol ||
+					!validCode(query.Code) || len(query.Nonce) != 32 || query.Port != 0 || !match(query.Code) {
+					continue
+				}
+				if _, err := hex.DecodeString(query.Nonce); err != nil {
+					continue
+				}
+				reply, _ := json.Marshal(packet{Protocol: protocol, Nonce: query.Nonce, Port: port, Instance: instance})
+				c.SetWriteDeadline(time.Now().Add(time.Second))
+				_, _ = c.WriteToUDP(reply, peer)
+			}
+		}()
+	}
+	closeAll := func() {
+		for _, c := range sockets {
+			c.Close()
+		}
+		wg.Wait()
+	}
+	if len(sockets) == 0 {
+		return closeAll, errors.New("LAN discovery unavailable. Guests can use the manual LAN address.")
+	}
+	return closeAll, nil
+}
+
+func replyAddress(data []byte, peer *net.UDPAddr, nonce string) string {
+	var p packet
+	if !private(peer.IP) || json.Unmarshal(data, &p) != nil || p.Protocol != protocol ||
+		p.Nonce != nonce || p.Code != "" || p.Port < 1 || p.Port > 65535 || len(p.Instance) != 32 {
+		return ""
+	}
+	// Never trust an address or URL advertised in a datagram.
+	return net.JoinHostPort(peer.IP.String(), strconv.Itoa(p.Port))
+}
+
+func Find(ctx context.Context, code string) (string, error) {
+	if !validCode(code) {
+		return "", ErrNotFound
+	}
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	request := packet{Protocol: protocol, Code: code, Nonce: hex.EncodeToString(nonce[:])}
+	data, _ := json.Marshal(request)
+	ctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	found := make(map[string]string)
+	for index, ip := range interfaces() {
+		iface, err := net.InterfaceByIndex(index)
+		if err != nil {
+			continue
+		}
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+		if err != nil {
+			continue
+		}
+		p := ipv4.NewPacketConn(c)
+		if p.SetMulticastInterface(iface) != nil || p.SetMulticastTTL(1) != nil || p.SetMulticastLoopback(true) != nil {
+			c.Close()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer c.Close()
+			stop := context.AfterFunc(ctx, func() { c.Close() })
+			defer stop()
+			_, _ = c.WriteToUDP(data, group)
+			ticker := time.NewTicker(700 * time.Millisecond)
+			defer ticker.Stop()
+			// Three bounded queries tolerate packet loss without background polling.
+			go func() {
+				for i := 0; i < 2; i++ {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						_, _ = c.WriteToUDP(data, group)
+					}
+				}
+			}()
+			buf := make([]byte, 513)
+			for {
+				n, peer, err := c.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				if n > 512 {
+					continue
+				}
+				address := replyAddress(buf[:n], peer, request.Nonce)
+				if address != "" {
+					var reply packet
+					_ = json.Unmarshal(buf[:n], &reply)
+					mu.Lock()
+					if len(found) < 16 {
+						if found[reply.Instance] == "" {
+							found[reply.Instance] = address
+						}
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if len(found) > 1 {
+		return "", errors.New("More than one host answered for this code. Enter the intended host's LAN address.")
+	}
+	for _, address := range found {
+		return address, nil
+	}
+	return "", ErrNotFound
+}

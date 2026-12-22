@@ -1,0 +1,385 @@
+// Package room owns admission, identity and presence. Transports only see
+// per-session views, never the set of credentials.
+package room
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+	"vibesync/internal/logs"
+)
+
+const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const grace = 60 * time.Second
+
+var (
+	ErrName    = errors.New("Use a name of 1–32 characters without control characters.")
+	ErrBusy    = errors.New("A room is already running on this host.")
+	ErrCode    = errors.New("Room not found. Check the code and host address.")
+	ErrDenied  = errors.New("Session unavailable.")
+	ErrRequest = errors.New("This request is no longer waiting.")
+	ErrAction  = errors.New("Invalid host action.")
+)
+
+type Member struct {
+	Device *Device `json:"device,omitempty"`
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Host   bool    `json:"host"`
+	Online bool    `json:"online"`
+}
+
+type View struct {
+	Notifications []Notification `json:"notifications,omitempty"`
+	Playback      *Playback      `json:"playback,omitempty"`
+	Control       *Control       `json:"control,omitempty"`
+	Movie         *Movie         `json:"movie,omitempty"`
+	Status        string         `json:"status"`
+	Self          string         `json:"self,omitempty"`
+	Members       []Member       `json:"members,omitempty"`
+	// Host-only fields.
+	Code     string   `json:"code,omitempty"`
+	Approval bool     `json:"approval,omitempty"`
+	Waiting  []Member `json:"waiting,omitempty"`
+}
+
+type Command struct {
+	Action   string `json:"action"`
+	ID       string `json:"id"`
+	Approval *bool  `json:"approval"`
+}
+
+type participant struct {
+	everConnected bool
+	control       *bool
+	Member
+	token       string
+	status      string
+	connections int
+	expiry      *time.Timer
+	expiresAt   time.Time
+}
+
+// Store hosts one temporary room per server. A closed changed channel wakes
+// every observer. Slow observers can skip intermediate states without blocking
+// mutations or building unbounded message queues.
+type Store struct {
+	Logger          *logs.Logger
+	events          []Notification
+	eventID         uint64
+	playback        Playback
+	controlEveryone bool
+	movie           *movieFile
+	mu              sync.Mutex
+	code            string
+	approval        bool
+	people          []*participant
+	changed         chan struct{}
+}
+
+// MatchesCode supplies discovery with a yes/no answer, never room membership.
+func (s *Store) MatchesCode(code string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.code != "" && s.code == code
+}
+
+func secret() string {
+	var b [32]byte
+	rand.Read(b[:])
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+func newCode() string {
+	var b [8]byte
+	rand.Read(b[:])
+	for i, n := range b {
+		b[i] = alphabet[n&31] // Exactly 32 symbols, five uniform bits each.
+	}
+	return string(b[:])
+}
+
+func newPerson(name string, host bool) (*participant, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > 32 || strings.IndexFunc(name, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+	}) >= 0 {
+		return nil, ErrName
+	}
+	return &participant{Member: Member{ID: secret()[:16], Name: name, Host: host}, token: secret(), status: "admitted"}, nil
+}
+
+func (s *Store) notify() {
+	if s.changed != nil {
+		close(s.changed)
+	}
+	s.changed = make(chan struct{})
+}
+
+func (s *Store) Create(name string, approval bool) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.code != "" {
+		return "", ErrBusy
+	}
+	p, err := newPerson(name, true)
+	if err != nil {
+		return "", err
+	}
+	s.code, s.approval, s.people = newCode(), approval, []*participant{p}
+	s.Record(logs.RoomCreated)
+	s.notify()
+	return p.token, nil
+}
+
+func (s *Store) Join(code, name string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.code == "" || strings.ToUpper(strings.TrimSpace(code)) != s.code {
+		return "", ErrCode
+	}
+	p, err := newPerson(name, false)
+	if err != nil {
+		return "", err
+	}
+	if s.approval {
+		p.status = "pending"
+	}
+	s.people = append(s.people, p)
+	if p.status == "pending" {
+		s.event(logs.JoinRequested, p.Name, "host")
+	} else {
+		s.event(logs.JoinAccepted, p.Name, "")
+	}
+	s.expireLater(p)
+	s.notify()
+	return p.token, nil
+}
+
+func (s *Store) remove(p *participant, status string) {
+	audience := ""
+	if p.status == "pending" {
+		audience = "host"
+	}
+	if status == "rejected" {
+		s.event(logs.JoinRejected, p.Name, "host")
+	} else {
+		s.event(logs.Departure, p.Name, audience)
+	}
+	if p.expiry != nil {
+		p.expiry.Stop()
+	}
+	p.status = status
+	i := slices.Index(s.people, p)
+	s.people = slices.Delete(s.people, i, i+1)
+	s.notify()
+}
+
+// An unused join credential also expires if its first socket never arrives.
+func (s *Store) expireLater(p *participant) {
+	p.expiresAt = time.Now().Add(grace)
+	var timer *time.Timer
+	timer = time.AfterFunc(grace, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if p.expiry == timer && p.connections == 0 && slices.Contains(s.people, p) {
+			s.remove(p, "ended")
+		}
+	})
+	p.expiry = timer
+}
+
+func (s *Store) isOwner(token string) bool {
+	return len(s.people) > 0 && s.people[0].token == token
+}
+
+func (s *Store) IsOwner(token string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isOwner(token)
+}
+
+func (s *Store) Admin(token string, c Command) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isOwner(token) {
+		return ErrDenied
+	}
+	switch c.Action {
+	case "end":
+		s.Record(logs.RoomEnded)
+		s.events = nil
+		s.eventID = 0
+		s.playback = Playback{}
+		s.controlEveryone = false
+		if s.movie != nil {
+			s.movie.file.Close()
+			s.movie = nil
+		}
+		for _, p := range s.people {
+			if p.expiry != nil {
+				p.expiry.Stop()
+			}
+			p.status = "ended"
+		}
+		s.code, s.people, s.approval = "", nil, false
+	case "policy":
+		if c.Approval == nil {
+			return ErrAction
+		}
+		// A policy change applies to future joins only.
+		s.approval = *c.Approval
+		s.event(logs.PermissionChanged, "Join approval", "host")
+	case "accept", "reject":
+		for _, p := range s.people {
+			if p.ID == c.ID && p.status == "pending" {
+				if c.Action == "reject" {
+					s.remove(p, "rejected")
+				} else {
+					p.status = "admitted"
+					s.event(logs.JoinAccepted, p.Name, "")
+					s.notify()
+				}
+				return nil
+			}
+		}
+		return ErrRequest
+	default:
+		return ErrAction
+	}
+	s.notify()
+	return nil
+}
+
+func (s *Store) Leave(token string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.people {
+		if !p.Host && p.token == token {
+			s.remove(p, "ended")
+			return nil
+		}
+	}
+	return ErrDenied
+}
+
+type Subscription struct {
+	closed bool // protected by store.mu
+	store  *Store
+	person *participant
+	once   sync.Once
+}
+
+func (s *Store) Subscribe(token string, host bool, devices ...Device) (*Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.people {
+		if p.Host == host && p.token == token {
+			// Enforce the deadline even if a busy scheduler delays the timer.
+			if !p.Host && p.connections == 0 && !time.Now().Before(p.expiresAt) {
+				s.remove(p, "ended")
+				return nil, ErrDenied
+			}
+			if p.expiry != nil {
+				p.expiry.Stop()
+				p.expiry = nil
+			}
+			p.connections++
+			if len(devices) > 0 {
+				device := devices[0]
+				p.Device = &device
+				s.notify()
+			}
+			if !p.Online {
+				if p.everConnected {
+					audience := ""
+					if p.status == "pending" {
+						audience = "host"
+					}
+					s.event(logs.Reconnect, p.Name, audience)
+				}
+				p.everConnected = true
+				p.Online = true
+				s.notify()
+			}
+			return &Subscription{store: s, person: p}, nil
+		}
+	}
+	return nil, ErrDenied
+}
+
+func (sub *Subscription) Close() {
+	sub.once.Do(func() {
+		s, p := sub.store, sub.person
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		p.connections--
+		sub.closed = true
+		if p.connections == 0 && slices.Contains(s.people, p) {
+			p.Online = false
+			audience := ""
+			if p.status == "pending" {
+				audience = "host"
+			}
+			s.event(logs.Disconnect, p.Name, audience)
+			if !p.Host {
+				s.expireLater(p)
+			}
+			s.notify()
+		}
+	})
+}
+
+// Snapshot and its wake-up channel are captured under the same lock so an
+// admission decision cannot fall between reading and subscribing.
+func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
+	s, p := sub.store, sub.person
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := View{Status: p.status}
+	if p.status != "admitted" {
+		return v, s.changed
+	}
+	v.Self = p.ID
+	for _, event := range s.events {
+		if event.audience == "" || p.Host || event.audience == p.ID {
+			v.Notifications = append(v.Notifications, event)
+		}
+	}
+	v.Control = &Control{Allowed: s.canControl(p), Everyone: s.controlEveryone}
+	if p.Host {
+		v.Control.Overrides = make(map[string]bool)
+		for _, other := range s.people {
+			if other.control != nil {
+				v.Control.Overrides[other.ID] = *other.control
+			}
+		}
+	}
+	if s.movie != nil {
+		playback := s.playback
+		v.Playback = &playback
+		m := s.movie.Movie
+		v.Movie = &m
+	}
+	if p.Host {
+		v.Code, v.Approval = s.code, s.approval
+	}
+	for _, other := range s.people {
+		if other.status == "admitted" {
+			member := other.Member
+			if !p.Host {
+				member.Device = nil
+			}
+			v.Members = append(v.Members, member)
+		} else if p.Host {
+			v.Waiting = append(v.Waiting, other.Member)
+		}
+	}
+	return v, s.changed
+}
