@@ -1,8 +1,8 @@
 .notifications { display: flex; justify-content: flex-end; position: relative; z-index: 6; margin: 8px 0 }
-.movie-screen > .notifications { position: absolute; top: 12px; right: 12px; margin: 0 }
-.notification-trigger { position: relative; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border-radius: 50%; background: #182221e8; color: #eaf4ef }
+.notification-trigger { position: relative }
 .unread-dot { position: absolute; top: 3px; right: 3px; width: 9px; height: 9px; border-radius: 50%; background: #9bed58; box-shadow: 0 0 0 2px #172322 }
-.notification-panel { position: absolute; top: 48px; right: 0; width: min(350px, calc(100vw - 32px)); max-height: min(68vh, 460px); overflow-y: auto; background: #17201f; color: #f3f6f1; border: 1px solid #35433d; box-shadow: 0 12px 35px #0008; border-radius: 12px; padding: 12px; z-index: 7 }
+.notification-panel { position: fixed; top: 64px; right: 16px; width: min(350px, calc(100vw - 32px)); max-height: min(68vh, 460px); overflow-y: auto; background: #17201fee; color: #f3f6f1; border: 1px solid #35433d; box-shadow: 0 12px 35px #000a; border-radius: 12px; padding: 12px; z-index: 206; backdrop-filter: blur(8px) }
+@media (max-width: 650px) { .notification-panel { top: auto; left: 8px; right: 8px; bottom: 72px; width: auto; max-height: 60vh } }
 .notification-heading, .notification-request, .notification-mute { display: flex; align-items: center; justify-content: space-between; gap: 8px }
 .notification-heading h2 { margin: 0; font-size: 17px }
 .notification-mute { justify-content: flex-start; margin: 10px 0; font-size: 13px }

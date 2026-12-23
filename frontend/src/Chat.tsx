@@ -107,6 +107,11 @@ export function useChat(options: {
   }, [latestId])
 
   const close = useCallback(() => setOpen(false), [])
+  const openPanel = useCallback(() => {
+    setOpen(true)
+    setReadThrough(current => Math.max(current, latestId))
+    setHasNewBelow(false)
+  }, [latestId])
 
   const submit = useCallback((text: string) => {
     if (!canSend) {
@@ -134,6 +139,7 @@ export function useChat(options: {
 
   return {
     open,
+    openPanel,
     toggle,
     close,
     messages,
@@ -153,7 +159,22 @@ export function useChat(options: {
   }
 }
 
-export function Chat({ state, connected }: { state: ReturnType<typeof useChat>; connected: boolean }) {
+export function ChatTrigger({ state }: { state: ReturnType<typeof useChat> }) {
+  return <button
+    type="button"
+    className="dock-icon chat-trigger"
+    aria-label={`Chat${state.unread ? `, ${state.unread} unread` : ''}`}
+    aria-expanded={state.open}
+    onClick={state.toggle}
+  >
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+    {state.unread > 0 && <span className="unread-dot" data-testid="chat-unread" />}
+  </button>
+}
+
+export function ChatPanel({ state, connected }: { state: ReturnType<typeof useChat>; connected: boolean }) {
   const panelRef = useRef<HTMLElement>(null)
   const listRef = useRef<HTMLOListElement>(null)
   const nearBottomRef = useRef(true)
@@ -245,86 +266,83 @@ export function Chat({ state, connected }: { state: ReturnType<typeof useChat>; 
     state.submit(state.draft)
   }
 
+  if (!state.open) return null
   const panelStyle = position ? { left: `${position.x}px`, top: `${position.y}px`, right: 'auto', bottom: 'auto' } : undefined
 
-  return <div className="chat-widget" onPointerUp={event => event.stopPropagation()} onPointerDown={event => event.stopPropagation()}>
-    <button
-      type="button"
-      className="chat-trigger"
-      aria-label={`Chat${state.unread ? `, ${state.unread} unread` : ''}`}
-      aria-expanded={state.open}
-      onClick={state.toggle}
+  return <section
+    ref={panelRef}
+    className="chat-panel"
+    style={panelStyle}
+    aria-label="Room chat"
+    onPointerUp={event => event.stopPropagation()}
+    onPointerDown={event => event.stopPropagation()}
+    onClick={event => event.stopPropagation()}
+    onKeyDown={event => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        state.close()
+      }
+    }}
+  >
+    <div
+      className="chat-heading"
+      onPointerDown={onHeaderPointerDown}
+      onPointerMove={onHeaderPointerMove}
+      onPointerUp={onHeaderPointerUp}
+      onPointerCancel={onHeaderPointerUp}
     >
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-      </svg>
-      {state.unread > 0 && <span className="unread-dot" data-testid="chat-unread" />}
-    </button>
-    {state.open && <section
-      ref={panelRef}
-      className="chat-panel"
-      style={panelStyle}
-      aria-label="Room chat"
-      onKeyDown={event => {
-        if (event.key === 'Escape') {
-          event.stopPropagation()
-          state.close()
-        }
-      }}
-    >
-      <div
-        className="chat-heading"
-        onPointerDown={onHeaderPointerDown}
-        onPointerMove={onHeaderPointerMove}
-        onPointerUp={onHeaderPointerUp}
-        onPointerCancel={onHeaderPointerUp}
+      <h2>Chat</h2>
+      <button type="button" aria-label="Close chat" onClick={state.close}>×</button>
+    </div>
+    {!state.canReceive && <p className="chat-status" role="status">Chat receiving is restricted by the host.</p>}
+    {state.canReceive && !state.canSend && <p className="chat-status" role="status">
+      {state.globalEnabled ? 'Chat sending is disabled for you.' : 'Chat is disabled by the host.'}
+    </p>}
+    <div className="chat-list-wrap">
+      <ol
+        ref={listRef}
+        className="chat-messages"
+        aria-live="off"
+        onScroll={event => {
+          const el = event.currentTarget
+          const near = isNearBottom(el.scrollTop, el.clientHeight, el.scrollHeight)
+          nearBottomRef.current = near
+          if (near && state.hasNewBelow) state.setHasNewBelow(false)
+        }}
       >
-        <h2>Chat</h2>
-        <button type="button" aria-label="Close chat" onClick={state.close}>×</button>
-      </div>
-      {!state.canReceive && <p className="chat-status" role="status">Chat receiving is restricted by the host.</p>}
-      {state.canReceive && !state.canSend && <p className="chat-status" role="status">
-        {state.globalEnabled ? 'Chat sending is disabled for you.' : 'Chat is disabled by the host.'}
-      </p>}
-      <div className="chat-list-wrap">
-        <ol
-          ref={listRef}
-          className="chat-messages"
-          aria-live="off"
-          onScroll={event => {
-            const el = event.currentTarget
-            const near = isNearBottom(el.scrollTop, el.clientHeight, el.scrollHeight)
-            nearBottomRef.current = near
-            if (near && state.hasNewBelow) state.setHasNewBelow(false)
-          }}
-        >
-          {state.canReceive && state.messages.length === 0 && <li className="chat-empty">No messages yet.</li>}
-          {state.canReceive && state.messages.map(msg => <li key={msg.id} className={msg.senderId === state.selfId ? 'mine' : undefined}>
-            <div className="chat-meta">
-              <span><strong><bdi>{msg.name}</bdi></strong>{msg.host && <span className="chat-badge">Host</span>}</span>
-              <time>{timeFormat.format(msg.at)}</time>
-            </div>
-            <p className="chat-text"><bdi>{msg.text}</bdi></p>
-          </li>)}
-        </ol>
-        {state.hasNewBelow && state.canReceive && <button type="button" className="chat-jump" onClick={scrollToBottom}>New messages ↓</button>}
-      </div>
-      {state.error && <p className="chat-error" role="alert">{state.error}</p>}
-      <form className="chat-form" onSubmit={handleSubmit}>
-        <input
-          type="text"
-          aria-label="Chat message"
-          placeholder={state.canSend ? 'Type a message…' : 'Chat disabled'}
-          maxLength={MAX_CHAT_LENGTH}
-          value={state.draft}
-          disabled={!connected || !state.canSend}
-          onChange={event => {
-            state.setDraft(event.target.value)
-            if (state.error) state.setError('')
-          }}
-        />
-        <button type="submit" className="primary" disabled={!connected || !state.canSend || state.sending || !state.draft.trim()}>Send</button>
-      </form>
-    </section>}
+        {state.canReceive && state.messages.length === 0 && <li className="chat-empty">No messages yet.</li>}
+        {state.canReceive && state.messages.map(msg => <li key={msg.id} className={msg.senderId === state.selfId ? 'mine' : undefined}>
+          <div className="chat-meta">
+            <span><strong><bdi>{msg.name}</bdi></strong>{msg.host && <span className="chat-badge">Host</span>}</span>
+            <time>{timeFormat.format(msg.at)}</time>
+          </div>
+          <p className="chat-text"><bdi>{msg.text}</bdi></p>
+        </li>)}
+      </ol>
+      {state.hasNewBelow && state.canReceive && <button type="button" className="chat-jump" onClick={scrollToBottom}>New messages ↓</button>}
+    </div>
+    {state.error && <p className="chat-error" role="alert">{state.error}</p>}
+    <form className="chat-form" onSubmit={handleSubmit}>
+      <input
+        type="text"
+        aria-label="Chat message"
+        placeholder={state.canSend ? 'Type a message…' : 'Chat disabled'}
+        maxLength={MAX_CHAT_LENGTH}
+        value={state.draft}
+        disabled={!connected || !state.canSend}
+        onChange={event => {
+          state.setDraft(event.target.value)
+          if (state.error) state.setError('')
+        }}
+      />
+      <button type="submit" className="primary" disabled={!connected || !state.canSend || state.sending || !state.draft.trim()}>Send</button>
+    </form>
+  </section>
+}
+
+export function Chat({ state, connected }: { state: ReturnType<typeof useChat>; connected: boolean }) {
+  return <div className="chat-widget" onPointerUp={event => event.stopPropagation()} onPointerDown={event => event.stopPropagation()}>
+    <ChatTrigger state={state} />
+    <ChatPanel state={state} connected={connected} />
   </div>
 }

@@ -1,8 +1,7 @@
 .chat-widget { position: relative; z-index: 6 }
-.movie-screen > .chat-widget { position: absolute; top: 12px; right: 60px; margin: 0 }
 .room-overlay-bar { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin: 8px 0 }
 .room-overlay-bar .notifications { margin: 0 }
-.chat-trigger { position: relative; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border-radius: 50%; background: #182221e8; color: #eaf4ef }
+.chat-trigger { position: relative }
 .chat-panel {
   position: fixed;
   right: 16px;
@@ -16,7 +15,7 @@
   border: 1px solid #35433d;
   box-shadow: 0 12px 35px #000a;
   border-radius: 12px;
-  z-index: 200;
+  z-index: 205;
   overflow: hidden;
   backdrop-filter: blur(8px);
 }

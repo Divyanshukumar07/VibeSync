@@ -1,19 +1,21 @@
-.movie { margin: 24px 0; overflow-wrap: anywhere }
-.movie-screen { position: relative; margin-top: 12px; background: #000; border-radius: 12px; overflow: hidden }
+.movie { margin: 0; overflow-wrap: anywhere }
+.movie-meta-line { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px }
+.movie-meta-line strong { font-size: 16px; letter-spacing: -.02em }
+.movie-meta-line small { margin: 0; font-size: 12px }
+.movie-screen { position: relative; background: #000; border-radius: 14px; overflow: hidden; border: 1px solid #26302e }
 .movie-surface { touch-action: manipulation; user-select: none }
-.movie video { width: 100%; max-height: 65vh; display: block; min-height: 180px; object-fit: contain }
-.movie-controls { display: flex; align-items: center; gap: 10px; padding: 12px; background: #151b1beF; transition: opacity .25s }
-.movie-controls input { margin: 0; padding: 0; width: 100px }
-.movie-controls input[aria-label="Seek movie"] { flex: 1; min-width: 60px }
-.movie-controls span { white-space: nowrap; font-size: 13px }
-.movie-controls button { font-size: 13px; padding: 10px }
-.movie-controls select { width: auto; margin: 0; padding: 8px }
+.movie video { width: 100%; max-height: calc(100vh - 210px); display: block; min-height: 200px; object-fit: contain; background: #000 }
+/* Normal mode: compact dock sits permanently below the video picture. */
+.movie-controls { display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: #151b1b; border-top: 1px solid #26302e; transition: opacity .25s }
+.movie-controls input { margin: 0; padding: 0; width: 82px }
+.movie-controls input[aria-label="Seek movie"] { flex: 1; min-width: 70px }
+.movie-controls .dock-time { white-space: nowrap; font-size: 12px; color: #c8d2cb }
+.movie-controls .dock-skip { font-size: 12px; padding: 7px 9px; border-radius: 8px }
+.movie-controls select { width: auto; margin: 0; padding: 6px 8px; font-size: 12px; border-radius: 8px }
 .member-control select { max-width: 150px; margin: 0 }
-.playing.quiet .movie-controls { opacity: 0; pointer-events: none }
 .movie-overlay { display: none }
 
-/* Native fullscreen uses the same watch-room surface as browser fullscreen.
-   The fixed container leaves room for future overlays without document scroll. */
+/* Native fullscreen uses the same watch-room surface as browser fullscreen. */
 html.native-fullscreen:has(.movie), html:fullscreen:has(.movie) { overflow: hidden; background: #000 }
 html.native-fullscreen:has(.movie) #root, html:fullscreen:has(.movie) #root { width: 100%; max-width: none; margin: 0 }
 html.native-fullscreen:has(.movie) #root > header, html:fullscreen:has(.movie) #root > header,
@@ -22,12 +24,18 @@ html.native-fullscreen .room:has(.movie) > :not(.movie), html:fullscreen .room:h
   position: fixed; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; background: #000; z-index: 100; overflow: hidden;
 }
 .movie:fullscreen > :not(.movie-screen), html.native-fullscreen .movie > :not(.movie-screen), html:fullscreen .movie > :not(.movie-screen) { display: none }
-.movie:fullscreen .movie-screen, html.native-fullscreen .movie-screen, html:fullscreen .movie-screen { width: 100%; height: 100%; margin: 0; border-radius: 0 }
+.movie:fullscreen .movie-screen, html.native-fullscreen .movie-screen, html:fullscreen .movie-screen { width: 100%; height: 100%; margin: 0; border-radius: 0; border: none }
 .movie:fullscreen .movie-surface, html.native-fullscreen .movie-surface, html:fullscreen .movie-surface { width: 100%; height: 100% }
 .movie:fullscreen video, html.native-fullscreen .movie video, html:fullscreen .movie video { width: 100%; height: 100%; max-height: none; min-height: 0; object-fit: contain }
-.movie:fullscreen .movie-controls, html.native-fullscreen .movie-controls, html:fullscreen .movie-controls {
-  position: absolute; bottom: 0; left: 0; right: 0; padding: 16px; background: linear-gradient(transparent, #000c); z-index: 2;
+.movie:fullscreen .movie-controls, html.native-fullscreen .movie .movie-controls, html:fullscreen .movie .movie-controls {
+  position: absolute; bottom: 0; left: 0; right: 0; padding: 14px 16px; border-top: none; background: linear-gradient(transparent, #000d); z-index: 5;
 }
-.movie:fullscreen .quiet .movie-controls, html.native-fullscreen .quiet .movie-controls, html:fullscreen .quiet .movie-controls { opacity: 0; pointer-events: none }
+.movie:fullscreen .playing.quiet .movie-controls, html.native-fullscreen .playing.quiet .movie-controls, html:fullscreen .playing.quiet .movie-controls { opacity: 0; pointer-events: none }
+.movie:fullscreen .movie-controls:hover, html.native-fullscreen .movie-controls:hover, html:fullscreen .movie-controls:hover,
+.movie:fullscreen .movie-controls:focus-within, html.native-fullscreen .movie-controls:focus-within, html:fullscreen .movie-controls:focus-within { opacity: 1 !important; pointer-events: auto !important }
 .movie:fullscreen .movie-overlay, html.native-fullscreen .movie-overlay, html:fullscreen .movie-overlay { display: block; position: absolute; top: 16px; left: 16px; z-index: 1; color: white; pointer-events: none }
-@media(max-width: 650px) { .movie-controls { flex-wrap: wrap } .movie-controls input[aria-label="Seek movie"] { flex-basis: 50% } }
+@media(max-width: 720px) {
+  .movie-controls { flex-wrap: wrap; gap: 6px; padding: 8px 10px }
+  .movie-controls input[aria-label="Seek movie"] { flex-basis: 45% }
+  .movie-controls .dock-volume { width: 68px }
+}

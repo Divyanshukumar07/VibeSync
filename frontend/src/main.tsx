@@ -1,11 +1,13 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
-import { clearGuest, desktop, local, message, post, restoreGuest, saveGuest, useLive, type Member, type Session, type View } from './client'
+import { clearGuest, desktop, local, message, post, restoreGuest, saveGuest, useLive, type Session, type View } from './client'
 import './style.css'
+import './room.css'
 import { MoviePlayer } from './MoviePlayer'
 import { restoreNativeFullscreen, toggleFullscreen } from './fullscreen'
-import { Notifications, useNotifications } from './Notifications'
-import { Chat, useChat } from './Chat'
+import { NotificationsPanel, NotificationsTrigger, useNotifications } from './Notifications'
+import { ChatPanel, ChatTrigger, useChat } from './Chat'
+import { RoomSettingsPanel } from './RoomSettings'
 
 const initialCode = new URLSearchParams(location.hash.slice(1)).get('join')?.toUpperCase().slice(0, 8) || ''
 
@@ -91,59 +93,41 @@ function Home({ enter }: { enter: (session: Session) => void }) {
   </main>
 }
 
-function Invite({ addresses, code }: { addresses: string[]; code: string }) {
-  const [address, select] = useState(addresses[0])
-  const [copied, setCopied] = useState(false)
-  const link = address + '/#join=' + code
-  return <div className="invite">
-    <span>Room code</span><strong>{code}</strong>
-    {address ? <>
-      {addresses.length > 1 && <label>Network address
-        <select value={address} onChange={e => { select(e.target.value); setCopied(false) }}>
-          {addresses.map(a => <option key={a}>{a}</option>)}
-        </select>
-      </label>}
-      <label>Guest link<input readOnly value={link} onFocus={e => e.target.select()} /></label>
-      <button onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(link)
-          setCopied(true)
-          window.setTimeout(() => setCopied(false), 2000)
-        } catch { window.prompt('Copy the guest link', link) }
-      }}>{copied ? 'Copied!' : 'Copy guest link'}</button>
-      <a href={desktop ? '/diagnostics.html?desktop=1' : address + '/diagnostics.html'} target={desktop ? undefined : '_blank'} rel="noopener">Check guest connection</a>
-    </> : <p>No private IPv4 address found. Connect to Wi-Fi and restart the server to share a link.</p>}
-  </div>
-}
-
-function Person({ member, self, decide, busy, control }: {
-  member: Member; self?: string; decide?: (action: string) => void; busy: boolean; control?: ReactNode
-}) {
-  return <li>
-    <span className="avatar" aria-hidden="true">{Array.from(member.name)[0]}</span>
-    <div className="identity"><bdi>{member.name}</bdi>{self === member.id && ' (you)'}
-      <small>{member.host ? 'Host' : '#' + member.id.slice(0, 6)} · {member.online ? 'Online' : 'Offline'}</small>
-      {member.device && <small>{member.device.connection} · {member.device.platform}{member.device.browser ? ` · ${member.device.browser} (reported)` : ''}
-        {member.device.verifiedLocal ? ' · Verified local app · Potential helper' : member.device.connection.startsWith('Windows app') ? ' · Potential helper candidate (unverified)' : ''}</small>}
-    </div>
-    {decide && <div className="actions">
-      <button disabled={busy} onClick={() => decide('reject')}>Reject</button>
-      <button disabled={busy} className="primary" onClick={() => decide('accept')}>Accept</button>
-    </div>}
-    {control}
-  </li>
-}
-
 function Room({ session, exit }: { session: Session; exit: () => void }) {
   const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat } = useLive(session)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [codeCopied, setCodeCopied] = useState(false)
   const notificationState = useNotifications(view?.notifications)
   const chatState = useChat({ feed: chatFeed, chatAck, chatState: view?.chat, selfId: view?.self, sendChat })
   const [logPath, setLogPath] = useState('')
   useEffect(() => {
     if (session.host) void post<{path: string}>('logs').then(result => setLogPath(result.path)).catch(() => {})
   }, [session.host])
+
+  // Close topmost open overlay before Escape exits fullscreen, even when focus is on body/video.
+  useEffect(() => {
+    function onEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return
+      if (settingsOpen) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        setSettingsOpen(false)
+      } else if (notificationState.open) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        notificationState.close()
+      } else if (chatState.open) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        chatState.close()
+      }
+    }
+    window.addEventListener('keydown', onEscape, true)
+    return () => window.removeEventListener('keydown', onEscape, true)
+  }, [settingsOpen, notificationState, chatState])
+
   const disabled = busy || !connected
   async function send(command: object) {
     setBusy(true)
@@ -154,12 +138,22 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
     } catch (err) { setError(message(err)) }
     finally { setBusy(false) }
   }
-  const leave = <button disabled={busy} className="leave" onClick={() => {
+  async function openMoviePicker() {
+    setBusy(true); setError('')
+    try {
+      const response = await fetch('/api/desktop/open', { method: 'POST' })
+      if (!response.ok) throw new Error((await response.json()).error || 'Cannot open movie.')
+    } catch (err) { setError(message(err)) } finally { setBusy(false) }
+  }
+  function exitAction() {
     if (session.host) {
       if (window.confirm('End this room for everyone?')) void send({ action: 'end' })
     } else if (!connected) exit()
     else void send({})
-  }}>{session.host ? 'End room' : view?.status === 'pending' ? 'Cancel request' : 'Leave room'}</button>
+  }
+  const leave = <button type="button" disabled={busy} className="leave compact-btn" onClick={exitAction}>
+    {session.host ? 'End room' : view?.status === 'pending' ? 'Cancel request' : 'Leave room'}
+  </button>
 
   const feedback = <>
     {!connected && <p role="status">Connecting to the host… Check that you’re on the same network.</p>}
@@ -178,68 +172,98 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
     </main>
   }
   const waiting = view.waiting ?? []
-  const notifications = <Notifications state={notificationState} waiting={waiting} disabled={disabled} error={error}
-    decide={session.host ? (id, action) => void send({ action, id }) : undefined} />
-  const chat = <Chat state={chatState} connected={connected} />
-  return <main className="room">
-    <div className="roomhead"><h1>{session.host ? 'Your room' : 'In the room'}</h1>{leave}</div>
-    {feedback}
-    {session.host && desktop && <button disabled={busy} onClick={async () => {
-      setBusy(true); setError('')
-      try {
-        const response = await fetch('/api/desktop/open', { method: 'POST' })
-        if (!response.ok) throw new Error((await response.json()).error || 'Cannot open movie.')
-      } catch (err) { setError(message(err)) } finally { setBusy(false) }
-    }}>Open Movie</button>}
-    {connected && view.movie && view.playback ? <MoviePlayer key={view.movie.id} movie={view.movie} session={session} playback={view.playback} allowed={!!view.control?.allowed} clockOffset={clockOffset} send={sendPlayback} seekAck={seekAck} notifications={notifications} chat={chat} /> :
-      <><div className="room-overlay-bar">{chat}{notifications}</div><p>{view.movie ? 'Reconnect to resume movie access.' : 'The host can select a movie in the Windows app.'}</p></>}
-    <div className="columns">
-      {session.host && <aside className="panel">
-        <Invite addresses={session.addresses} code={view.code!} />
-        <Approval checked={!!view.approval} disabled={disabled}
-          change={approval => void send({ action: 'policy', approval })} />
-        <label className="approval"><span>Everyone can control playback</span><input type="checkbox" checked={!!view.control?.everyone} disabled={disabled} onChange={e => sendPlayback({ action: 'control-all', allowed: e.target.checked })} /></label>
-        <label className="approval"><span>Everyone can send chat</span><input type="checkbox" checked={view.chat?.enabled !== false} disabled={disabled} onChange={e => sendPlayback({ action: 'chat-all', allowed: e.target.checked })} /></label>
-        <div className="log-location"><small>Operational log (IST)</small><p>{logPath || 'Log unavailable'}</p>
-          {desktop && <button disabled={!logPath || disabled} onClick={() => void post('desktop/open-logs').catch(err => setError(message(err)))}>Open Logs</button>}</div>
-        {waiting.length > 0 && <small>Existing requests still need a decision.</small>}
-      </aside>}
-      <div className="panel roster">
-        {session.host && <section>
-          <h2 aria-live="polite">Join requests <span>{waiting.length}</span></h2>
-          {waiting.length === 0 && <p>No one is waiting.</p>}
-          <ul>{waiting.map(member => <Person key={member.id} member={member} busy={disabled}
-            decide={action => void send({ action, id: member.id })} />)}</ul>
-        </section>}
-        <section>
-          <h2>Members <span>{view.members?.length}</span></h2>
-          <ul>{view.members?.map(member => <Person key={member.id} member={member} self={view.self} busy={disabled}
-            control={session.host && !member.host && <div className="chat-member-controls">
-              <label className="member-control">Playback control
-                <select aria-label={`Playback control for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
-                  value={view.control?.overrides?.[member.id] === undefined ? 'inherit' : view.control.overrides[member.id] ? 'allow' : 'deny'}
-                  onChange={e => sendPlayback({ action: 'control-member', id: member.id, allowed: e.target.value === 'inherit' ? null : e.target.value === 'allow' })}>
-                  <option value="inherit">Room default</option><option value="allow">Allow</option><option value="deny">Deny</option>
-                </select>
-              </label>
-              <label className="member-control">Chat send
-                <select aria-label={`Chat send for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
-                  value={view.chat?.overrides?.[member.id] === undefined ? 'inherit' : view.chat.overrides[member.id] ? 'allow' : 'deny'}
-                  onChange={e => sendPlayback({ action: 'chat-member', id: member.id, allowed: e.target.value === 'inherit' ? null : e.target.value === 'allow' })}>
-                  <option value="inherit">Room default</option><option value="allow">Allow</option><option value="deny">Deny</option>
-                </select>
-              </label>
-              <label className="member-control">Chat receive
-                <select aria-label={`Chat receive for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
-                  value={view.chat?.receiveBlocked?.[member.id] ? 'restrict' : 'allow'}
-                  onChange={e => sendPlayback({ action: 'chat-receive', id: member.id, allowed: e.target.value === 'allow' ? null : false })}>
-                  <option value="allow">Allow</option><option value="restrict">Restrict</option>
-                </select>
-              </label>
-            </div>} />)}</ul>
-        </section>
+  const pendingCount = session.host ? waiting.length : 0
+
+  // Single launcher set shared across windowed dock, fullscreen overlay dock, and no-movie dock.
+  const dockLaunchers = <>
+    <ChatTrigger state={chatState} />
+    <NotificationsTrigger state={notificationState} pendingCount={pendingCount} />
+    <button
+      type="button"
+      className="dock-icon settings-trigger"
+      aria-label={`Settings${pendingCount ? `, ${pendingCount} pending` : ''}`}
+      aria-expanded={settingsOpen}
+      onClick={() => setSettingsOpen(open => !open)}
+    >
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+      </svg>
+      {pendingCount > 0 && <span className="pending-badge" data-testid="pending-unread">{pendingCount}</span>}
+    </button>
+  </>
+
+  // Tiny independent green dots that stay visible in fullscreen even when idle controls fade.
+  const quietIndicators = <>
+    {chatState.unread > 0 && <button type="button" className="quiet-dot" data-testid="quiet-chat-dot" aria-label={`Unread chat (${chatState.unread})`} onClick={chatState.openPanel} />}
+    {notificationState.unread > 0 && <button type="button" className="quiet-dot" data-testid="quiet-notification-dot" aria-label={`Unread notifications (${notificationState.unread})`} onClick={notificationState.openPanel} />}
+    {pendingCount > 0 && <button type="button" className="quiet-dot pending" data-testid="quiet-pending-dot" aria-label={`${pendingCount} pending join request${pendingCount === 1 ? '' : 's'}`} onClick={notificationState.openPanel} />}
+  </>
+
+  // Active panels render outside the fading dock so opened overlays remain visible in fullscreen.
+  const overlays = <>
+    <ChatPanel state={chatState} connected={connected} />
+    <NotificationsPanel state={notificationState} waiting={waiting} disabled={disabled} error={error}
+      decide={session.host ? (id, action) => void send({ action, id }) : undefined} />
+    {settingsOpen && <RoomSettingsPanel
+      session={session}
+      view={view}
+      disabled={disabled}
+      busy={busy}
+      error={error}
+      logPath={logPath}
+      onClose={() => setSettingsOpen(false)}
+      onAdmin={command => void send(command)}
+      onSendPlayback={sendPlayback}
+      onOpenMovie={session.host && desktop ? () => void openMoviePicker() : undefined}
+      onExitAction={exitAction}
+      setError={setError}
+    />}
+  </>
+
+  const movieReady = connected && view.movie && view.playback
+  return <main className="room room-compact">
+    <div className="room-bar">
+      <div className="room-bar-left">
+        {session.host && view.code ? <div className="room-code-pill">
+          <span>Code</span>
+          <strong data-testid="room-code">{view.code}</strong>
+          <button type="button" onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(view.code!)
+              setCodeCopied(true)
+              window.setTimeout(() => setCodeCopied(false), 2000)
+            } catch { window.prompt('Copy the room code', view.code!) }
+          }}>{codeCopied ? 'Copied!' : 'Copy Code'}</button>
+        </div> : <span className="room-status-pill">In the room · {view.members?.length ?? 1} watching</span>}
       </div>
+      <div className="room-bar-right">{leave}</div>
     </div>
+    {feedback}
+    {movieReady ? <MoviePlayer
+      key={view.movie!.id}
+      movie={view.movie!}
+      session={session}
+      playback={view.playback!}
+      allowed={!!view.control?.allowed}
+      clockOffset={clockOffset}
+      send={sendPlayback}
+      seekAck={seekAck}
+      dockLaunchers={dockLaunchers}
+      overlays={overlays}
+      quietIndicators={quietIndicators}
+    /> : <>
+      <section className="no-movie-stage" aria-label="Waiting for movie">
+        <h1>{view.movie ? 'Reconnecting to movie…' : session.host ? 'Ready to watch' : 'Waiting for movie'}</h1>
+        <p>{view.movie ? 'Reconnect to resume synchronized playback.' : session.host ? (desktop ? 'Choose a local MP4 or WebM file to start the watch party.' : 'Select a movie in the Windows desktop app to start watching.') : 'The host hasn’t started a movie yet. Chat and room settings are ready below.'}</p>
+        {session.host && desktop && !view.movie && <button type="button" className="primary" disabled={busy} onClick={() => void openMoviePicker()}>Open Movie</button>}
+      </section>
+      <div className="no-movie-dock">
+        <span className="no-movie-dock-hint">{view.members?.length ?? 1} in room{pendingCount > 0 ? ` · ${pendingCount} waiting` : ''}</span>
+        <div className="dock-launchers">{dockLaunchers}</div>
+      </div>
+      {overlays}
+    </>}
   </main>
 }
 

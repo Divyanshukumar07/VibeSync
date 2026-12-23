@@ -68,29 +68,60 @@ export function useNotifications(events = empty) {
     try { sessionStorage.setItem('vibesync.notifications.muted', String(value)) } catch { /* Optional preference. */ }
   }
   function toggle() { setOpen(!open); if (!open) setReadThrough(latest) }
-  return { open, toggle, unread, muted, mute, events }
+  function close() { setOpen(false) }
+  function openPanel() { setOpen(true); setReadThrough(latest) }
+  return { open, openPanel, close, toggle, unread, muted, mute, events }
+}
+
+export function NotificationsTrigger({ state, pendingCount = 0 }: { state: ReturnType<typeof useNotifications>; pendingCount?: number }) {
+  return <button
+    type="button"
+    className="dock-icon notification-trigger"
+    aria-label={`Notifications${state.unread ? `, ${state.unread} unread` : ''}${pendingCount ? `, ${pendingCount} pending` : ''}`}
+    aria-expanded={state.open}
+    onClick={state.toggle}
+  >
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
+    {state.unread > 0 && <span className="unread-dot" data-testid="notification-unread" />}
+  </button>
+}
+
+export function NotificationsPanel({ state, waiting, decide, disabled, error }: {
+  state: ReturnType<typeof useNotifications>; waiting: Member[]; decide?: (id: string, action: string) => void; disabled: boolean; error: string
+}) {
+  if (!state.open) return null
+  return <section
+    className="notification-panel"
+    aria-label="Room notifications"
+    onPointerDown={event => event.stopPropagation()}
+    onPointerUp={event => event.stopPropagation()}
+    onClick={event => event.stopPropagation()}
+    onKeyDown={event => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        state.close()
+      }
+    }}
+  >
+    <div className="notification-heading"><h2>Notifications</h2><button type="button" aria-label="Close notifications" onClick={state.close}>×</button></div>
+    <label className="notification-mute"><input type="checkbox" checked={state.muted} onChange={e => state.mute(e.target.checked)} /> Mute chime</label>
+    {error && <p className="error" role="alert">{error}</p>}
+    {decide && waiting.length > 0 && <section aria-label="Pending join requests">
+      {waiting.map(person => <div className="notification-request" key={person.id}><strong>{person.name}</strong><div className="actions">
+        <button type="button" aria-label={`Reject ${person.name}`} disabled={disabled} onClick={() => decide(person.id, 'reject')}>Reject</button>
+        <button type="button" aria-label={`Accept ${person.name}`} disabled={disabled} className="primary" onClick={() => decide(person.id, 'accept')}>Accept</button>
+      </div></div>)}
+    </section>}
+    {state.events.length === 0 && <p>No room notifications yet.</p>}
+    <ol className="notification-history">{[...state.events].reverse().map(event => <li key={event.id}><span>{description(event)}</span><small>{timestamp.format(event.at)} IST</small></li>)}</ol>
+  </section>
 }
 
 export function Notifications({ state, waiting, decide, disabled, error }: {
   state: ReturnType<typeof useNotifications>; waiting: Member[]; decide?: (id: string, action: string) => void; disabled: boolean; error: string
 }) {
   return <div className="notifications">
-    <button className="notification-trigger" aria-label={`Notifications${state.unread ? `, ${state.unread} unread` : ''}`} aria-expanded={state.open} onClick={state.toggle}>
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
-      {state.unread > 0 && <span className="unread-dot" data-testid="notification-unread" />}
-    </button>
-    {state.open && <section className="notification-panel" aria-label="Room notifications">
-      <div className="notification-heading"><h2>Notifications</h2><button aria-label="Close notifications" onClick={state.toggle}>×</button></div>
-      <label className="notification-mute"><input type="checkbox" checked={state.muted} onChange={e => state.mute(e.target.checked)} /> Mute chime</label>
-      {error && <p className="error" role="alert">{error}</p>}
-      {decide && waiting.length > 0 && <section aria-label="Pending join requests">
-        {waiting.map(person => <div className="notification-request" key={person.id}><strong>{person.name}</strong><div className="actions">
-          <button aria-label={`Reject ${person.name}`} disabled={disabled} onClick={() => decide(person.id, 'reject')}>Reject</button>
-          <button aria-label={`Accept ${person.name}`} disabled={disabled} className="primary" onClick={() => decide(person.id, 'accept')}>Accept</button>
-        </div></div>)}
-      </section>}
-      {state.events.length === 0 && <p>No room notifications yet.</p>}
-      <ol className="notification-history">{[...state.events].reverse().map(event => <li key={event.id}><span>{description(event)}</span><small>{timestamp.format(event.at)} IST</small></li>)}</ol>
-    </section>}
+    <NotificationsTrigger state={state} pendingCount={decide ? waiting.length : 0} />
+    <NotificationsPanel state={state} waiting={waiting} decide={decide} disabled={disabled} error={error} />
   </div>
 }

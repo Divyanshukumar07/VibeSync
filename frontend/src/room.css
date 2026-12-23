@@ -1,0 +1,341 @@
+/* Compact immersive watch-room layout (Milestone 3A.1) */
+
+body:has(.room) header {
+  height: 54px;
+}
+body:has(.room) .brand {
+  font-size: 19px;
+}
+body:has(.room) .brand img {
+  width: 28px;
+}
+
+.room.room-compact {
+  margin: 12px auto 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.room-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.room-bar-left, .room-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.room-code-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 12px;
+  background: #151b1b;
+  border: 1px solid #2b3432;
+}
+.room-code-pill span {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--muted);
+}
+.room-code-pill strong {
+  font: 700 16px/1 monospace;
+  color: var(--lime);
+  letter-spacing: .1em;
+}
+.room-code-pill button {
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.room-status-pill {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #151b1b;
+  border: 1px solid #2b3432;
+}
+
+.compact-btn {
+  padding: 7px 12px;
+  font-size: 13px;
+  border-radius: 10px;
+}
+
+/* Compact circular launcher buttons used in the dock and fullscreen bar */
+.dock-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  background: #1e2827;
+  color: #eaf4ef;
+  flex: none;
+}
+.dock-icon:hover:enabled {
+  background: #2c3a38;
+}
+.dock-icon[aria-expanded=true] {
+  border-color: var(--lime);
+  color: var(--lime);
+}
+
+.pending-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #9bed58;
+  color: #111b0c;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
+  box-shadow: 0 0 0 2px #141c1b;
+}
+
+/* No-movie watch stage */
+.no-movie-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 14px;
+  min-height: clamp(240px, 50vh, 460px);
+  padding: 28px 20px;
+  border-radius: 16px;
+  background: radial-gradient(circle at 50% 35%, #17211f 0%, #0e1313 70%);
+  border: 1px solid #26302e;
+}
+.no-movie-stage h1 {
+  font-size: clamp(22px, 3vw, 32px);
+  letter-spacing: -.03em;
+}
+.no-movie-stage p {
+  max-width: 420px;
+  font-size: 14px;
+}
+
+.no-movie-dock {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: #151b1b;
+  border: 1px solid #2b3432;
+}
+.no-movie-dock-hint {
+  font-size: 13px;
+  color: var(--muted);
+}
+.dock-launchers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+/* Persistent tiny green dots visible ONLY while fullscreen controls are faded */
+.quiet-indicators {
+  display: none;
+}
+.movie-screen.playing.quiet .quiet-indicators {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  z-index: 6;
+  padding: 6px 8px;
+  border-radius: 999px;
+  background: #0c101088;
+}
+.quiet-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #9bed58;
+  box-shadow: 0 0 6px #9bed58aa;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+.quiet-dot.pending {
+  background: #c2fa75;
+}
+
+/* Seek feedback pill inside video area */
+.seek-feedback {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: #0c1010cc;
+  color: #f3f6f1;
+  font-size: 15px;
+  font-weight: 700;
+  pointer-events: none;
+  z-index: 4;
+}
+.seek-feedback.left { left: 14% }
+.seek-feedback.right { right: 14% }
+
+/* Settings drawer */
+.settings-panel {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  width: min(390px, calc(100vw - 24px));
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  background: #151e1df5;
+  color: #f3f6f1;
+  border: 1px solid #35433d;
+  box-shadow: 0 16px 42px #000b;
+  border-radius: 14px;
+  z-index: 210;
+  overflow: hidden;
+  backdrop-filter: blur(8px);
+}
+.settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid #303837;
+}
+.settings-heading h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.settings-heading button {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  line-height: 1;
+}
+.settings-body {
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid #283230;
+}
+.settings-section:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+.settings-section h3 {
+  margin: 0;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--lime);
+}
+.settings-section h3 span, .settings-pending h4 span {
+  color: var(--lime);
+  margin-left: 4px;
+}
+.settings-pending h4 {
+  margin: 6px 0 4px;
+  font-size: 13px;
+  color: #e6ece7;
+}
+.settings-invite {
+  display: grid;
+  gap: 10px;
+}
+.settings-invite label {
+  font-size: 13px;
+}
+.settings-invite input, .settings-invite select {
+  margin-top: 6px;
+  padding: 8px 10px;
+  font-size: 14px;
+}
+.settings-invite a, .settings-section a {
+  font-size: 13px;
+}
+.settings-member {
+  margin-top: 10px;
+  gap: 10px;
+}
+.settings-member .avatar {
+  width: 34px;
+  line-height: 34px;
+  font-size: 14px;
+  flex: none;
+}
+.settings-member .identity {
+  font-size: 14px;
+}
+.settings-member .identity small {
+  font-size: 12px;
+}
+.settings-section .member-control {
+  font-size: 12px;
+  color: var(--muted);
+}
+.settings-section .member-control select {
+  margin-top: 4px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.settings-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.settings-actions {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 650px) {
+  .settings-panel {
+    top: auto;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: auto;
+    max-height: 78vh;
+  }
+  .no-movie-dock {
+    flex-wrap: wrap;
+  }
+}

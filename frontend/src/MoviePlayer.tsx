@@ -2,14 +2,18 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { post, type Session, type View, type PlaybackCommand, type SeekAck } from './client'
 import { correction, targetPosition, type Playback } from './Sync'
 import { toggleFullscreen } from './fullscreen'
+import { createTapArbitrator } from './gestures'
 import './movie.css'
 
-export function MoviePlayer({ movie, session, playback, allowed, clockOffset, send, seekAck, notifications, chat }: {
+export function MoviePlayer({ movie, session, playback, allowed, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, cameraOverlay, dockMediaSlot }: {
   movie: NonNullable<View['movie']>; session: Session; playback: Playback; allowed: boolean;
   clockOffset: number; send: (command: PlaybackCommand) => boolean
   seekAck?: SeekAck
-  notifications?: ReactNode
-  chat?: ReactNode
+  dockLaunchers?: ReactNode
+  overlays?: ReactNode
+  quietIndicators?: ReactNode
+  cameraOverlay?: ReactNode
+  dockMediaSlot?: ReactNode
 }) {
   const video = useRef<HTMLVideoElement>(null)
   const timer = useRef<number>(0)
@@ -27,12 +31,38 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
   const applied = useRef(-1)
   const endedRevision = useRef(-1)
   const seekTimer = useRef<number>(0)
+  const feedbackTimer = useRef<number>(0)
   const dragging = useRef(false)
   const pending = useRef<{ id: string; position: number } | null>(null)
-  const tap = useRef<{ at: number; side: number } | null>(null)
   const lastPointer = useRef<{ x: number; y: number } | null>(null)
   const [intervalSeconds, setIntervalSeconds] = useState(5)
   const [preview, setPreview] = useState<number>()
+  const [seekFeedback, setSeekFeedback] = useState<{ side: -1 | 1; label: string } | null>(null)
+  const commandRef = useRef({ allowed, duration, playing: playback.playing, intervalSeconds, movieId: movie.id, send })
+  commandRef.current = { allowed, duration, playing: playback.playing, intervalSeconds, movieId: movie.id, send }
+  const tapArbitrator = useRef<ReturnType<typeof createTapArbitrator> | null>(null)
+  if (!tapArbitrator.current) {
+    tapArbitrator.current = createTapArbitrator({
+      delayMs: 250,
+      onSingleTap: () => {
+        const cur = commandRef.current
+        if (!cur.allowed || !cur.duration) return
+        if (!cur.playing && video.current && video.current.currentTime >= cur.duration - 0.05) {
+          cur.send({ action: 'seek', movieId: cur.movieId, position: 0 })
+        }
+        cur.send({ action: cur.playing ? 'pause' : 'play', movieId: cur.movieId })
+      },
+      onDoubleTap: side => {
+        const cur = commandRef.current
+        if (!cur.allowed || !cur.duration) return
+        const delta = side * cur.intervalSeconds
+        cur.send({ action: 'skip', movieId: cur.movieId, position: delta })
+        window.clearTimeout(feedbackTimer.current)
+        setSeekFeedback({ side, label: `${side < 0 ? '−' : '+'}${cur.intervalSeconds}s` })
+        feedbackTimer.current = window.setTimeout(() => setSeekFeedback(null), 650)
+      },
+    })
+  }
   const command = (action: 'play' | 'pause' | 'seek' | 'skip', position?: number) => {
     if (allowed) send({ action, movieId: movie.id, position })
   }
@@ -62,7 +92,14 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
       if (!dragging.current) setPreview(undefined)
     }
   }, [allowed, playback.revision, seekAck])
-  useEffect(() => () => window.clearTimeout(seekTimer.current), [])
+  useEffect(() => {
+    if (!allowed) tapArbitrator.current?.cancel()
+  }, [allowed, movie.id])
+  useEffect(() => () => {
+    window.clearTimeout(seekTimer.current)
+    window.clearTimeout(feedbackTimer.current)
+    tapArbitrator.current?.cancel()
+  }, [])
   useEffect(() => {
     const align = () => {
       const v = video.current
@@ -108,8 +145,8 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       const target = event.target
-      if (target instanceof HTMLElement && target.closest('.notifications, .chat-widget')) return
-      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('textarea, select, input:not([aria-label="Seek movie"])'))) return
+      if (target instanceof HTMLElement && target.closest('.notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators')) return
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('button, textarea, select, input:not([aria-label="Seek movie"])'))) return
       if (event.altKey || event.ctrlKey || event.metaKey || !allowed || !duration) return
       if (!['ArrowLeft', 'ArrowRight', ' '].includes(event.key)) return
       event.preventDefault()
@@ -138,9 +175,10 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
   }, [movie.id, session])
   const clock = (n: number) => `${Math.floor(n / 60)}:${String(Math.floor(n % 60)).padStart(2, '0')}`
   return <section className="movie" aria-label="Movie player">
-    <h2>{movie.name}</h2>
-    <small>{(movie.size / 1024 ** 3).toFixed(3)} GiB · {movie.size.toLocaleString()} bytes · {status}</small>
-    <small>{allowed ? 'Shared playback controls are enabled.' : 'Following shared playback.'} Volume and fullscreen are personal.</small>
+    <div className="movie-meta-line">
+      <strong title={movie.name}>{movie.name}</strong>
+      <small>{status} · {allowed ? 'Controls enabled' : 'Following host'} · Volume is personal</small>
+    </div>
     {error && <p className="error" role="alert">{error}</p>}
     <div className={'movie-screen' + (hidden && !blocked && preview === undefined ? ' quiet' : '') + (playing ? ' playing' : '')} onPointerMove={event => {
       if (lastPointer.current?.x === event.clientX && lastPointer.current?.y === event.clientY) return
@@ -149,13 +187,11 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
       <div className="movie-surface" onPointerUp={event => {
         activity()
         if (!allowed || !duration || event.button !== 0) return
+        const target = event.target
+        if (target instanceof HTMLElement && target.closest('.movie-controls, .notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators, button, input, select')) return
         const bounds = event.currentTarget.getBoundingClientRect()
-        const side = event.clientX < bounds.left + bounds.width / 2 ? -1 : 1
-        const now = performance.now()
-        if (tap.current && tap.current.side === side && now - tap.current.at <= 350) {
-          tap.current = null
-          command('skip', side * intervalSeconds)
-        } else tap.current = { at: now, side }
+        const side: -1 | 1 = event.clientX < bounds.left + bounds.width / 2 ? -1 : 1
+        tapArbitrator.current?.tap(side, allowed)
       }}><video ref={video} src={src || undefined} preload="metadata" playsInline
         onLoadedMetadata={() => { setDuration(video.current?.duration || 0); setStatus('Ready') }}
         onPlaying={() => { setPlaying(true); setStatus('Playing'); autoplayBlocked.current = false; setBlocked(false) }}
@@ -166,28 +202,37 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
         onCanPlay={() => setStatus(video.current?.paused ? 'Ready' : 'Playing')}
         onTimeUpdate={() => setTime(video.current?.currentTime || 0)}
         onError={() => { send({ action: 'playback-error' }); setStatus('Playback unavailable'); fail('Cannot play this movie. The codec may be unsupported, or the host connection was lost. Try MP4 containing H.264 video and AAC audio. MKV/AVI and all MP4 codecs are not supported.') }} /></div>
-      {notifications}
-      {chat}
+      {seekFeedback && <div className={'seek-feedback ' + (seekFeedback.side < 0 ? 'left' : 'right')} aria-hidden="true">{seekFeedback.label}</div>}
       <div className="movie-overlay" aria-live="polite">{error || (status === 'Buffering…' || status === 'Syncing…' ? status : '')}</div>
-      <div className="movie-controls" onFocus={activity}>
-        {blocked && playback.playing && <button onClick={() => {
+      {cameraOverlay}
+      <div className="quiet-indicators" onPointerEnter={activity} onPointerDown={event => { event.stopPropagation(); activity() }}>{quietIndicators}</div>
+      <div className="movie-controls" onFocus={activity} onPointerDown={event => event.stopPropagation()} onPointerUp={event => event.stopPropagation()}>
+        {blocked && playback.playing && <button type="button" onClick={() => {
           autoplayBlocked.current = false; setBlocked(false)
           void video.current?.play().catch(() => { autoplayBlocked.current = true; setBlocked(true) })
         }}>Resume on this device</button>}
-        <button disabled={!allowed || !duration} onClick={togglePlayback}>{playback.playing ? 'Pause' : 'Play'}</button>
-        <button disabled={!allowed || !duration} onClick={() => command('skip', -intervalSeconds)}>−{intervalSeconds}s</button>
+        <button type="button" className="dock-icon" aria-label={playback.playing ? 'Pause' : 'Play'} title={playback.playing ? 'Pause' : 'Play'} disabled={!allowed || !duration} onClick={togglePlayback}>
+          {playback.playing ? <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg> :
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l15 8-15 8z"/></svg>}
+        </button>
+        <button type="button" className="dock-skip" disabled={!allowed || !duration} onClick={() => command('skip', -intervalSeconds)}>−{intervalSeconds}s</button>
         <input aria-label="Seek movie" disabled={!allowed || !duration} type="range" min="0" max={Number.isFinite(duration) ? duration : 0} step="0.1" value={preview ?? time}
           onPointerDown={e => { window.clearTimeout(seekTimer.current); dragging.current = true; setPreview(Number(e.currentTarget.value)); e.currentTarget.setPointerCapture(e.pointerId) }}
           onPointerUp={e => { if (dragging.current) commitSeek(Number(e.currentTarget.value)) }}
           onPointerCancel={cancelSeek}
           onLostPointerCapture={() => { if (dragging.current) cancelSeek() }}
           onChange={e => { const position = Number(e.target.value); if (dragging.current) setPreview(position); else commitSeek(position) }} />
-        <button disabled={!allowed || !duration} onClick={() => command('skip', intervalSeconds)}>+{intervalSeconds}s</button>
-        <span>{clock(preview ?? time)} / {clock(duration || 0)}</span>
+        <button type="button" className="dock-skip" disabled={!allowed || !duration} onClick={() => command('skip', intervalSeconds)}>+{intervalSeconds}s</button>
+        <span className="dock-time">{clock(preview ?? time)} / {clock(duration || 0)}</span>
         <select aria-label="Seek interval" value={intervalSeconds} onChange={e => setIntervalSeconds(Number(e.target.value))}>{[5, 10, 15, 30].map(n => <option key={n} value={n}>{n}s</option>)}</select>
-        <input aria-label="Movie volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={e => { const n = Number(e.target.value); setVolume(n); if (video.current) video.current.volume = n }} />
-        <button onClick={() => void toggleFullscreen().catch(() => fail('Fullscreen unavailable.'))}>Room fullscreen</button>
+        <input className="dock-volume" aria-label="Movie volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={e => { const n = Number(e.target.value); setVolume(n); if (video.current) video.current.volume = n }} />
+        {dockMediaSlot}
+        <div className="dock-launchers">{dockLaunchers}</div>
+        <button type="button" className="dock-icon" aria-label="Room fullscreen" title="Room fullscreen" onClick={() => void toggleFullscreen().catch(() => fail('Fullscreen unavailable.'))}>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+        </button>
       </div>
+      {overlays}
     </div>
   </section>
 }

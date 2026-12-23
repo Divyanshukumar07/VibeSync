@@ -1,0 +1,191 @@
+import { useState, type ReactNode } from 'react'
+import { desktop, post, type Member, type PlaybackCommand, type Session, type View } from './client'
+
+function SettingsPerson({ member, self, decide, busy, control }: {
+  member: Member; self?: string; decide?: (action: string) => void; busy: boolean; control?: ReactNode
+}) {
+  return <li className="settings-member">
+    <span className="avatar" aria-hidden="true">{Array.from(member.name)[0]}</span>
+    <div className="identity"><bdi>{member.name}</bdi>{self === member.id && ' (you)'}
+      <small>{member.host ? 'Host' : '#' + member.id.slice(0, 6)} · {member.online ? 'Online' : 'Offline'}</small>
+      {member.device && <small>{member.device.connection} · {member.device.platform}{member.device.browser ? ` · ${member.device.browser} (reported)` : ''}
+        {member.device.verifiedLocal ? ' · Verified local app · Potential helper' : member.device.connection.startsWith('Windows app') ? ' · Potential helper candidate (unverified)' : ''}</small>}
+    </div>
+    {decide && <div className="actions">
+      <button type="button" disabled={busy} onClick={() => decide('reject')}>Reject</button>
+      <button type="button" disabled={busy} className="primary" onClick={() => decide('accept')}>Accept</button>
+    </div>}
+    {control}
+  </li>
+}
+
+function GuestInvite({ addresses, code }: { addresses: string[]; code: string }) {
+  const [address, select] = useState(addresses[0])
+  const [copied, setCopied] = useState(false)
+  const link = address + '/#join=' + code
+  return <div className="settings-invite">
+    {address ? <>
+      {addresses.length > 1 && <label>Network address
+        <select value={address} onChange={e => { select(e.target.value); setCopied(false) }}>
+          {addresses.map(a => <option key={a}>{a}</option>)}
+        </select>
+      </label>}
+      <label>Guest link<input readOnly value={link} onFocus={e => e.target.select()} /></label>
+      <button type="button" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(link)
+          setCopied(true)
+          window.setTimeout(() => setCopied(false), 2000)
+        } catch { window.prompt('Copy the guest link', link) }
+      }}>{copied ? 'Copied!' : 'Copy guest link'}</button>
+      <a href={desktop ? '/diagnostics.html?desktop=1' : address + '/diagnostics.html'} target={desktop ? undefined : '_blank'} rel="noopener">Check guest connection</a>
+    </> : <p>No private IPv4 address found. Connect to Wi-Fi and restart the server to share a link.</p>}
+  </div>
+}
+
+export function RoomSettingsPanel({
+  session,
+  view,
+  disabled,
+  busy,
+  error,
+  logPath,
+  onClose,
+  onAdmin,
+  onSendPlayback,
+  onOpenMovie,
+  onExitAction,
+  setError,
+  voiceSettingsSlot,
+  cameraSettingsSlot,
+}: {
+  session: Session
+  view: View
+  disabled: boolean
+  busy: boolean
+  error: string
+  logPath: string
+  onClose: () => void
+  onAdmin: (command: object) => void
+  onSendPlayback: (command: PlaybackCommand) => boolean
+  onOpenMovie?: () => void
+  onExitAction: () => void
+  setError: (msg: string) => void
+  voiceSettingsSlot?: ReactNode
+  cameraSettingsSlot?: ReactNode
+}) {
+  const waiting = view.waiting ?? []
+  return <section
+    className="settings-panel"
+    aria-label="Room settings"
+    onPointerDown={event => event.stopPropagation()}
+    onPointerUp={event => event.stopPropagation()}
+    onClick={event => event.stopPropagation()}
+    onKeyDown={event => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        onClose()
+      }
+    }}
+  >
+    <div className="settings-heading">
+      <h2>Room settings</h2>
+      <button type="button" aria-label="Close settings" onClick={onClose}>×</button>
+    </div>
+    <div className="settings-body">
+      {error && <p className="error" role="alert">{error}</p>}
+
+      {session.host && <section className="settings-section" aria-label="Invite and network">
+        <h3>Invite &amp; network</h3>
+        <GuestInvite addresses={session.addresses} code={view.code!} />
+      </section>}
+
+      {session.host && <section className="settings-section" aria-label="Access and join requests">
+        <h3>Access &amp; approvals</h3>
+        <label className="approval">
+          <span>Require approval<small>{view.approval ? 'Review each new join request.' : 'New guests enter immediately.'}</small></span>
+          <input type="checkbox" role="switch" checked={!!view.approval} disabled={disabled}
+            onChange={event => onAdmin({ action: 'policy', approval: event.target.checked })} />
+        </label>
+        <div className="settings-pending">
+          <h4 aria-live="polite">Join requests <span>{waiting.length}</span></h4>
+          {waiting.length === 0 ? <p>No one is waiting.</p> :
+            <ul>{waiting.map(member => <SettingsPerson key={member.id} member={member} busy={disabled}
+              decide={action => onAdmin({ action, id: member.id })} />)}</ul>}
+        </div>
+      </section>}
+
+      {session.host && <section className="settings-section" aria-label="Room permissions">
+        <h3>Room permissions</h3>
+        <label className="approval">
+          <span>Everyone can control playback</span>
+          <input type="checkbox" checked={!!view.control?.everyone} disabled={disabled}
+            onChange={e => onSendPlayback({ action: 'control-all', allowed: e.target.checked })} />
+        </label>
+        <label className="approval">
+          <span>Everyone can send chat</span>
+          <input type="checkbox" checked={view.chat?.enabled !== false} disabled={disabled}
+            onChange={e => onSendPlayback({ action: 'chat-all', allowed: e.target.checked })} />
+        </label>
+      </section>}
+
+      <section className="settings-section" aria-label="Members">
+        <h3>Members <span>{view.members?.length ?? 0}</span></h3>
+        <ul>{view.members?.map(member => <SettingsPerson key={member.id} member={member} self={view.self} busy={disabled}
+          control={session.host && !member.host && <div className="chat-member-controls">
+            <label className="member-control">Playback control
+              <select aria-label={`Playback control for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
+                value={view.control?.overrides?.[member.id] === undefined ? 'inherit' : view.control.overrides[member.id] ? 'allow' : 'deny'}
+                onChange={e => onSendPlayback({ action: 'control-member', id: member.id, allowed: e.target.value === 'inherit' ? null : e.target.value === 'allow' })}>
+                <option value="inherit">Room default</option><option value="allow">Allow</option><option value="deny">Deny</option>
+              </select>
+            </label>
+            <label className="member-control">Chat send
+              <select aria-label={`Chat send for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
+                value={view.chat?.overrides?.[member.id] === undefined ? 'inherit' : view.chat.overrides[member.id] ? 'allow' : 'deny'}
+                onChange={e => onSendPlayback({ action: 'chat-member', id: member.id, allowed: e.target.value === 'inherit' ? null : e.target.value === 'allow' })}>
+                <option value="inherit">Room default</option><option value="allow">Allow</option><option value="deny">Deny</option>
+              </select>
+            </label>
+            <label className="member-control">Chat receive
+              <select aria-label={`Chat receive for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
+                value={view.chat?.receiveBlocked?.[member.id] ? 'restrict' : 'allow'}
+                onChange={e => onSendPlayback({ action: 'chat-receive', id: member.id, allowed: e.target.value === 'allow' ? null : false })}>
+                <option value="allow">Allow</option><option value="restrict">Restrict</option>
+              </select>
+            </label>
+          </div>} />)}</ul>
+      </section>
+
+      <section className="settings-section" aria-label="Voice and camera">
+        <h3>Voice &amp; camera</h3>
+        {voiceSettingsSlot || cameraSettingsSlot ? <>
+          {voiceSettingsSlot}
+          {cameraSettingsSlot}
+        </> : <p className="settings-note">Voice and camera controls are planned for Milestones 3B and 3C.</p>}
+      </section>
+
+      <section className="settings-section" aria-label="Logs and diagnostics">
+        <h3>Logs &amp; diagnostics</h3>
+        {session.host && <div className="log-location">
+          <small>Operational log (IST)</small>
+          <p>{logPath || 'Log unavailable'}</p>
+          {desktop && <button type="button" disabled={!logPath || disabled}
+            onClick={() => void post('desktop/open-logs').catch(err => setError(err instanceof Error ? err.message : 'Could not open logs.'))}>
+            Open Logs
+          </button>}
+        </div>}
+        <a href={desktop ? '/diagnostics.html?desktop=1' : '/diagnostics.html'} target={desktop ? undefined : '_blank'} rel="noopener">
+          Check this connection
+        </a>
+      </section>
+
+      <section className="settings-section settings-actions" aria-label="Room actions">
+        {session.host && desktop && onOpenMovie && <button type="button" disabled={busy} onClick={onOpenMovie}>Open Movie</button>}
+        <button type="button" disabled={busy} className="leave" onClick={onExitAction}>
+          {session.host ? 'End room' : 'Leave room'}
+        </button>
+      </section>
+    </div>
+  </section>
+}
