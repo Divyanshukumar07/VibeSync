@@ -1,7 +1,10 @@
-/* Compact immersive watch-room layout (Milestone 3A.1) */
+/* Compact structured watch-room layout (Milestone 3A.2) */
 
+body:has(.room) #root {
+  width: min(1480px, calc(100% - 28px));
+}
 body:has(.room) header {
-  height: 54px;
+  height: 52px;
 }
 body:has(.room) .brand {
   font-size: 19px;
@@ -11,10 +14,88 @@ body:has(.room) .brand img {
 }
 
 .room.room-compact {
-  margin: 12px auto 24px;
+  margin: 10px auto 18px;
   display: flex;
   flex-direction: column;
+  gap: 10px;
+}
+
+/* Fullscreen target wraps movie, side chat, camera boundary, notifications, and settings. */
+.watch-shell {
+  width: 100%;
+  min-width: 0;
+}
+
+.watch-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  align-items: stretch;
+  transition: grid-template-columns .2s ease;
+}
+
+.watch-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.watch-side {
+  display: none;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+@media (min-width: 960px) {
+  .watch-grid.chat-open {
+    grid-template-columns: minmax(0, 1fr) 330px;
+  }
+  .watch-grid.chat-open .watch-side {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    max-height: calc(100vh - 122px);
+    position: sticky;
+    top: 10px;
+  }
+}
+
+/* On narrow/mobile screens, keep movie primary and render ChatPanel as a fixed bottom sheet. */
+@media (max-width: 959px) {
+  .watch-grid.chat-open .watch-side {
+    display: contents;
+  }
+}
+
+/* Reserved camera area below the movie in windowed mode (layout boundary for Milestone 3C). */
+.camera-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 62px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: #111616;
+  border: 1px dashed #2b3533;
+  color: var(--muted);
+}
+.camera-strip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: #8f9e99;
+}
+.camera-strip small {
+  margin: 0;
+  font-size: 12px;
+  color: #7c8a85;
 }
 
 .room-bar {
@@ -119,7 +200,7 @@ body:has(.room) .brand img {
   justify-content: center;
   text-align: center;
   gap: 14px;
-  min-height: clamp(240px, 50vh, 460px);
+  min-height: clamp(240px, 52vh, 480px);
   padding: 28px 20px;
   border-radius: 16px;
   background: radial-gradient(circle at 50% 35%, #17211f 0%, #0e1313 70%);
@@ -159,7 +240,7 @@ body:has(.room) .brand img {
 .quiet-indicators {
   display: none;
 }
-.movie-screen.playing.quiet .quiet-indicators {
+.movie-screen.playing.quiet .quiet-indicators:not(:empty) {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -337,5 +418,12 @@ body:has(.room) .brand img {
   }
   .no-movie-dock {
     flex-wrap: wrap;
+  }
+  .camera-strip {
+    flex-direction: column;
+    align-items: flex-start;
+    min-height: 52px;
+    padding: 8px 12px;
+    gap: 2px;
   }
 }

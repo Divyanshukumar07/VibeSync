@@ -3,21 +3,16 @@
 .room-overlay-bar .notifications { margin: 0 }
 .chat-trigger { position: relative }
 .chat-panel {
-  position: fixed;
-  right: 16px;
-  bottom: 84px;
-  width: min(340px, calc(100vw - 24px));
-  height: min(430px, calc(100vh - 140px));
   display: flex;
   flex-direction: column;
-  background: #17201fee;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #151b1b;
   color: #f3f6f1;
-  border: 1px solid #35433d;
-  box-shadow: 0 12px 35px #000a;
-  border-radius: 12px;
-  z-index: 205;
+  border: 1px solid #2b3432;
+  border-radius: 14px;
   overflow: hidden;
-  backdrop-filter: blur(8px);
 }
 .chat-heading {
   display: flex;
@@ -25,12 +20,11 @@
   justify-content: space-between;
   gap: 8px;
   padding: 10px 12px;
-  border-bottom: 1px solid #35433d;
-  cursor: grab;
+  border-bottom: 1px solid #2b3432;
+  cursor: default;
   user-select: none;
-  touch-action: none;
+  flex: none;
 }
-.chat-heading:active { cursor: grabbing }
 .chat-heading h2 { margin: 0; font-size: 16px; letter-spacing: -.02em }
 .chat-heading button { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; font-size: 18px; line-height: 1 }
 .chat-status { margin: 0; padding: 8px 12px; font-size: 12px; color: #b1bfb6; background: #101716; border-bottom: 1px solid #2b3432 }
@@ -79,14 +73,20 @@
 .chat-form input { margin: 0; padding: 9px 11px; font-size: 14px; flex: 1; min-width: 0 }
 .chat-form button { padding: 9px 14px; font-size: 13px; flex: none }
 .chat-member-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center }
-@media (max-width: 650px) {
+@media (max-width: 959px) {
   .chat-panel {
-    left: 8px !important;
-    right: 8px !important;
-    top: auto !important;
-    bottom: 72px !important;
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    top: auto;
+    bottom: 72px;
     width: auto;
     height: min(48vh, 360px);
+    background: #17201ff2;
+    border-color: #35433d;
+    box-shadow: 0 12px 35px #000a;
+    border-radius: 14px;
+    z-index: 205;
+    backdrop-filter: blur(8px);
   }
-  .chat-heading { cursor: default }
 }

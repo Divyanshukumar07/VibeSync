@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { post, type Session, type View, type PlaybackCommand, type SeekAck } from './client'
 import { correction, targetPosition, type Playback } from './Sync'
 import { toggleFullscreen } from './fullscreen'
@@ -136,7 +136,20 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
     v?.addEventListener('ended', align)
     return () => { window.clearInterval(interval); v?.removeEventListener('loadedmetadata', align); v?.removeEventListener('canplay', align); v?.removeEventListener('ended', align) }
   }, [playback, clockOffset, movie.id, session.host, send, seekAck])
-  function activity() { hide(false); window.clearTimeout(timer.current); timer.current = window.setTimeout(() => hide(true), 3000) }
+  const activity = useCallback(() => {
+    hide(false)
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => hide(true), 3000)
+  }, [])
+  // Restart the ~3s inactivity timer whenever playback starts or fullscreen changes.
+  useEffect(() => {
+    if (playing) activity()
+  }, [playing, activity])
+  useEffect(() => {
+    const onFsChange = () => activity()
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => document.removeEventListener('fullscreenchange', onFsChange)
+  }, [activity])
   function togglePlayback() {
     if (!allowed || !duration) return
     if (!playback.playing && video.current && video.current.currentTime >= duration - 0.05) command('seek', 0)
@@ -185,6 +198,11 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
       lastPointer.current = { x: event.clientX, y: event.clientY }; activity()
     }} onPointerDown={activity} onKeyDown={activity}>
       <div className="movie-surface" onPointerUp={event => {
+        const isFullscreen = Boolean(document.fullscreenElement || document.documentElement.classList.contains('native-fullscreen'))
+        if (hidden && isFullscreen && event.pointerType === 'touch') {
+          activity()
+          return
+        }
         activity()
         if (!allowed || !duration || event.button !== 0) return
         const target = event.target
@@ -228,7 +246,11 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
         <input className="dock-volume" aria-label="Movie volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={e => { const n = Number(e.target.value); setVolume(n); if (video.current) video.current.volume = n }} />
         {dockMediaSlot}
         <div className="dock-launchers">{dockLaunchers}</div>
-        <button type="button" className="dock-icon" aria-label="Room fullscreen" title="Room fullscreen" onClick={() => void toggleFullscreen().catch(() => fail('Fullscreen unavailable.'))}>
+        <button type="button" className="dock-icon" aria-label="Room fullscreen" title="Room fullscreen" onClick={event => {
+          if (event.detail > 0) event.currentTarget.blur()
+          activity()
+          void toggleFullscreen().catch(() => fail('Fullscreen unavailable.'))
+        }}>
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
         </button>
       </div>

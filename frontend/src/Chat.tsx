@@ -25,8 +25,10 @@ export type ChatFeedEvent = {
   seq: number
 }
 
-// Keep chat state in Room so movie switches and fullscreen transitions preserve
-// history, unread state, and panel position independently of room notifications.
+export const DESKTOP_LAYOUT_QUERY = '(min-width: 960px)'
+
+// Keep chat state in Room so movie switches, window resizes, and fullscreen transitions
+// preserve history, unread state, and the user's open/closed choice for the room session.
 export function useChat(options: {
   feed?: ChatFeedEvent
   chatAck?: ChatAck
@@ -35,7 +37,7 @@ export function useChat(options: {
   sendChat: (text: string, requestId: string) => boolean
 }) {
   const { feed, chatAck, chatState, selfId, sendChat } = options
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(() => typeof window !== 'undefined' && window.matchMedia(DESKTOP_LAYOUT_QUERY).matches)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [readThrough, setReadThrough] = useState(0)
   const [draft, setDraft] = useState('')
@@ -210,6 +212,10 @@ export function ChatPanel({ state, connected }: { state: ReturnType<typeof useCh
   // Re-clamp floating position whenever the viewport changes size or fullscreen toggles.
   useEffect(() => {
     const clamp = () => {
+      if (window.matchMedia(DESKTOP_LAYOUT_QUERY).matches) {
+        setPosition(null)
+        return
+      }
       setPosition(current => {
         if (!current || !panelRef.current) return current
         const rect = panelRef.current.getBoundingClientRect()
@@ -225,7 +231,8 @@ export function ChatPanel({ state, connected }: { state: ReturnType<typeof useCh
   }, [])
 
   function onHeaderPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (window.matchMedia('(max-width: 650px)').matches) return
+    // Docked desktop side panel is anchored in the watch grid; mobile uses a bottom sheet.
+    if (window.matchMedia(DESKTOP_LAYOUT_QUERY).matches || window.matchMedia('(max-width: 959px)').matches) return
     if ((event.target as HTMLElement).closest('button')) return
     const panel = panelRef.current
     if (!panel) return

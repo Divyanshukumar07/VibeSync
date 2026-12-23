@@ -10,7 +10,7 @@ async function refreshNativeState() {
 export async function toggleFullscreen() {
   if (desktop) { await post('desktop/fullscreen'); await refreshNativeState(); return }
   if (document.fullscreenElement) { await document.exitFullscreen(); return }
-  const watchRoom = document.querySelector<HTMLElement>('.movie') ?? document.documentElement
+  const watchRoom = document.querySelector<HTMLElement>('.watch-shell') ?? document.querySelector<HTMLElement>('.movie') ?? document.documentElement
   await watchRoom.requestFullscreen()
 }
 

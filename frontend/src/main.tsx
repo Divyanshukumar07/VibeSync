@@ -200,9 +200,8 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
     {pendingCount > 0 && <button type="button" className="quiet-dot pending" data-testid="quiet-pending-dot" aria-label={`${pendingCount} pending join request${pendingCount === 1 ? '' : 's'}`} onClick={notificationState.openPanel} />}
   </>
 
-  // Active panels render outside the fading dock so opened overlays remain visible in fullscreen.
+  // Active floating panels (Notifications, Settings) render inside .watch-shell so fullscreen includes them.
   const overlays = <>
-    <ChatPanel state={chatState} connected={connected} />
     <NotificationsPanel state={notificationState} waiting={waiting} disabled={disabled} error={error}
       decide={session.host ? (id, action) => void send({ action, id }) : undefined} />
     {settingsOpen && <RoomSettingsPanel
@@ -220,6 +219,11 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
       setError={setError}
     />}
   </>
+
+  const cameraStrip = <section className="camera-strip" aria-label="Participant camera area">
+    <span className="camera-strip-label">Cameras</span>
+    <small>Reserved for participant facecams (Milestone 3C).</small>
+  </section>
 
   const movieReady = connected && view.movie && view.playback
   return <main className="room room-compact">
@@ -240,30 +244,39 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
       <div className="room-bar-right">{leave}</div>
     </div>
     {feedback}
-    {movieReady ? <MoviePlayer
-      key={view.movie!.id}
-      movie={view.movie!}
-      session={session}
-      playback={view.playback!}
-      allowed={!!view.control?.allowed}
-      clockOffset={clockOffset}
-      send={sendPlayback}
-      seekAck={seekAck}
-      dockLaunchers={dockLaunchers}
-      overlays={overlays}
-      quietIndicators={quietIndicators}
-    /> : <>
-      <section className="no-movie-stage" aria-label="Waiting for movie">
-        <h1>{view.movie ? 'Reconnecting to movie…' : session.host ? 'Ready to watch' : 'Waiting for movie'}</h1>
-        <p>{view.movie ? 'Reconnect to resume synchronized playback.' : session.host ? (desktop ? 'Choose a local MP4 or WebM file to start the watch party.' : 'Select a movie in the Windows desktop app to start watching.') : 'The host hasn’t started a movie yet. Chat and room settings are ready below.'}</p>
-        {session.host && desktop && !view.movie && <button type="button" className="primary" disabled={busy} onClick={() => void openMoviePicker()}>Open Movie</button>}
-      </section>
-      <div className="no-movie-dock">
-        <span className="no-movie-dock-hint">{view.members?.length ?? 1} in room{pendingCount > 0 ? ` · ${pendingCount} waiting` : ''}</span>
-        <div className="dock-launchers">{dockLaunchers}</div>
+    <div className="watch-shell">
+      <div className={'watch-grid' + (chatState.open ? ' chat-open' : '')}>
+        <div className="watch-main">
+          {movieReady ? <MoviePlayer
+            key={view.movie!.id}
+            movie={view.movie!}
+            session={session}
+            playback={view.playback!}
+            allowed={!!view.control?.allowed}
+            clockOffset={clockOffset}
+            send={sendPlayback}
+            seekAck={seekAck}
+            dockLaunchers={dockLaunchers}
+            quietIndicators={quietIndicators}
+          /> : <>
+            <section className="no-movie-stage" aria-label="Waiting for movie">
+              <h1>{view.movie ? 'Reconnecting to movie…' : session.host ? 'Ready to watch' : 'Waiting for movie'}</h1>
+              <p>{view.movie ? 'Reconnect to resume synchronized playback.' : session.host ? (desktop ? 'Choose a local MP4 or WebM file to start the watch party.' : 'Select a movie in the Windows desktop app to start watching.') : 'The host hasn’t started a movie yet. Chat and room settings are ready below.'}</p>
+              {session.host && desktop && !view.movie && <button type="button" className="primary" disabled={busy} onClick={() => void openMoviePicker()}>Open Movie</button>}
+            </section>
+            <div className="no-movie-dock">
+              <span className="no-movie-dock-hint">{view.members?.length ?? 1} in room{pendingCount > 0 ? ` · ${pendingCount} waiting` : ''}</span>
+              <div className="dock-launchers">{dockLaunchers}</div>
+            </div>
+          </>}
+          {cameraStrip}
+        </div>
+        <aside className="watch-side" aria-label="Room chat column">
+          <ChatPanel state={chatState} connected={connected} />
+        </aside>
       </div>
       {overlays}
-    </>}
+    </div>
   </main>
 }
 
