@@ -5,6 +5,7 @@ import './style.css'
 import { MoviePlayer } from './MoviePlayer'
 import { restoreNativeFullscreen, toggleFullscreen } from './fullscreen'
 import { Notifications, useNotifications } from './Notifications'
+import { Chat, useChat } from './Chat'
 
 const initialCode = new URLSearchParams(location.hash.slice(1)).get('join')?.toUpperCase().slice(0, 8) || ''
 
@@ -134,10 +135,11 @@ function Person({ member, self, decide, busy, control }: {
 }
 
 function Room({ session, exit }: { session: Session; exit: () => void }) {
-  const { view, connected, clockOffset, sendPlayback, seekAck } = useLive(session)
+  const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat } = useLive(session)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const notificationState = useNotifications(view?.notifications)
+  const chatState = useChat({ feed: chatFeed, chatAck, chatState: view?.chat, selfId: view?.self, sendChat })
   const [logPath, setLogPath] = useState('')
   useEffect(() => {
     if (session.host) void post<{path: string}>('logs').then(result => setLogPath(result.path)).catch(() => {})
@@ -178,6 +180,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
   const waiting = view.waiting ?? []
   const notifications = <Notifications state={notificationState} waiting={waiting} disabled={disabled} error={error}
     decide={session.host ? (id, action) => void send({ action, id }) : undefined} />
+  const chat = <Chat state={chatState} connected={connected} />
   return <main className="room">
     <div className="roomhead"><h1>{session.host ? 'Your room' : 'In the room'}</h1>{leave}</div>
     {feedback}
@@ -188,14 +191,15 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
         if (!response.ok) throw new Error((await response.json()).error || 'Cannot open movie.')
       } catch (err) { setError(message(err)) } finally { setBusy(false) }
     }}>Open Movie</button>}
-    {connected && view.movie && view.playback ? <MoviePlayer key={view.movie.id} movie={view.movie} session={session} playback={view.playback} allowed={!!view.control?.allowed} clockOffset={clockOffset} send={sendPlayback} seekAck={seekAck} notifications={notifications} /> :
-      <>{notifications}<p>{view.movie ? 'Reconnect to resume movie access.' : 'The host can select a movie in the Windows app.'}</p></>}
+    {connected && view.movie && view.playback ? <MoviePlayer key={view.movie.id} movie={view.movie} session={session} playback={view.playback} allowed={!!view.control?.allowed} clockOffset={clockOffset} send={sendPlayback} seekAck={seekAck} notifications={notifications} chat={chat} /> :
+      <><div className="room-overlay-bar">{chat}{notifications}</div><p>{view.movie ? 'Reconnect to resume movie access.' : 'The host can select a movie in the Windows app.'}</p></>}
     <div className="columns">
       {session.host && <aside className="panel">
         <Invite addresses={session.addresses} code={view.code!} />
         <Approval checked={!!view.approval} disabled={disabled}
           change={approval => void send({ action: 'policy', approval })} />
         <label className="approval"><span>Everyone can control playback</span><input type="checkbox" checked={!!view.control?.everyone} disabled={disabled} onChange={e => sendPlayback({ action: 'control-all', allowed: e.target.checked })} /></label>
+        <label className="approval"><span>Everyone can send chat</span><input type="checkbox" checked={view.chat?.enabled !== false} disabled={disabled} onChange={e => sendPlayback({ action: 'chat-all', allowed: e.target.checked })} /></label>
         <div className="log-location"><small>Operational log (IST)</small><p>{logPath || 'Log unavailable'}</p>
           {desktop && <button disabled={!logPath || disabled} onClick={() => void post('desktop/open-logs').catch(err => setError(message(err)))}>Open Logs</button>}</div>
         {waiting.length > 0 && <small>Existing requests still need a decision.</small>}
@@ -210,12 +214,29 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
         <section>
           <h2>Members <span>{view.members?.length}</span></h2>
           <ul>{view.members?.map(member => <Person key={member.id} member={member} self={view.self} busy={disabled}
-            control={session.host && !member.host && <label className="member-control">Playback control
-              <select aria-label={`Playback control for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
-                value={view.control?.overrides?.[member.id] === undefined ? 'inherit' : view.control.overrides[member.id] ? 'allow' : 'deny'}
-                onChange={e => sendPlayback({ action: 'control-member', id: member.id, allowed: e.target.value === 'inherit' ? null : e.target.value === 'allow' })}>
-                <option value="inherit">Room default</option><option value="allow">Allow</option><option value="deny">Deny</option>
-              </select></label>} />)}</ul>
+            control={session.host && !member.host && <div className="chat-member-controls">
+              <label className="member-control">Playback control
+                <select aria-label={`Playback control for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
+                  value={view.control?.overrides?.[member.id] === undefined ? 'inherit' : view.control.overrides[member.id] ? 'allow' : 'deny'}
+                  onChange={e => sendPlayback({ action: 'control-member', id: member.id, allowed: e.target.value === 'inherit' ? null : e.target.value === 'allow' })}>
+                  <option value="inherit">Room default</option><option value="allow">Allow</option><option value="deny">Deny</option>
+                </select>
+              </label>
+              <label className="member-control">Chat send
+                <select aria-label={`Chat send for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
+                  value={view.chat?.overrides?.[member.id] === undefined ? 'inherit' : view.chat.overrides[member.id] ? 'allow' : 'deny'}
+                  onChange={e => sendPlayback({ action: 'chat-member', id: member.id, allowed: e.target.value === 'inherit' ? null : e.target.value === 'allow' })}>
+                  <option value="inherit">Room default</option><option value="allow">Allow</option><option value="deny">Deny</option>
+                </select>
+              </label>
+              <label className="member-control">Chat receive
+                <select aria-label={`Chat receive for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
+                  value={view.chat?.receiveBlocked?.[member.id] ? 'restrict' : 'allow'}
+                  onChange={e => sendPlayback({ action: 'chat-receive', id: member.id, allowed: e.target.value === 'allow' ? null : false })}>
+                  <option value="allow">Allow</option><option value="restrict">Restrict</option>
+                </select>
+              </label>
+            </div>} />)}</ul>
         </section>
       </div>
     </div>

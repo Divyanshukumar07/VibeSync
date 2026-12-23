@@ -194,3 +194,79 @@ func TestDesktopCookieCannotBeUsedFromLAN(t *testing.T) {
 		t.Fatal("desktop controls exposed to LAN")
 	}
 }
+
+func TestGuestAdapterForwardsChatAndBlocksHostChatCommands(t *testing.T) {
+	rooms := &room.Store{}
+	owner, _ := rooms.Create("Owner", false)
+	host, _ := rooms.Subscribe(owner, true)
+	defer host.Close()
+	defer rooms.Admin(owner, room.Command{Action: "end"})
+	state, _ := host.Snapshot()
+	remote := httptest.NewServer(server.New(rooms, http.NotFoundHandler(), nil))
+	defer remote.Close()
+	target := strings.TrimPrefix(remote.URL, "http://")
+	d := newDesktop()
+	_, data, err := d.remote(context.Background(), target, "join", map[string]string{"name": "Viewer", "code": state.Code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var credentials struct{ Token string }
+	json.Unmarshal(data, &credentials)
+	d.target, d.token = target, credentials.Token
+	local := httptest.NewServer(server.New(&room.Store{}, http.NotFoundHandler(), nil, d))
+	defer local.Close()
+
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(local.URL, "http")+"/api/desktop/live", http.Header{"Origin": {local.URL}, "Cookie": {"vs_desktop=" + d.secret}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err = c.WriteJSON(map[string]any{"token": credentials.Token, "host": false}); err != nil {
+		t.Fatal(err)
+	}
+	// Wait for admitted view.
+	for {
+		var env struct {
+			Status string `json:"status"`
+		}
+		if err = c.ReadJSON(&env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Status == "admitted" {
+			break
+		}
+	}
+
+	// Spoofed host command MUST be dropped by desktop proxy and never disable chat.
+	if err = c.WriteJSON(map[string]any{"action": "chat-all", "allowed": false}); err != nil {
+		t.Fatal(err)
+	}
+	// Regular chat-send MUST be forwarded and succeed.
+	if err = c.WriteJSON(map[string]any{"action": "chat-send", "text": "from-desktop", "requestId": "d-1"}); err != nil {
+		t.Fatal(err)
+	}
+	var gotAck, gotMsg bool
+	for !gotAck || !gotMsg {
+		var env struct {
+			ChatMessages []room.ChatMessage `json:"chatMessages"`
+			ChatAck      *struct {
+				ID       string `json:"id"`
+				Accepted bool   `json:"accepted"`
+			} `json:"chatAck"`
+		}
+		if err = c.ReadJSON(&env); err != nil {
+			t.Fatal(err)
+		}
+		if env.ChatAck != nil && env.ChatAck.ID == "d-1" && env.ChatAck.Accepted {
+			gotAck = true
+		}
+		if len(env.ChatMessages) > 0 && env.ChatMessages[0].Text == "from-desktop" {
+			gotMsg = true
+		}
+	}
+	hView, _ := host.Snapshot()
+	if hView.Chat == nil || !hView.Chat.Enabled {
+		t.Fatalf("desktop proxy allowed host chat-all spoof: %+v", hView.Chat)
+	}
+}

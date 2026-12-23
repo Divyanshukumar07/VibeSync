@@ -304,7 +304,7 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upstream.Close()
-	upstream.SetReadLimit(64 * 1024)
+	upstream.SetReadLimit(1024 * 1024)
 	upstream.SetPingHandler(func(data string) error {
 		upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
 		return upstream.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(5*time.Second))
@@ -316,17 +316,49 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		c.SetReadLimit(4096)
 		c.SetReadDeadline(time.Time{})
 		defer upstream.Close()
 		for {
-			var command room.PlaybackCommand
-			if c.ReadJSON(&command) != nil {
+			kind, raw, err := c.ReadMessage()
+			if err != nil || kind != websocket.TextMessage {
 				return
+			}
+			var command struct {
+				RequestID string   `json:"requestId,omitempty"`
+				Action    string   `json:"action"`
+				MovieID   string   `json:"movieId,omitempty"`
+				Position  *float64 `json:"position,omitempty"`
+				ID        string   `json:"id,omitempty"`
+				Allowed   *bool    `json:"allowed,omitempty"`
+				Text      string   `json:"text,omitempty"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if dec.Decode(&command) != nil || dec.Decode(new(any)) != io.EOF {
+				continue
 			}
 			switch command.Action {
 			case "play", "pause", "seek", "skip", "playback-error":
+				fwd := room.PlaybackCommand{
+					RequestID: command.RequestID,
+					Action:    command.Action,
+					MovieID:   command.MovieID,
+					Position:  command.Position,
+				}
 				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if upstream.WriteJSON(command) != nil {
+				if upstream.WriteJSON(fwd) != nil {
+					return
+				}
+			case "chat-send":
+				// Never forward host-only chat permission actions or client identity fields.
+				fwd := struct {
+					Action    string `json:"action"`
+					Text      string `json:"text"`
+					RequestID string `json:"requestId,omitempty"`
+				}{Action: "chat-send", Text: command.Text, RequestID: command.RequestID}
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(fwd) != nil {
 					return
 				}
 			}

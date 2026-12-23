@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { newerSnapshot, type Playback } from './Sync'
+import type { ChatMessage } from './chatUtils'
+
+export type { ChatMessage }
+export type ChatState = {
+  enabled: boolean
+  canSend: boolean
+  canReceive: boolean
+  overrides?: Record<string, boolean>
+  receiveBlocked?: Record<string, boolean>
+}
+export type ChatAck = { id: string; accepted: boolean; error?: string }
+export type ChatFeed = { kind: 'history' | 'live'; messages: ChatMessage[]; seq: number }
 
 export type Device = { connection: string; platform: string; browser?: string; verifiedLocal?: boolean }
 export type Member = { id: string; name: string; host: boolean; online: boolean; device?: Device }
@@ -10,6 +22,7 @@ export type View = {
   playback?: Playback
   serverTime?: number
   control?: { allowed: boolean; everyone: boolean; overrides?: Record<string, boolean> }
+  chat?: ChatState
   movie?: { id: string; name: string; size: number; type: string }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
   self?: string
@@ -21,8 +34,8 @@ export type View = {
 
 export type PlaybackCommand =
   | { action: 'play' | 'pause' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
-  | { action: 'control-all'; allowed: boolean }
-  | { action: 'control-member'; id: string; allowed: boolean | null }
+  | { action: 'control-all' | 'chat-all'; allowed: boolean }
+  | { action: 'control-member' | 'chat-member' | 'chat-receive'; id: string; allowed: boolean | null }
   | { action: 'playback-error' }
 
 export type SeekAck = { id: string; accepted: boolean; revision: number }
@@ -78,11 +91,19 @@ export function useLive(session: Session) {
   const [connected, setConnected] = useState(false)
   const [clockOffset, setClockOffset] = useState(0)
   const [seekAck, setSeekAck] = useState<SeekAck>()
+  const [chatFeed, setChatFeed] = useState<ChatFeed>()
+  const [chatAck, setChatAck] = useState<ChatAck>()
+  const chatSeq = useRef(0)
   const active = useRef<WebSocket | null>(null)
   const latest = useRef<View | undefined>(undefined)
   const sendPlayback = useCallback((command: PlaybackCommand) => {
     if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
     active.current.send(JSON.stringify(command))
+    return true
+  }, [])
+  const sendChat = useCallback((text: string, requestId: string) => {
+    if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
+    active.current.send(JSON.stringify({ action: 'chat-send', text, requestId }))
     return true
   }, [])
   useEffect(() => {
@@ -96,8 +117,24 @@ export function useLive(session: Session) {
       socket.onopen = () => socket.send(JSON.stringify(session.host ? { host: true } : { token: session.token }))
       socket.onmessage = event => {
         if (stopped || current !== socket) return
-        const message: View & { ack?: SeekAck } = JSON.parse(event.data)
+        const message: View & {
+          ack?: SeekAck
+          chatAck?: ChatAck
+          chatHistory?: ChatMessage[]
+          chatMessages?: ChatMessage[]
+        } = JSON.parse(event.data)
         if (message.ack) { setSeekAck(message.ack); return }
+        if (message.chatAck) { setChatAck(message.chatAck); return }
+        if (message.chatHistory) {
+          chatSeq.current += 1
+          setChatFeed({ kind: 'history', messages: message.chatHistory, seq: chatSeq.current })
+          return
+        }
+        if (message.chatMessages) {
+          chatSeq.current += 1
+          setChatFeed({ kind: 'live', messages: message.chatMessages, seq: chatSeq.current })
+          return
+        }
         const next = message
         if (!newerSnapshot(latest.current?.playback, next.playback)) return
         latest.current = next
@@ -138,5 +175,5 @@ export function useLive(session: Session) {
       socket.close()
     }
   }, [session])
-  return { view, connected, clockOffset, sendPlayback, seekAck }
+  return { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat }
 }

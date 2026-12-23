@@ -1,7 +1,10 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"reflect"
 	"time"
@@ -53,8 +56,9 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sub.Close()
 
-	// Read playback commands on the authenticated socket. Snapshots have a
-	// single writer, and room mutations are serialized by the store.
+	// Read playback and chat commands on the authenticated socket. Snapshots and
+	// chat frames share a single writer, and room mutations are serialized by the store.
+	conn.SetReadLimit(4096)
 	done := make(chan struct{})
 	stop := make(chan struct{})
 	defer close(stop)
@@ -63,30 +67,93 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		Accepted bool   `json:"accepted"`
 		Revision uint64 `json:"revision"`
 	}
+	type chatAcknowledgment struct {
+		ID       string `json:"id"`
+		Accepted bool   `json:"accepted"`
+		Error    string `json:"error,omitempty"`
+	}
+	type socketCommand struct {
+		RequestID string   `json:"requestId,omitempty"`
+		Action    string   `json:"action"`
+		MovieID   string   `json:"movieId,omitempty"`
+		Position  *float64 `json:"position,omitempty"`
+		ID        string   `json:"id,omitempty"`
+		Allowed   *bool    `json:"allowed,omitempty"`
+		Text      string   `json:"text,omitempty"`
+	}
 	acks := make(chan acknowledgment, 16)
+	chatAcks := make(chan chatAcknowledgment, 16)
 	refresh := func(string) error { return conn.SetReadDeadline(time.Now().Add(3 * heartbeat)) }
 	_ = refresh("")
 	conn.SetPongHandler(refresh)
 	go func() {
 		defer close(done)
 		for {
-			var command room.PlaybackCommand
-			if err := conn.ReadJSON(&command); err != nil {
+			kind, raw, err := conn.ReadMessage()
+			if err != nil {
 				return
 			}
-			accepted := a.limits.allow(ip, "playback", 120, time.Now()) && sub.ApplyPlayback(command) == nil
-			if command.RequestID != "" && len(command.RequestID) <= 64 && command.Action == "seek" {
-				ack := acknowledgment{ID: command.RequestID, Accepted: accepted}
-				if accepted {
-					view, _ := sub.Snapshot()
-					if view.Playback != nil {
-						ack.Revision = view.Playback.Revision
+			if kind != websocket.TextMessage {
+				return
+			}
+			var cmd socketCommand
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&cmd); err != nil || dec.Decode(new(any)) != io.EOF {
+				if cmd.Action == "chat-send" && cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case chatAcks <- chatAcknowledgment{ID: cmd.RequestID, Accepted: false, Error: "Invalid chat message."}:
+					case <-stop:
+						return
+					default:
 					}
 				}
-				select {
-				case acks <- ack:
-				case <-stop:
-					return
+				continue
+			}
+			switch cmd.Action {
+			case "chat-send":
+				ack := chatAcknowledgment{ID: cmd.RequestID}
+				if !a.limits.allow(ip, "chat", 60, time.Now()) {
+					ack.Error = room.ErrChatRate.Error()
+				} else if _, err := sub.SendChat(cmd.Text); err != nil {
+					ack.Error = err.Error()
+				} else {
+					ack.Accepted = true
+				}
+				if cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case chatAcks <- ack:
+					case <-stop:
+						return
+					default:
+					}
+				}
+			case "chat-all", "chat-member", "chat-receive":
+				_ = a.limits.allow(ip, "chat-perm", 120, time.Now()) && sub.ApplyChatPermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
+			default:
+				command := room.PlaybackCommand{
+					RequestID: cmd.RequestID,
+					Action:    cmd.Action,
+					MovieID:   cmd.MovieID,
+					Position:  cmd.Position,
+					ID:        cmd.ID,
+					Allowed:   cmd.Allowed,
+				}
+				accepted := a.limits.allow(ip, "playback", 120, time.Now()) && sub.ApplyPlayback(command) == nil
+				if command.RequestID != "" && len(command.RequestID) <= 64 && command.Action == "seek" {
+					ack := acknowledgment{ID: command.RequestID, Accepted: accepted}
+					if accepted {
+						view, _ := sub.Snapshot()
+						if view.Playback != nil {
+							ack.Revision = view.Playback.Revision
+						}
+					}
+					select {
+					case acks <- ack:
+					case <-stop:
+						return
+					default:
+					}
 				}
 			}
 		}
@@ -96,6 +163,7 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 	var last room.View
 	for {
 		view, changed := sub.Snapshot()
+		// Emit playback and permission snapshots first so sync is never delayed by chat.
 		// Do not reveal other users' activity to waiting sockets via redundant frames.
 		if !reflect.DeepEqual(last, view) {
 			conn.SetWriteDeadline(time.Now().Add(timeout))
@@ -116,6 +184,27 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		if view.Status != "pending" && view.Status != "admitted" {
 			return
 		}
+		if view.Status == "admitted" {
+			if msgs, isHistory, ok := sub.DrainChat(); ok {
+				conn.SetWriteDeadline(time.Now().Add(timeout))
+				var err error
+				if isHistory {
+					if msgs == nil {
+						msgs = []room.ChatMessage{}
+					}
+					err = conn.WriteJSON(struct {
+						ChatHistory []room.ChatMessage `json:"chatHistory"`
+					}{msgs})
+				} else {
+					err = conn.WriteJSON(struct {
+						ChatMessages []room.ChatMessage `json:"chatMessages"`
+					}{msgs})
+				}
+				if err != nil {
+					return
+				}
+			}
+		}
 		select {
 		case <-done:
 			return
@@ -125,6 +214,13 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 			if conn.WriteJSON(struct {
 				Ack acknowledgment `json:"ack"`
 			}{ack}) != nil {
+				return
+			}
+		case cack := <-chatAcks:
+			conn.SetWriteDeadline(time.Now().Add(timeout))
+			if conn.WriteJSON(struct {
+				ChatAck chatAcknowledgment `json:"chatAck"`
+			}{cack}) != nil {
 				return
 			}
 		case <-ticker.C:

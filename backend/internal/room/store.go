@@ -39,6 +39,7 @@ type View struct {
 	Notifications []Notification `json:"notifications,omitempty"`
 	Playback      *Playback      `json:"playback,omitempty"`
 	Control       *Control       `json:"control,omitempty"`
+	Chat          *ChatState     `json:"chat,omitempty"`
 	Movie         *Movie         `json:"movie,omitempty"`
 	Status        string         `json:"status"`
 	Self          string         `json:"self,omitempty"`
@@ -56,8 +57,12 @@ type Command struct {
 }
 
 type participant struct {
-	everConnected bool
-	control       *bool
+	everConnected   bool
+	control         *bool
+	chatSend        *bool
+	chatReceive     *bool
+	chatAllowedFrom uint64
+	chatTimes       []time.Time
 	Member
 	token       string
 	status      string
@@ -73,6 +78,9 @@ type Store struct {
 	Logger          *logs.Logger
 	events          []Notification
 	eventID         uint64
+	chat            []ChatMessage
+	chatID          uint64
+	chatDisabled    bool
 	playback        Playback
 	controlEveryone bool
 	movie           *movieFile
@@ -216,6 +224,9 @@ func (s *Store) Admin(token string, c Command) error {
 		s.Record(logs.RoomEnded)
 		s.events = nil
 		s.eventID = 0
+		s.chat = nil
+		s.chatID = 0
+		s.chatDisabled = false
 		s.playback = Playback{}
 		s.controlEveryone = false
 		if s.movie != nil {
@@ -270,10 +281,12 @@ func (s *Store) Leave(token string) error {
 }
 
 type Subscription struct {
-	closed bool // protected by store.mu
-	store  *Store
-	person *participant
-	once   sync.Once
+	closed          bool // protected by store.mu
+	chatInitialized bool // protected by store.mu
+	chatCursor      uint64
+	store           *Store
+	person          *participant
+	once            sync.Once
 }
 
 func (s *Store) Subscribe(token string, host bool, devices ...Device) (*Subscription, error) {
@@ -353,11 +366,20 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 		}
 	}
 	v.Control = &Control{Allowed: s.canControl(p), Everyone: s.controlEveryone}
+	v.Chat = &ChatState{Enabled: !s.chatDisabled, CanSend: s.canChatSend(p), CanReceive: s.canChatReceive(p)}
 	if p.Host {
 		v.Control.Overrides = make(map[string]bool)
+		v.Chat.Overrides = make(map[string]bool)
+		v.Chat.ReceiveBlocked = make(map[string]bool)
 		for _, other := range s.people {
 			if other.control != nil {
 				v.Control.Overrides[other.ID] = *other.control
+			}
+			if other.chatSend != nil {
+				v.Chat.Overrides[other.ID] = *other.chatSend
+			}
+			if other.chatReceive != nil && !*other.chatReceive {
+				v.Chat.ReceiveBlocked[other.ID] = true
 			}
 		}
 	}

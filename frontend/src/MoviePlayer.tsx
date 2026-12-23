@@ -4,11 +4,12 @@ import { correction, targetPosition, type Playback } from './Sync'
 import { toggleFullscreen } from './fullscreen'
 import './movie.css'
 
-export function MoviePlayer({ movie, session, playback, allowed, clockOffset, send, seekAck, notifications }: {
+export function MoviePlayer({ movie, session, playback, allowed, clockOffset, send, seekAck, notifications, chat }: {
   movie: NonNullable<View['movie']>; session: Session; playback: Playback; allowed: boolean;
   clockOffset: number; send: (command: PlaybackCommand) => boolean
   seekAck?: SeekAck
   notifications?: ReactNode
+  chat?: ReactNode
 }) {
   const video = useRef<HTMLVideoElement>(null)
   const timer = useRef<number>(0)
@@ -107,7 +108,7 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       const target = event.target
-      if (target instanceof HTMLElement && target.closest('.notifications')) return
+      if (target instanceof HTMLElement && target.closest('.notifications, .chat-widget')) return
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('textarea, select, input:not([aria-label="Seek movie"])'))) return
       if (event.altKey || event.ctrlKey || event.metaKey || !allowed || !duration) return
       if (!['ArrowLeft', 'ArrowRight', ' '].includes(event.key)) return
@@ -166,6 +167,7 @@ export function MoviePlayer({ movie, session, playback, allowed, clockOffset, se
         onTimeUpdate={() => setTime(video.current?.currentTime || 0)}
         onError={() => { send({ action: 'playback-error' }); setStatus('Playback unavailable'); fail('Cannot play this movie. The codec may be unsupported, or the host connection was lost. Try MP4 containing H.264 video and AAC audio. MKV/AVI and all MP4 codecs are not supported.') }} /></div>
       {notifications}
+      {chat}
       <div className="movie-overlay" aria-live="polite">{error || (status === 'Buffering…' || status === 'Syncing…' ? status : '')}</div>
       <div className="movie-controls" onFocus={activity}>
         {blocked && playback.playing && <button onClick={() => {
