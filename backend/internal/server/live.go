@@ -56,9 +56,9 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sub.Close()
 
-	// Read playback and chat commands on the authenticated socket. Snapshots and
-	// chat frames share a single writer, and room mutations are serialized by the store.
-	conn.SetReadLimit(4096)
+	// Read playback, chat, and voice signaling commands on the authenticated socket.
+	// Snapshots, chat, and point-to-point signaling share one non-blocking writer loop.
+	conn.SetReadLimit(16384)
 	done := make(chan struct{})
 	stop := make(chan struct{})
 	defer close(stop)
@@ -72,17 +72,28 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		Accepted bool   `json:"accepted"`
 		Error    string `json:"error,omitempty"`
 	}
+	type voiceAcknowledgment struct {
+		ID       string `json:"id"`
+		Accepted bool   `json:"accepted"`
+		Error    string `json:"error,omitempty"`
+	}
 	type socketCommand struct {
-		RequestID string   `json:"requestId,omitempty"`
-		Action    string   `json:"action"`
-		MovieID   string   `json:"movieId,omitempty"`
-		Position  *float64 `json:"position,omitempty"`
-		ID        string   `json:"id,omitempty"`
-		Allowed   *bool    `json:"allowed,omitempty"`
-		Text      string   `json:"text,omitempty"`
+		RequestID string          `json:"requestId,omitempty"`
+		Action    string          `json:"action"`
+		MovieID   string          `json:"movieId,omitempty"`
+		Position  *float64        `json:"position,omitempty"`
+		ID        string          `json:"id,omitempty"`
+		Allowed   *bool           `json:"allowed,omitempty"`
+		Text      string          `json:"text,omitempty"`
+		Active    *bool           `json:"active,omitempty"`
+		To        string          `json:"to,omitempty"`
+		Kind      string          `json:"kind,omitempty"`
+		Role      string          `json:"role,omitempty"`
+		Data      json.RawMessage `json:"data,omitempty"`
 	}
 	acks := make(chan acknowledgment, 16)
 	chatAcks := make(chan chatAcknowledgment, 16)
+	voiceAcks := make(chan voiceAcknowledgment, 16)
 	refresh := func(string) error { return conn.SetReadDeadline(time.Now().Add(3 * heartbeat)) }
 	_ = refresh("")
 	conn.SetPongHandler(refresh)
@@ -130,6 +141,44 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 				}
 			case "chat-all", "chat-member", "chat-receive":
 				_ = a.limits.allow(ip, "chat-perm", 120, time.Now()) && sub.ApplyChatPermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
+			case "voice-all", "voice-member", "voice-receive":
+				_ = a.limits.allow(ip, "voice-perm", 120, time.Now()) && sub.ApplyVoicePermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
+			case "voice-state":
+				ack := voiceAcknowledgment{ID: cmd.RequestID}
+				if cmd.Active == nil {
+					ack.Error = room.ErrAction.Error()
+				} else if !a.limits.allow(ip, "voice-perm", 60, time.Now()) {
+					ack.Error = room.ErrVoiceRate.Error()
+				} else if err := sub.SetMicActive(*cmd.Active); err != nil {
+					ack.Error = err.Error()
+				} else {
+					ack.Accepted = true
+				}
+				if cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case voiceAcks <- ack:
+					case <-stop:
+						return
+					default:
+					}
+				}
+			case "voice-signal":
+				ack := voiceAcknowledgment{ID: cmd.RequestID}
+				if !a.limits.allow(ip, "voice-signal", 600, time.Now()) {
+					ack.Error = room.ErrVoiceRate.Error()
+				} else if err := sub.RouteVoiceSignal(cmd.To, cmd.Kind, cmd.Role, cmd.Data); err != nil {
+					ack.Error = err.Error()
+				} else {
+					ack.Accepted = true
+				}
+				if !ack.Accepted && cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case voiceAcks <- ack:
+					case <-stop:
+						return
+					default:
+					}
+				}
 			default:
 				command := room.PlaybackCommand{
 					RequestID: cmd.RequestID,
@@ -221,6 +270,20 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 			if conn.WriteJSON(struct {
 				ChatAck chatAcknowledgment `json:"chatAck"`
 			}{cack}) != nil {
+				return
+			}
+		case vack := <-voiceAcks:
+			conn.SetWriteDeadline(time.Now().Add(timeout))
+			if conn.WriteJSON(struct {
+				VoiceAck voiceAcknowledgment `json:"voiceAck"`
+			}{vack}) != nil {
+				return
+			}
+		case vsig := <-sub.VoiceSignals():
+			conn.SetWriteDeadline(time.Now().Add(timeout))
+			if conn.WriteJSON(struct {
+				VoiceSignal room.VoiceSignal `json:"voiceSignal"`
+			}{vsig}) != nil {
 				return
 			}
 		case <-ticker.C:

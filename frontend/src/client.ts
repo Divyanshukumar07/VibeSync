@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { newerSnapshot, type Playback } from './Sync'
 import type { ChatMessage } from './chatUtils'
+import type { VoiceRole, VoiceSignal, VoiceState } from './voiceUtils'
 
-export type { ChatMessage }
+export type { ChatMessage, VoiceSignal, VoiceState }
+export type VoiceAck = { id: string; accepted: boolean; error?: string }
+export type VoiceHandler = (signal: VoiceSignal, view: View) => void
 export type ChatState = {
   enabled: boolean
   canSend: boolean
@@ -23,6 +26,7 @@ export type View = {
   serverTime?: number
   control?: { allowed: boolean; everyone: boolean; overrides?: Record<string, boolean> }
   chat?: ChatState
+  voice?: VoiceState
   movie?: { id: string; name: string; size: number; type: string }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
   self?: string
@@ -34,8 +38,8 @@ export type View = {
 
 export type PlaybackCommand =
   | { action: 'play' | 'pause' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
-  | { action: 'control-all' | 'chat-all'; allowed: boolean }
-  | { action: 'control-member' | 'chat-member' | 'chat-receive'; id: string; allowed: boolean | null }
+  | { action: 'control-all' | 'chat-all' | 'voice-all'; allowed: boolean }
+  | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive'; id: string; allowed: boolean | null }
   | { action: 'playback-error' }
 
 export type SeekAck = { id: string; accepted: boolean; revision: number }
@@ -93,6 +97,9 @@ export function useLive(session: Session) {
   const [seekAck, setSeekAck] = useState<SeekAck>()
   const [chatFeed, setChatFeed] = useState<ChatFeed>()
   const [chatAck, setChatAck] = useState<ChatAck>()
+  // Signaling is an ordered event stream. A React state slot loses frames when renders batch.
+  const voiceSignal = useRef<VoiceHandler | null>(null)
+  const [voiceAck, setVoiceAck] = useState<VoiceAck>()
   const chatSeq = useRef(0)
   const active = useRef<WebSocket | null>(null)
   const latest = useRef<View | undefined>(undefined)
@@ -104,6 +111,16 @@ export function useLive(session: Session) {
   const sendChat = useCallback((text: string, requestId: string) => {
     if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
     active.current.send(JSON.stringify({ action: 'chat-send', text, requestId }))
+    return true
+  }, [])
+  const sendVoiceState = useCallback((isActive: boolean, requestId?: string) => {
+    if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
+    active.current.send(JSON.stringify(requestId ? { action: 'voice-state', active: isActive, requestId } : { action: 'voice-state', active: isActive }))
+    return true
+  }, [])
+  const sendVoiceSignal = useCallback((to: string, kind: VoiceSignal['kind'], role: VoiceRole, data?: unknown) => {
+    if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
+    active.current.send(JSON.stringify(data === undefined ? { action: 'voice-signal', to, kind, role } : { action: 'voice-signal', to, kind, role, data }))
     return true
   }, [])
   useEffect(() => {
@@ -122,9 +139,18 @@ export function useLive(session: Session) {
           chatAck?: ChatAck
           chatHistory?: ChatMessage[]
           chatMessages?: ChatMessage[]
+          voiceAck?: VoiceAck
+          voiceSignal?: VoiceSignal
         } = JSON.parse(event.data)
         if (message.ack) { setSeekAck(message.ack); return }
         if (message.chatAck) { setChatAck(message.chatAck); return }
+        if (message.voiceAck) { setVoiceAck(message.voiceAck); return }
+        if (message.voiceSignal) {
+          if (active.current === current && latest.current?.status === 'admitted') {
+            voiceSignal.current?.(message.voiceSignal, latest.current)
+          }
+          return
+        }
         if (message.chatHistory) {
           chatSeq.current += 1
           setChatFeed({ kind: 'history', messages: message.chatHistory, seq: chatSeq.current })
@@ -160,7 +186,7 @@ export function useLive(session: Session) {
     }
     connect()
     // Release the old socket promptly on reload and support back/forward cache.
-    const pause = () => { clearTimeout(retry); active.current = null; socket.onclose = null; socket.close() }
+    const pause = () => { clearTimeout(retry); active.current = null; setConnected(false); socket.onclose = null; socket.close() }
     const resume = (event: PageTransitionEvent) => { if (event.persisted && !stopped) connect() }
     window.addEventListener('pagehide', pause)
     window.addEventListener('pageshow', resume)
@@ -175,5 +201,5 @@ export function useLive(session: Session) {
       socket.close()
     }
   }, [session])
-  return { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat }
+  return { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal }
 }

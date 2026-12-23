@@ -316,7 +316,7 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.SetReadLimit(4096)
+		c.SetReadLimit(16384)
 		c.SetReadDeadline(time.Time{})
 		defer upstream.Close()
 		for {
@@ -325,13 +325,18 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var command struct {
-				RequestID string   `json:"requestId,omitempty"`
-				Action    string   `json:"action"`
-				MovieID   string   `json:"movieId,omitempty"`
-				Position  *float64 `json:"position,omitempty"`
-				ID        string   `json:"id,omitempty"`
-				Allowed   *bool    `json:"allowed,omitempty"`
-				Text      string   `json:"text,omitempty"`
+				RequestID string          `json:"requestId,omitempty"`
+				Action    string          `json:"action"`
+				MovieID   string          `json:"movieId,omitempty"`
+				Position  *float64        `json:"position,omitempty"`
+				ID        string          `json:"id,omitempty"`
+				Allowed   *bool           `json:"allowed,omitempty"`
+				Text      string          `json:"text,omitempty"`
+				Active    *bool           `json:"active,omitempty"`
+				To        string          `json:"to,omitempty"`
+				Kind      string          `json:"kind,omitempty"`
+				Role      string          `json:"role,omitempty"`
+				Data      json.RawMessage `json:"data,omitempty"`
 			}
 			dec := json.NewDecoder(bytes.NewReader(raw))
 			dec.DisallowUnknownFields()
@@ -357,6 +362,33 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 					Text      string `json:"text"`
 					RequestID string `json:"requestId,omitempty"`
 				}{Action: "chat-send", Text: command.Text, RequestID: command.RequestID}
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(fwd) != nil {
+					return
+				}
+			case "voice-state":
+				if command.Active == nil {
+					continue
+				}
+				fwd := struct {
+					Action    string `json:"action"`
+					Active    *bool  `json:"active"`
+					RequestID string `json:"requestId,omitempty"`
+				}{Action: "voice-state", Active: command.Active, RequestID: command.RequestID}
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(fwd) != nil {
+					return
+				}
+			case "voice-signal":
+				// Never forward host-only voice permission actions or client-supplied sender identity.
+				fwd := struct {
+					Action    string          `json:"action"`
+					To        string          `json:"to"`
+					Kind      string          `json:"kind"`
+					Role      string          `json:"role,omitempty"`
+					Data      json.RawMessage `json:"data,omitempty"`
+					RequestID string          `json:"requestId,omitempty"`
+				}{Action: "voice-signal", To: command.To, Kind: command.Kind, Role: command.Role, Data: command.Data, RequestID: command.RequestID}
 				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				if upstream.WriteJSON(fwd) != nil {
 					return

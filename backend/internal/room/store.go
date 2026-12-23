@@ -40,6 +40,7 @@ type View struct {
 	Playback      *Playback      `json:"playback,omitempty"`
 	Control       *Control       `json:"control,omitempty"`
 	Chat          *ChatState     `json:"chat,omitempty"`
+	Voice         *VoiceState    `json:"voice,omitempty"`
 	Movie         *Movie         `json:"movie,omitempty"`
 	Status        string         `json:"status"`
 	Self          string         `json:"self,omitempty"`
@@ -63,6 +64,10 @@ type participant struct {
 	chatReceive     *bool
 	chatAllowedFrom uint64
 	chatTimes       []time.Time
+	micSend         *bool
+	micReceive      *bool
+	micActive       bool
+	voiceTimes      []time.Time
 	Member
 	token       string
 	status      string
@@ -81,6 +86,8 @@ type Store struct {
 	chat            []ChatMessage
 	chatID          uint64
 	chatDisabled    bool
+	micDisabled     bool
+	subs            []*Subscription
 	playback        Playback
 	controlEveryone bool
 	movie           *movieFile
@@ -227,6 +234,8 @@ func (s *Store) Admin(token string, c Command) error {
 		s.chat = nil
 		s.chatID = 0
 		s.chatDisabled = false
+		s.micDisabled = false
+		s.subs = nil
 		s.playback = Playback{}
 		s.controlEveryone = false
 		if s.movie != nil {
@@ -284,6 +293,7 @@ type Subscription struct {
 	closed          bool // protected by store.mu
 	chatInitialized bool // protected by store.mu
 	chatCursor      uint64
+	voiceSignals    chan VoiceSignal
 	store           *Store
 	person          *participant
 	once            sync.Once
@@ -321,7 +331,9 @@ func (s *Store) Subscribe(token string, host bool, devices ...Device) (*Subscrip
 				p.Online = true
 				s.notify()
 			}
-			return &Subscription{store: s, person: p}, nil
+			sub := &Subscription{store: s, person: p, voiceSignals: make(chan VoiceSignal, voiceSignalBuffer)}
+			s.subs = append(s.subs, sub)
+			return sub, nil
 		}
 	}
 	return nil, ErrDenied
@@ -334,8 +346,12 @@ func (sub *Subscription) Close() {
 		defer s.mu.Unlock()
 		p.connections--
 		sub.closed = true
+		if idx := slices.Index(s.subs, sub); idx >= 0 {
+			s.subs = slices.Delete(s.subs, idx, idx+1)
+		}
 		if p.connections == 0 && slices.Contains(s.people, p) {
 			p.Online = false
+			p.micActive = false
 			audience := ""
 			if p.status == "pending" {
 				audience = "host"
@@ -367,10 +383,18 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 	}
 	v.Control = &Control{Allowed: s.canControl(p), Everyone: s.controlEveryone}
 	v.Chat = &ChatState{Enabled: !s.chatDisabled, CanSend: s.canChatSend(p), CanReceive: s.canChatReceive(p)}
+	v.Voice = &VoiceState{Enabled: !s.micDisabled, CanSend: s.canMicSend(p), CanReceive: s.canMicReceive(p)}
+	for _, other := range s.people {
+		if other.status == "admitted" && other.Online && other.micActive && s.canMicSend(other) {
+			v.Voice.Active = append(v.Voice.Active, other.ID)
+		}
+	}
 	if p.Host {
 		v.Control.Overrides = make(map[string]bool)
 		v.Chat.Overrides = make(map[string]bool)
 		v.Chat.ReceiveBlocked = make(map[string]bool)
+		v.Voice.Overrides = make(map[string]bool)
+		v.Voice.ReceiveBlocked = make(map[string]bool)
 		for _, other := range s.people {
 			if other.control != nil {
 				v.Control.Overrides[other.ID] = *other.control
@@ -380,6 +404,12 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 			}
 			if other.chatReceive != nil && !*other.chatReceive {
 				v.Chat.ReceiveBlocked[other.ID] = true
+			}
+			if other.micSend != nil {
+				v.Voice.Overrides[other.ID] = *other.micSend
+			}
+			if other.micReceive != nil && !*other.micReceive {
+				v.Voice.ReceiveBlocked[other.ID] = true
 			}
 		}
 	}

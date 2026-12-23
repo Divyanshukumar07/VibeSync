@@ -8,6 +8,7 @@ import { restoreNativeFullscreen, toggleFullscreen } from './fullscreen'
 import { NotificationsPanel, NotificationsTrigger, useNotifications } from './Notifications'
 import { ChatPanel, ChatTrigger, useChat } from './Chat'
 import { RoomSettingsPanel } from './RoomSettings'
+import { useVoice, VoiceAudioElements, VoiceDockButtons, VoiceSettingsSection } from './Voice'
 
 const initialCode = new URLSearchParams(location.hash.slice(1)).get('join')?.toUpperCase().slice(0, 8) || ''
 
@@ -94,13 +95,14 @@ function Home({ enter }: { enter: (session: Session) => void }) {
 }
 
 function Room({ session, exit }: { session: Session; exit: () => void }) {
-  const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat } = useLive(session)
+  const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal } = useLive(session)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [codeCopied, setCodeCopied] = useState(false)
   const notificationState = useNotifications(view?.notifications)
   const chatState = useChat({ feed: chatFeed, chatAck, chatState: view?.chat, selfId: view?.self, sendChat })
+  const voiceState = useVoice({ view, connected, sendVoiceState, sendVoiceSignal, voiceSignal, voiceAck })
   const [logPath, setLogPath] = useState('')
   useEffect(() => {
     if (session.host) void post<{path: string}>('logs').then(result => setLogPath(result.path)).catch(() => {})
@@ -217,6 +219,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
       onOpenMovie={session.host && desktop ? () => void openMoviePicker() : undefined}
       onExitAction={exitAction}
       setError={setError}
+      voiceSettingsSlot={<VoiceSettingsSection state={voiceState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
     />}
   </>
 
@@ -244,7 +247,9 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
       <div className="room-bar-right">{leave}</div>
     </div>
     {feedback}
+    <VoiceAudioElements state={voiceState} />
     <div className="watch-shell">
+      {voiceState.autoplayBlocked && <div className="voice-banner" role="status"><span>Voice playback paused</span><button type="button" className="primary" onClick={voiceState.enableAutoplayAudio}>Enable Audio</button></div>}
       <div className={'watch-grid' + (chatState.open ? ' chat-open' : '')}>
         <div className="watch-main">
           {movieReady ? <MoviePlayer
@@ -257,6 +262,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
             send={sendPlayback}
             seekAck={seekAck}
             dockLaunchers={dockLaunchers}
+            dockMediaSlot={<VoiceDockButtons state={voiceState} connected={connected} />}
             quietIndicators={quietIndicators}
           /> : <>
             <section className="no-movie-stage" aria-label="Waiting for movie">
@@ -266,7 +272,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
             </section>
             <div className="no-movie-dock">
               <span className="no-movie-dock-hint">{view.members?.length ?? 1} in room{pendingCount > 0 ? ` · ${pendingCount} waiting` : ''}</span>
-              <div className="dock-launchers">{dockLaunchers}</div>
+              <div className="dock-launchers"><VoiceDockButtons state={voiceState} connected={connected} />{dockLaunchers}</div>
             </div>
           </>}
           {cameraStrip}

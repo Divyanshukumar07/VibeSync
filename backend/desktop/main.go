@@ -96,7 +96,7 @@ func main() {
 		BackgroundColour: application.NewRGB(12, 16, 16),
 		Permissions: map[application.PermissionType]application.Permission{
 			application.PermissionCamera:        application.PermissionDeny,
-			application.PermissionMicrophone:    application.PermissionDeny,
+			application.PermissionMicrophone:    application.PermissionDefault,
 			application.PermissionGeolocation:   application.PermissionDeny,
 			application.PermissionNotifications: application.PermissionDeny,
 			application.PermissionClipboardRead: application.PermissionDeny,

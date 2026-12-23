@@ -270,3 +270,94 @@ func TestGuestAdapterForwardsChatAndBlocksHostChatCommands(t *testing.T) {
 		t.Fatalf("desktop proxy allowed host chat-all spoof: %+v", hView.Chat)
 	}
 }
+
+func TestGuestAdapterForwardsVoiceAndBlocksHostVoiceCommands(t *testing.T) {
+	rooms := &room.Store{}
+	owner, _ := rooms.Create("Owner", false)
+	host, _ := rooms.Subscribe(owner, true)
+	defer host.Close()
+	defer rooms.Admin(owner, room.Command{Action: "end"})
+	state, _ := host.Snapshot()
+	remote := httptest.NewServer(server.New(rooms, http.NotFoundHandler(), nil))
+	defer remote.Close()
+	target := strings.TrimPrefix(remote.URL, "http://")
+	d := newDesktop()
+	_, data, err := d.remote(context.Background(), target, "join", map[string]string{"name": "VoiceViewer", "code": state.Code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var credentials struct{ Token string }
+	json.Unmarshal(data, &credentials)
+	d.target, d.token = target, credentials.Token
+	local := httptest.NewServer(server.New(&room.Store{}, http.NotFoundHandler(), nil, d))
+	defer local.Close()
+
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(local.URL, "http")+"/api/desktop/live", http.Header{"Origin": {local.URL}, "Cookie": {"vs_desktop=" + d.secret}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err = c.WriteJSON(map[string]any{"token": credentials.Token, "host": false}); err != nil {
+		t.Fatal(err)
+	}
+	var selfID string
+	for {
+		var env struct {
+			Status string `json:"status"`
+			Self   string `json:"self"`
+		}
+		if err = c.ReadJSON(&env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Status == "admitted" {
+			selfID = env.Self
+			break
+		}
+	}
+
+	// Host-only voice-all spoof MUST be dropped by desktop proxy.
+	if err = c.WriteJSON(map[string]any{"action": "voice-all", "allowed": false}); err != nil {
+		t.Fatal(err)
+	}
+	// Legitimate voice-state + offer MUST relay to host with server-derived from ID.
+	if err = c.WriteJSON(map[string]any{"action": "voice-state", "active": true, "requestId": "dv-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.WriteJSON(map[string]any{
+		"action": "voice-signal",
+		"to":     state.Self,
+		"kind":   "offer",
+		"role":   "send",
+		"data":   map[string]string{"type": "offer", "sdp": "v=0"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotAck := false
+	for !gotAck {
+		var env struct {
+			VoiceAck *struct {
+				ID       string `json:"id"`
+				Accepted bool   `json:"accepted"`
+			} `json:"voiceAck"`
+		}
+		if err = c.ReadJSON(&env); err != nil {
+			t.Fatal(err)
+		}
+		if env.VoiceAck != nil && env.VoiceAck.ID == "dv-1" && env.VoiceAck.Accepted {
+			gotAck = true
+		}
+	}
+	select {
+	case sig := <-host.VoiceSignals():
+		if sig.From != selfID || sig.Kind != "offer" {
+			t.Fatalf("unexpected relayed voice signal: %+v", sig)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("host did not receive relayed voice offer")
+	}
+	hView, _ := host.Snapshot()
+	if hView.Voice == nil || !hView.Voice.Enabled {
+		t.Fatalf("desktop proxy allowed host voice-all spoof: %+v", hView.Voice)
+	}
+}
