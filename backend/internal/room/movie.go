@@ -10,10 +10,11 @@ import (
 )
 
 type Movie struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Size int64  `json:"size"`
-	Type string `json:"type"`
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Size   int64    `json:"size"`
+	Type   string   `json:"type"`
+	Tracks []string `json:"tracks,omitempty"`
 }
 type movieFile struct {
 	Movie
@@ -23,18 +24,15 @@ type movieFile struct {
 // SelectMovie is called only by the native picker; no HTTP path is accepted.
 func (s *Store) SelectMovie(owner, path string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.isOwner(owner) {
+	authorized := s.isOwner(owner)
+	s.mu.Unlock()
+	if !authorized {
 		return ErrDenied
 	}
-	kind := ""
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".mp4", ".m4v":
-		kind = "video/mp4"
-	case ".webm":
-		kind = "video/webm"
+	case ".mp4", ".m4v", ".webm", ".mkv":
 	default:
-		return errors.New("Choose MP4 (H.264/AAC recommended) or WebM. MKV and AVI are not supported.")
+		return errors.New("Choose MP4, M4V, WebM or MKV. H.264 video with AAC audio in MP4 is recommended.")
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -45,10 +43,23 @@ func (s *Store) SelectMovie(owner, path string) error {
 		f.Close()
 		return errors.New("Choose a nonempty regular movie file.")
 	}
+	m := Movie{ID: secret()[:16], Name: info.Name(), Size: info.Size()}
+	m.Type, m.Tracks, err = inspectMovie(f, m.Size)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	// Keep disk I/O outside the room lock. The room may have ended during inspection.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isOwner(owner) {
+		f.Close()
+		return ErrDenied
+	}
 	if s.movie != nil {
 		s.movie.file.Close()
 	}
-	s.movie = &movieFile{Movie{secret()[:16], info.Name(), info.Size(), kind}, f}
+	s.movie = &movieFile{m, f}
 	s.playback = Playback{MovieID: s.movie.ID, UpdatedAt: time.Now().UnixMilli(), Revision: s.playback.Revision + 1}
 	s.notify()
 	return nil

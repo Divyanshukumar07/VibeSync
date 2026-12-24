@@ -11,6 +11,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"vibesync/internal/room"
+	"vibesync/internal/testmedia"
 )
 
 func TestPlaybackSocketBroadcast(t *testing.T) {
@@ -18,7 +19,7 @@ func TestPlaybackSocketBroadcast(t *testing.T) {
 	owner, _ := s.Create("Host", false)
 	defer s.Admin(owner, room.Command{Action: "end"})
 	file := filepath.Join(t.TempDir(), "movie.mp4")
-	if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
+	if err := os.WriteFile(file, testmedia.MP4("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SelectMovie(owner, file); err != nil {

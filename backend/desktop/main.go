@@ -122,7 +122,12 @@ func main() {
 		if !rooms.IsOwner(owner) {
 			return room.ErrDenied
 		}
-		path, err := app.Dialog.OpenFile().SetTitle("Open Movie").AddFilter("Movies", "*.mp4;*.m4v;*.webm").AttachToWindow(window).PromptForSingleSelection()
+		path, err := app.Dialog.OpenFile().SetTitle("Open Movie").AddFilter("Movies", "*.mp4;*.m4v;*.webm;*.mkv").AttachToWindow(window).PromptForSingleSelection()
+		// Wails v3.1 returns an internal cfd.ErrorCancelled on Windows.
+		// The sentinel is not exported by the public application package.
+		if err != nil && err.Error() == "cancelled by user" {
+			return nil
+		}
 		if err != nil {
 			logger.Record(logs.ServiceError)
 			return fmt.Errorf("Could not open the movie picker.")

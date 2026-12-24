@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"vibesync/internal/room"
+	"vibesync/internal/testmedia"
 )
 
 func TestMovieRangesAndAuthorization(t *testing.T) {
@@ -23,7 +24,10 @@ func TestMovieRangesAndAuthorization(t *testing.T) {
 	sub, _ := rooms.Subscribe(guest, false)
 	defer sub.Close()
 	file := filepath.Join(t.TempDir(), "test.mp4")
-	os.WriteFile(file, []byte("0123456789"), 0600)
+	data := testmedia.MP4("0123456789")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := rooms.SelectMovie(guest, file); err == nil {
 		t.Fatal("guest selected file")
 	}
@@ -61,11 +65,11 @@ func TestMovieRangesAndAuthorization(t *testing.T) {
 	check(owner, "", 403, "") // Owner identity is never a LAN bearer credential.
 	hostState, _ := host.Snapshot()
 	rooms.Admin(owner, room.Command{Action: "accept", ID: hostState.Waiting[0].ID})
-	check(guest, "bytes=2-5", 206, "2345")
+	check(guest, "bytes=2-5", 206, string(data[2:6]))
 	check(guest, "bytes=-3", 206, "789")
-	check(guest, "bytes=7-", 206, "789")
-	check(guest, "", 200, "0123456789")
-	check(guest, "bytes=99-100", 416, "")
+	check(guest, "bytes=7-", 206, string(data[7:]))
+	check(guest, "", 200, string(data))
+	check(guest, "bytes=999-1000", 416, "")
 	check(guest, "bytes=bad", 416, "")
 	check(guest, "bytes=0-1,4-5", 416, "")
 	rq, _ := http.NewRequest("POST", srv.URL+"/api/media-session", strings.NewReader(`{"token":"`+guest+`"}`))
@@ -103,13 +107,54 @@ func TestMovieRangesAndAuthorization(t *testing.T) {
 	}
 	sub2, _ := rooms.Subscribe(guest, false)
 	defer sub2.Close()
-	check(guest, "bytes=0-1", 206, "01")
+	check(guest, "bytes=0-1", 206, string(data[:2]))
 	rejected, _ := rooms.Join(state.Code, "guest")
 	rs, _ := rooms.Subscribe(rejected, false)
 	defer rs.Close()
 	hostState, _ = host.Snapshot()
 	rooms.Admin(owner, room.Command{Action: "reject", ID: hostState.Waiting[0].ID})
 	check(rejected, "", 403, "")
+	// Same admission boundary and unmodified byte offsets for Matroska.
+	mkv := filepath.Join(t.TempDir(), "movie.MKV")
+	header := "\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x89\xae\x87\x86\x85V_VP9"
+	if e := os.WriteFile(mkv, []byte(header+"0123456789"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := rooms.SelectMovie(owner, mkv); e != nil {
+		t.Fatal(e)
+	}
+	check(guest, "bytes=0-1", 403, "") // replaced movie
+	state, _ = host.Snapshot()
+	id = state.Movie.ID
+	check("", "bytes=0-3", 403, "")
+	check(rejected, "bytes=0-3", 403, "")
+	check(guest, "bytes=0-3", 206, header[:4])
+	check(guest, "bytes=-3", 206, "789")
+	check(guest, "bytes=99-", 416, "")
+	check(guest, "bytes=bad", 416, "")
+	stop := func(identity string, want int) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", srv.URL+"/api/admin", strings.NewReader(`{"action":"stop-movie","id":"`+id+`"}`))
+		req.Header.Set("Origin", srv.URL)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+guest)
+		if identity != "" {
+			req.AddCookie(&http.Cookie{Name: cookieName, Value: identity})
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("stop got %d, want %d", resp.StatusCode, want)
+		}
+	}
+	stop("", 403)
+	stop(guest, 403)
+	check(guest, "bytes=-3", 206, "789")
+	stop(owner, 204)
+	check(guest, "bytes=-3", 403, "")
 	rooms.Admin(owner, room.Command{Action: "end"})
 	check(owner, "", 403, "")
 	check(guest, "", 403, "")
@@ -132,6 +177,9 @@ func TestLargeSparseMovie(t *testing.T) {
 		t.Fatal(e)
 	}
 	f, _ = os.OpenFile(path, os.O_WRONLY, 0600)
+	if _, e = f.WriteAt(testmedia.MP4(""), 0); e != nil {
+		t.Fatal(e)
+	}
 	f.WriteAt([]byte("tail"), size-4)
 	f.Close()
 	rooms := &room.Store{}

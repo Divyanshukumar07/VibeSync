@@ -27,7 +27,7 @@ export type View = {
   control?: { allowed: boolean; everyone: boolean; overrides?: Record<string, boolean> }
   chat?: ChatState
   voice?: VoiceState
-  movie?: { id: string; name: string; size: number; type: string }
+  movie?: { id: string; name: string; size: number; type: string; tracks?: string[] }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
   self?: string
   code?: string

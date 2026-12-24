@@ -6,10 +6,32 @@
 .movie-surface { touch-action: manipulation; user-select: none; background: #000; display: grid; place-items: center }
 .movie video { width: 100%; max-height: calc(100vh - 265px); display: block; min-height: 190px; object-fit: contain; background: #000 }
 /* Normal mode: compact dock sits permanently below the video picture. */
-.movie-controls { display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: #151b1b; border-top: 1px solid #26302e; transition: opacity .25s ease }
+.movie-controls { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 12px; background: #151b1b; border-top: 1px solid #26302e; transition: opacity .25s ease }
+.movie-actions, .stop-group, .stop-prompt, .stop-lock { display: flex; align-items: center; gap: 5px }
+.movie-actions { flex-wrap: wrap; max-width: 100% }
+.movie-actions button { min-height: 34px; padding: 6px 9px; border-radius: 8px; font-size: 12px; touch-action: manipulation }
+.movie-actions .stop-movie { color: #ffc1b5; background: #382220; border-color: #663632 }
+.stop-group { gap: 0 }
+.stop-group .stop-movie { border-radius: 8px 0 0 8px }
+.stop-group .stop-lock { border-radius: 0 8px 8px 0; border-left: 0; color: #c6d3cd; font-weight: 500 }
+.stop-lock[aria-pressed=true] { color: var(--lime) }
+.stop-prompt {
+  position: absolute; z-index: 6; bottom: calc(100% + 5px); right: 8px;
+  max-width: calc(100% - 16px); padding: 9px 12px; flex-wrap: wrap;
+  color: #f4faf6; background: #1c2726; border: 1px solid #445250;
+  border-radius: 10px; box-shadow: 0 6px 24px #0007; font-size: 13px;
+}
+.stop-prompt span { margin-right: 7px }
+.movie-problem {
+  display: grid; align-content: center; justify-items: center; text-align: center;
+  min-height: 200px; padding: 30px 18px; flex: 1; background: #101716; gap: 8px;
+}
+.movie-problem h2, .movie-problem p { margin: 0; max-width: 52ch }
+.movie-problem h2 { font-size: 19px }
+.movie-problem p { font-size: 14px; color: #c8d2cb; line-height: 1.5 }
 .movie-controls input { margin: 0; padding: 0; width: 82px }
 .movie-controls input[aria-label="Seek movie"] { flex: 1; min-width: 70px }
-.movie-controls .dock-time { white-space: nowrap; font-size: 12px; color: #c8d2cb }
+.movie-controls .dock-time { white-space: nowrap; flex: none; font-size: 12px; font-variant-numeric: tabular-nums; color: #c8d2cb }
 .movie-controls .dock-skip { font-size: 12px; padding: 7px 9px; border-radius: 8px }
 .movie-controls select { width: auto; margin: 0; padding: 6px 8px; font-size: 12px; border-radius: 8px }
 .member-control select { max-width: 150px; margin: 0 }
@@ -61,9 +83,9 @@ html.native-fullscreen .room:has(.watch-shell) > :not(.watch-shell), html:fullsc
 .watch-shell:fullscreen .movie-controls, html.native-fullscreen .watch-shell .movie-controls, html:fullscreen .watch-shell .movie-controls {
   position: absolute; bottom: 0; left: 0; right: 0; padding: 14px 16px; border-top: none; background: linear-gradient(transparent, #000d); z-index: 5;
 }
-.watch-shell:fullscreen .playing.quiet .movie-controls,
-html.native-fullscreen .watch-shell .playing.quiet .movie-controls,
-html:fullscreen .watch-shell .playing.quiet .movie-controls {
+.watch-shell:fullscreen .playing.quiet .movie-controls:not(:where(:has(.stop-prompt))),
+html.native-fullscreen .watch-shell .playing.quiet .movie-controls:not(:where(:has(.stop-prompt))),
+html:fullscreen .watch-shell .playing.quiet .movie-controls:not(:where(:has(.stop-prompt))) {
   opacity: 0; pointer-events: none;
 }
 /* Only keep controls awake on genuine fine-pointer hover (never sticky touch hover) or keyboard focus-visible. */
@@ -82,6 +104,8 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
 .watch-shell:fullscreen .movie-overlay, html.native-fullscreen .watch-shell .movie-overlay, html:fullscreen .watch-shell .movie-overlay { display: block; position: absolute; top: 16px; left: 16px; z-index: 1; color: white; pointer-events: none }
 
 /* Keep no-movie stage usable when fullscreened too. */
+.watch-shell .movie-screen:has(.movie-problem) .movie-controls { position: relative; background: #151b1b }
+.watch-shell .movie-screen .movie-problem { min-height: min(220px, 40vh); overflow: auto }
 .watch-shell:fullscreen .no-movie-stage, html.native-fullscreen .watch-shell .no-movie-stage, html:fullscreen .watch-shell .no-movie-stage {
   flex: 1; border-radius: 0; border: none; min-height: 0;
 }
@@ -90,6 +114,8 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
 }
 
 @media(max-width: 720px) {
+  .movie-actions { justify-content: space-between; flex-basis: 100% }
+  .movie-actions button { padding: 6px; font-size: 11px }
   .movie-controls { flex-wrap: wrap; gap: 5px; padding: 8px 8px }
   .movie-controls input[aria-label="Seek movie"] { flex-basis: 45% }
   .movie-controls .dock-volume { width: 52px; flex: 1; max-width: 80px; min-width: 36px }

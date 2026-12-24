@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { clearGuest, desktop, local, message, post, restoreGuest, saveGuest, useLive, type Session, type View } from './client'
 import './style.css'
@@ -103,6 +103,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
   const notificationState = useNotifications(view?.notifications)
   const chatState = useChat({ feed: chatFeed, chatAck, chatState: view?.chat, selfId: view?.self, sendChat })
   const voiceState = useVoice({ view, connected, sendVoiceState, sendVoiceSignal, voiceSignal, voiceAck })
+  const selectedAt = useMemo(() => Date.now(), [view?.movie?.id])
   const [logPath, setLogPath] = useState('')
   useEffect(() => {
     if (session.host) void post<{path: string}>('logs').then(result => setLogPath(result.path)).catch(() => {})
@@ -216,7 +217,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
       onClose={() => setSettingsOpen(false)}
       onAdmin={command => void send(command)}
       onSendPlayback={sendPlayback}
-      onOpenMovie={session.host && desktop ? () => void openMoviePicker() : undefined}
+      onOpenMovie={session.host && desktop && !view.movie ? () => void openMoviePicker() : undefined}
       onExitAction={exitAction}
       setError={setError}
       voiceSettingsSlot={<VoiceSettingsSection state={voiceState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
@@ -255,6 +256,11 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
           {movieReady ? <MoviePlayer
             key={view.movie!.id}
             movie={view.movie!}
+            management={session.host ? {
+              selectedAt, busy: disabled,
+              stop: () => void send({ action: 'stop-movie', id: view.movie!.id }),
+              change: desktop ? () => void openMoviePicker() : undefined,
+            } : undefined}
             session={session}
             playback={view.playback!}
             allowed={!!view.control?.allowed}
@@ -266,8 +272,8 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
             quietIndicators={quietIndicators}
           /> : <>
             <section className="no-movie-stage" aria-label="Waiting for movie">
-              <h1>{view.movie ? 'Reconnecting to movie…' : session.host ? 'Ready to watch' : 'Waiting for movie'}</h1>
-              <p>{view.movie ? 'Reconnect to resume synchronized playback.' : session.host ? (desktop ? 'Choose a local MP4 or WebM file to start the watch party.' : 'Select a movie in the Windows desktop app to start watching.') : 'The host hasn’t started a movie yet. Chat and room settings are ready below.'}</p>
+              <h1>{view.movie ? 'Reconnecting to movie…' : 'Waiting for movie'}</h1>
+              <p>{view.movie ? 'Reconnect to resume synchronized playback.' : session.host ? (desktop ? 'Choose a local MP4, M4V, WebM or MKV movie. Playback depends on each device’s codecs.' : 'Select a movie in the Windows desktop app to start watching.') : 'The host hasn’t started a movie yet. Chat and room settings are ready below.'}</p>
               {session.host && desktop && !view.movie && <button type="button" className="primary" disabled={busy} onClick={() => void openMoviePicker()}>Open Movie</button>}
             </section>
             <div className="no-movie-dock">

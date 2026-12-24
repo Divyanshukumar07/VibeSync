@@ -227,6 +227,14 @@ func (s *Store) Admin(token string, c Command) error {
 		return ErrDenied
 	}
 	switch c.Action {
+	case "stop-movie":
+		// A delayed confirmation must never stop a replacement movie.
+		if s.movie == nil || c.ID != s.movie.ID {
+			return ErrAction
+		}
+		s.movie.file.Close()
+		s.movie = nil
+		s.playback = Playback{Revision: s.playback.Revision + 1}
 	case "end":
 		s.Record(logs.RoomEnded)
 		s.events = nil
