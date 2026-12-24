@@ -11,6 +11,24 @@ import (
 	"time"
 )
 
+// A cache hit must invalidate the older lookup even though it creates no generation.
+func TestLatestSeekWins(t *testing.T) {
+	s := &Session{active: &generation{id: 1, maxDuration: 30}}
+	ready := make(chan struct{})
+	s.QueueSeek(4, 3, func() { close(ready) })
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("cache hit stalled")
+	}
+	if _, _, err := s.syncPlayback(context.Background(), 1235.7, false, 2); err == nil {
+		t.Fatal("accepted obsolete seek")
+	}
+	if id, off := s.ActiveStatus(); id != 1 || off != 0 {
+		t.Fatal(id, off)
+	}
+}
+
 func TestNeedsAudioCompatRules(t *testing.T) {
 	cases := []struct {
 		tracks []string

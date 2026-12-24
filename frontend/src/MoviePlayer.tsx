@@ -9,7 +9,8 @@ import { activeSubtitleLines, MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, subti
 import { MovieActions, type MovieActionsProps } from './MovieActions'
 import './movie.css'
 
-export function MoviePlayer({ movie, session, playback, allowed: permitted, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, cameraOverlay, dockMediaSlot, management }: {
+export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, cameraOverlay, dockMediaSlot, management }: {
+  atomicToggle?: boolean
   management?: MovieActionsProps
   movie: NonNullable<View['movie']>; session: Session; playback: Playback; allowed: boolean;
   clockOffset: number; send: (command: PlaybackCommand) => boolean
@@ -69,7 +70,9 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     playbackFailed(movieError(code, info?.summary), code === 3 || code === 4 ? 'failed' : undefined)
   }, [playbackFailed, info?.summary])
   const autoplayBlocked = useRef(false)
-  const starting = useRef(false)
+  const starting = useRef<symbol | null>(null)
+  const mediaSeek = useRef<{ revision: number; target: number } | null>(null)
+  const recovering = useRef(false)
   const applied = useRef(-1)
   const endedRevision = useRef(-1)
   const seekTimer = useRef<number>(0)
@@ -90,17 +93,19 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
   const commandRef = useRef({ allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send })
   commandRef.current = { allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send }
   const tapArbitrator = useRef<ReturnType<typeof createTapArbitrator> | null>(null)
+  const tapIntent = useRef({ revision: playback.revision, playing: playback.playing })
   if (!tapArbitrator.current) {
     tapArbitrator.current = createTapArbitrator({
       delayMs: 250,
       onSingleTap: () => {
         const cur = commandRef.current
-        if (!cur.allowed || !cur.duration) return
+        const intent = tapIntent.current
+        if (!cur.allowed || !cur.duration || intent.revision !== syncClockRef.current.playback.revision) return
         const currentGlobal = video.current ? toSourceTime(video.current.currentTime, compatOffsetRef.current) : 0
         if (!cur.playing && video.current && currentGlobal >= cur.duration - 0.05) {
           cur.send({ action: 'seek', movieId: cur.movieId, position: 0 })
         }
-        cur.send({ action: cur.playing ? 'pause' : 'play', movieId: cur.movieId })
+        cur.send({ action: intent.playing ? 'pause' : 'play', movieId: cur.movieId })
       },
       onDoubleTap: side => {
         const cur = commandRef.current
@@ -113,7 +118,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
       },
     })
   }
-  const command = (action: 'play' | 'pause' | 'seek' | 'skip', position?: number) => {
+  const command = (action: 'play' | 'pause' | 'toggle' | 'seek' | 'skip', position?: number) => {
+    tapArbitrator.current?.cancel()
     if (allowed) send({ action, movieId: movie.id, position })
   }
   function cancelSeek() {
@@ -123,6 +129,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     setPreview(undefined)
   }
   function commitSeek(position: number) {
+    tapArbitrator.current?.cancel()
     dragging.current = false
     window.clearTimeout(seekTimer.current)
     if (!allowed || !Number.isFinite(position)) { cancelSeek(); return }
@@ -143,8 +150,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     }
   }, [allowed, playback.revision, seekAck])
   useEffect(() => {
-    if (!allowed) tapArbitrator.current?.cancel()
-  }, [allowed, movie.id])
+    tapArbitrator.current?.cancel()
+  }, [allowed, movie.id, playback.revision])
   useEffect(() => {
     const element = video.current
     return () => {
@@ -164,39 +171,65 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
   useEffect(() => {
     const align = () => {
       const v = video.current
-      if (!v || failed.current || v.readyState === 0 || v.error || (movie.tracks && !v.videoWidth)) return
+      if (!v || failed.current || v.error || syncClockRef.current.playback.revision !== playback.revision) return
+      // A timeline preview owns the slider only. Pause must also interrupt a pending play.
+      if (!playback.playing) {
+        if (!v.paused) v.pause()
+        v.playbackRate = 1
+        autoplayBlocked.current = false
+        setBlocked(false)
+      }
+      if (v.readyState === 0 || (movie.tracks && !v.videoWidth)) return
       if (dragging.current || pending.current) return
       const effectiveDuration = compatDuration || v.duration
       const target = targetPosition(playback, performance.now() + clockOffset, effectiveDuration)
       const offset = compatOffsetRef.current
       // Wait for the server's new compat generation when a distant seek jumps outside the cached window.
-      if (compatActive && target < offset - 1) return
+      if (compatActive && target < offset) return
       const localTarget = toLocalTime(target, offset)
-      if (compatActive && Number.isFinite(v.duration) && v.duration > 0 && localTarget > v.duration + 4) return
+      if (compatActive && Number.isFinite(v.duration) && v.duration > 0 && localTarget > v.duration + 0.05) return
       const atEnd = Number.isFinite(effectiveDuration) && effectiveDuration > 0 && target >= effectiveDuration - 0.05
       const shouldPlay = playback.playing && !atEnd
-      const changed = applied.current !== playback.revision
       if (!shouldPlay) { v.pause(); v.playbackRate = 1 }
+      const operation = mediaSeek.current
       if (v.seeking) return
+      // Only complete a seek we issued, and only after presentable data arrives.
+      // An internal MSE seek can settle somewhere else.
+      if (operation && v.readyState >= 2) {
+        mediaSeek.current = null
+        if (operation.revision === playback.revision && Math.abs(v.currentTime - operation.target) < 0.25) {
+          applied.current = operation.revision
+          recovering.current = shouldPlay
+        }
+      }
+      if (mediaSeek.current?.revision === playback.revision) return
+      const changed = applied.current !== playback.revision
       if (!changed && shouldPlay && v.readyState < 3) return
-      const adjust = correction(localTarget - v.currentTime, shouldPlay, changed)
-      if (adjust.seek) v.currentTime = localTarget
-      v.playbackRate = adjust.rate
-      applied.current = playback.revision
+      const adjust = correction(localTarget - v.currentTime, shouldPlay, changed, (playback.seekRevision ?? 0) > Math.max(0, applied.current))
+      // Let a recovering decoder present data before another background seek.
+      // A new command always takes precedence.
+      const deferred = !changed && shouldPlay && recovering.current
+      if (adjust.seek && !deferred) {
+        mediaSeek.current = { revision: playback.revision, target: localTarget }
+        v.currentTime = localTarget
+      } else if (!adjust.seek && v.readyState >= 2) {
+        applied.current = playback.revision
+      }
+      v.playbackRate = deferred ? 1 : adjust.rate
       if (atEnd && playback.playing && session.host && endedRevision.current !== playback.revision) {
         endedRevision.current = playback.revision
         send({ action: 'pause', movieId: movie.id })
       }
       if (shouldPlay && v.paused && !autoplayBlocked.current && !starting.current) {
-        starting.current = true
+        const attempt = starting.current = Symbol()
         void v.play().catch(err => {
-          if (video.current !== v || failed.current || err.name === 'AbortError') return
+          if (starting.current !== attempt || video.current !== v || failed.current || err.name === 'AbortError' ||
+              syncClockRef.current.playback.revision !== playback.revision) return
           if (err.name === 'NotAllowedError') { autoplayBlocked.current = true; setBlocked(true) }
           else if (compatActive && err.name === 'NotSupportedError' && v.readyState === 0) return
           else mediaFailed(v.error?.code ?? 4)
-        }).finally(() => { starting.current = false })
+        }).finally(() => { if (starting.current === attempt) starting.current = null })
       }
-      if (!shouldPlay && !playback.playing) { autoplayBlocked.current = false; setBlocked(false) }
     }
     if (error) return
     align()
@@ -204,8 +237,15 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     const v = video.current
     v?.addEventListener('loadedmetadata', align)
     v?.addEventListener('canplay', align)
+    v?.addEventListener('seeked', align)
     v?.addEventListener('ended', align)
-    return () => { window.clearInterval(interval); v?.removeEventListener('loadedmetadata', align); v?.removeEventListener('canplay', align); v?.removeEventListener('ended', align) }
+    return () => {
+      window.clearInterval(interval)
+      v?.removeEventListener('loadedmetadata', align)
+      v?.removeEventListener('canplay', align)
+      v?.removeEventListener('seeked', align)
+      v?.removeEventListener('ended', align)
+    }
   }, [playback, clockOffset, movie.id, session.host, send, seekAck, error, mediaFailed, compatActive, compatDuration, compatGen])
   const activity = useCallback(() => {
     hide(false)
@@ -225,7 +265,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     if (!allowed || !displayDuration) return
     const currentGlobal = video.current ? toSourceTime(video.current.currentTime, compatOffsetRef.current) : 0
     if (!playback.playing && video.current && currentGlobal >= displayDuration - 0.05) command('seek', 0)
-    command(playback.playing ? 'pause' : 'play')
+    command(atomicToggle ? 'toggle' : playback.playing ? 'pause' : 'play')
   }
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -276,6 +316,9 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     let cancelled = false
     setStatus('Preparing compatible audio…')
     applied.current = -1
+    mediaSeek.current = null
+    recovering.current = false
+    starting.current = null
     hlsRef.current?.destroy()
     hlsRef.current = null
     nativeHlsRef.current = false
@@ -294,7 +337,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
           lowLatencyMode: false,
           maxBufferLength: 16,
           maxMaxBufferLength: 32,
-          startPosition: initLocal > 0.5 ? initLocal : -1,
+          // -1 selects the live edge of an unfinished EVENT playlist, even at movie zero.
+          startPosition: initLocal,
         })
         hlsRef.current = hls
         hls.on(Hls.Events.ERROR, (_, data) => {
@@ -371,6 +415,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
   function updateTime(v: HTMLVideoElement & { webkitAudioDecodedByteCount?: number; audioTracks?: { length: number } }) {
     setTime(toSourceTime(v.currentTime, compatOffsetRef.current))
     if (!info || v.paused || v.seeking || v.readyState < 2) return
+    if (v.readyState >= 3) recovering.current = false
     if (compatActive || !info.audio || (v.webkitAudioDecodedByteCount ?? 0) > 0) {
       setCheck('decoded')
       return
@@ -431,10 +476,14 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
         if (target instanceof HTMLElement && target.closest('.movie-controls, .notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators, button, input, select')) return
         const bounds = event.currentTarget.getBoundingClientRect()
         const side: -1 | 1 = event.clientX < bounds.left + bounds.width / 2 ? -1 : 1
+        tapIntent.current = { revision: playback.revision, playing: playback.playing }
         tapArbitrator.current?.tap(side, allowed)
       }}><video ref={video} src={compatActive ? undefined : (src || undefined)} preload="metadata" playsInline
         onLoadedMetadata={e => {
           const v = e.currentTarget
+          // A generation can start exactly on a paused keyframe. Local time
+          // stays at zero, so neither seeked nor timeupdate is guaranteed.
+          setTime(toSourceTime(v.currentTime, compatOffsetRef.current))
           setDuration(v.duration || 0)
           if (info && !v.videoWidth) {
             playbackFailed(`This device can’t show the picture in this movie (${info.video}).`, 'missing-video')
@@ -479,7 +528,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
         </button>
         <button type="button" className="dock-skip" disabled={!allowed || !displayDuration} onClick={() => command('skip', -intervalSeconds)}>−{intervalSeconds}s</button>
         <input aria-label="Seek movie" disabled={!allowed || !displayDuration} type="range" min="0" max={Number.isFinite(displayDuration) ? displayDuration : 0} step="0.1" value={preview ?? time}
-          onPointerDown={e => { window.clearTimeout(seekTimer.current); dragging.current = true; setPreview(Number(e.currentTarget.value)); e.currentTarget.setPointerCapture(e.pointerId) }}
+          onPointerDown={e => { tapArbitrator.current?.cancel(); window.clearTimeout(seekTimer.current); dragging.current = true; setPreview(Number(e.currentTarget.value)); e.currentTarget.setPointerCapture(e.pointerId) }}
           onPointerUp={e => { if (dragging.current) commitSeek(Number(e.currentTarget.value)) }}
           onPointerCancel={cancelSeek}
           onLostPointerCapture={() => { if (dragging.current) cancelSeek() }}

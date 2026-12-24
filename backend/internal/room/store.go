@@ -403,7 +403,7 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 			v.Notifications = append(v.Notifications, event)
 		}
 	}
-	v.Control = &Control{Allowed: s.canControl(p), Everyone: s.controlEveryone}
+	v.Control = &Control{Toggle: true, Allowed: s.canControl(p), Everyone: s.controlEveryone}
 	v.Chat = &ChatState{Enabled: !s.chatDisabled, CanSend: s.canChatSend(p), CanReceive: s.canChatReceive(p)}
 	v.Voice = &VoiceState{Enabled: !s.micDisabled, CanSend: s.canMicSend(p), CanReceive: s.canMicReceive(p)}
 	for _, other := range s.people {

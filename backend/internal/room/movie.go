@@ -30,10 +30,11 @@ type Movie struct {
 }
 type movieFile struct {
 	Movie
-	file   *os.File
-	path   string                // host-only unexported path; never exposed to guests, URLs or logs
-	compat *compat.Session       // nil when direct playback is used
-	subs   *compat.SubtitleCache // nil when no extracted text subtitles are available
+	duration float64
+	file     *os.File
+	path     string                // host-only unexported path; never exposed to guests, URLs or logs
+	compat   *compat.Session       // nil when direct playback is used
+	subs     *compat.SubtitleCache // nil when no extracted text subtitles are available
 }
 
 // SelectMovie is called only by the native picker; no HTTP path is accepted.
@@ -64,6 +65,7 @@ func (s *Store) SelectMovie(owner, path string) error {
 		f.Close()
 		return err
 	}
+	duration := movieDuration(f, m.Type, m.Size)
 	absPath, _ := filepath.Abs(path)
 	var compatSession *compat.Session
 	if compat.NeedsAudioCompat(m.Tracks) {
@@ -72,6 +74,9 @@ func (s *Store) SelectMovie(owner, path string) error {
 				if sess, serr := s.Compat.StartSession(m.ID, absPath, probe); serr == nil {
 					if gen, off, gerr := sess.SyncPlayback(0, true); gerr == nil {
 						compatSession = sess
+						if probe.Duration > 0 {
+							duration = probe.Duration
+						}
 						m.Compat = &MovieCompat{
 							Available:  true,
 							AudioCodec: probe.AudioCodec,
@@ -118,7 +123,7 @@ func (s *Store) SelectMovie(owner, path string) error {
 		}
 		s.movie.file.Close()
 	}
-	s.movie = &movieFile{Movie: m, file: f, path: absPath, compat: compatSession, subs: subCache}
+	s.movie = &movieFile{Movie: m, duration: duration, file: f, path: absPath, compat: compatSession, subs: subCache}
 	s.playback = Playback{MovieID: s.movie.ID, UpdatedAt: time.Now().UnixMilli(), Revision: s.playback.Revision + 1}
 	s.notify()
 	return nil
@@ -136,6 +141,7 @@ func (s *Store) OpenCompatAsset(ctx context.Context, token, id, gen, asset, view
 	s.mu.Unlock()
 	return sess.OpenAsset(ctx, gen, asset, viewer)
 }
+
 // OpenSubtitle authorizes and returns extracted WebVTT bytes for an embedded text
 // subtitle track of the active movie without exposing source paths or tokens.
 func (s *Store) OpenSubtitle(ctx context.Context, token, id string, idx int) ([]byte, error) {

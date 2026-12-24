@@ -33,9 +33,9 @@ const (
 )
 
 var (
-	ErrUnavailable = errors.New("Audio compatibility engine is unavailable on this host.")
-	ErrNotFound    = errors.New("Converted media segment unavailable.")
-	ErrInvalid     = errors.New("Invalid compatibility media request.")
+	ErrUnavailable      = errors.New("Audio compatibility engine is unavailable on this host.")
+	ErrNotFound         = errors.New("Converted media segment unavailable.")
+	ErrInvalid          = errors.New("Invalid compatibility media request.")
 	viewerPattern       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 	genPattern          = regexp.MustCompile(`^g([1-9]\d{0,11})$`)
 	assetPattern        = regexp.MustCompile(`^(index\.m3u8|init\.mp4|seg-\d{5}\.m4s)$`)
@@ -389,11 +389,13 @@ type Session struct {
 	info       ProbeInfo
 	rootDir    string
 
-	mu      sync.Mutex
-	closed  bool
-	nextGen uint64
-	active  *generation
-	gens    map[uint64]*generation
+	mu           sync.Mutex
+	closed       bool
+	nextGen      uint64
+	seekRevision uint64
+	cancelLookup context.CancelFunc
+	active       *generation
+	gens         map[uint64]*generation
 }
 
 // StartSession replaces any previous movie session and initializes a private cache dir
@@ -435,10 +437,34 @@ func (s *Session) ActiveStatus() (genID uint64, offset float64) {
 	return s.active.id, s.active.offset
 }
 
-// SyncPlayback reuses the active generation if position is inside or just ahead
-// of the generated window; otherwise it starts one new keyframe-aligned generation.
+// SyncPlayback reuses a generation only inside its published window.
 // Called ONLY from authorized server playback mutations or initial selection.
 func (s *Session) SyncPlayback(position float64, force bool) (uint64, float64, error) {
+	return s.syncPlayback(context.Background(), position, force, 0)
+}
+
+// QueueSeek registers even cache hits while the caller holds the room lock.
+// Only a subsequent seek (not play/pause) supersedes the lookup.
+func (s *Session) QueueSeek(position float64, revision uint64, notify func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || revision <= s.seekRevision {
+		return
+	}
+	if s.cancelLookup != nil {
+		s.cancelLookup()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancelLookup, s.seekRevision = cancel, revision
+	go func() {
+		defer cancel()
+		if _, _, err := s.syncPlayback(ctx, position, false, revision); err == nil {
+			notify()
+		}
+	}()
+}
+
+func (s *Session) syncPlayback(ctx context.Context, position float64, force bool, revision uint64) (uint64, float64, error) {
 	if s == nil {
 		return 0, 0, ErrUnavailable
 	}
@@ -449,20 +475,14 @@ func (s *Session) SyncPlayback(position float64, force bool) (uint64, float64, e
 		position = math.Max(0, s.info.Duration-1)
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || revision != s.seekRevision {
 		s.mu.Unlock()
 		return 0, 0, ErrUnavailable
 	}
 	if !force && s.active != nil {
 		cur := s.active
 		maxCovered := cur.offset + cur.maxDuration
-		if cur.finished && position >= cur.offset-0.5 && position <= maxCovered {
-			id, off := cur.id, cur.offset
-			s.mu.Unlock()
-			return id, off, nil
-		}
-		// While actively producing, allow hits within cached range or up to 10s ahead of tip.
-		if !cur.finished && position >= cur.offset-0.5 && position <= maxCovered+10 {
+		if position >= cur.offset && position <= maxCovered {
 			id, off := cur.id, cur.offset
 			s.mu.Unlock()
 			return id, off, nil
@@ -470,17 +490,17 @@ func (s *Session) SyncPlayback(position float64, force bool) (uint64, float64, e
 	}
 	s.mu.Unlock()
 
-	kf := s.engine.findKeyframe(context.Background(), s.sourcePath, position)
+	kf := s.engine.findKeyframe(ctx, s.sourcePath, position)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || revision != s.seekRevision {
 		return 0, 0, ErrUnavailable
 	}
-	// Another authorized seek may have superseded this one while probing keyframes.
+	// Validation and installation share the lock with QueueSeek.
 	if s.active != nil && !force {
 		cur := s.active
-		if math.Abs(cur.offset-kf) < 0.25 {
+		if cur.offset <= position && math.Abs(cur.offset-kf) < 0.25 && position <= cur.offset+cur.maxDuration {
 			return cur.id, cur.offset, nil
 		}
 	}
@@ -597,6 +617,10 @@ func playlistDuration(path string) float64 {
 	if err != nil {
 		return 0
 	}
+	return publishedDuration(data)
+}
+
+func publishedDuration(data []byte) float64 {
 	total := 0.0
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(line, "#EXTINF:") {
@@ -718,7 +742,10 @@ func (s *Session) OpenAsset(ctx context.Context, genToken, asset, viewer string)
 		if rerr != nil {
 			return nil, nil, 0, "", ErrNotFound
 		}
+		// The first playlist may be served before the producer's initial 400 ms poll.
+		covered := publishedDuration(raw)
 		s.mu.Lock()
+		g.maxDuration = max(g.maxDuration, covered)
 		g.lastRead = time.Now()
 		s.mu.Unlock()
 		if viewer != "" && viewerPattern.MatchString(viewer) {
@@ -771,6 +798,9 @@ func (s *Session) Close() {
 		return
 	}
 	s.closed = true
+	if s.cancelLookup != nil {
+		s.cancelLookup()
+	}
 	var dones []<-chan struct{}
 	for _, g := range s.gens {
 		g.cancel()

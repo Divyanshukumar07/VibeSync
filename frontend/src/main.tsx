@@ -264,6 +264,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
             session={session}
             playback={view.playback!}
             allowed={!!view.control?.allowed}
+            atomicToggle={view.control?.toggle}
             clockOffset={clockOffset}
             send={sendPlayback}
             seekAck={seekAck}

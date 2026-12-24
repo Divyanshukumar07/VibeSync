@@ -344,7 +344,7 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			switch command.Action {
-			case "play", "pause", "seek", "skip", "playback-error":
+			case "play", "pause", "toggle", "seek", "skip", "playback-error", "clock":
 				fwd := room.PlaybackCommand{
 					RequestID: command.RequestID,
 					Action:    command.Action,

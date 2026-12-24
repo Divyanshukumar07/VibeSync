@@ -241,4 +241,5 @@ async function main() {
     if (app.exitCode === null) app.kill()
   }
 }
-main().catch(e => { console.error(e.message.slice(0,550), e.stack.split('\n').filter(line => line.includes('test.cjs:')).join('\n')); process.exitCode = 1 })
+module.exports = { selectFile }
+if (require.main === module) main().catch(e => { console.error(e.message.slice(0,550), e.stack.split('\n').filter(line => line.includes('test.cjs:')).join('\n')); process.exitCode = 1 })

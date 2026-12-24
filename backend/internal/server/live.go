@@ -92,6 +92,7 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		Data      json.RawMessage `json:"data,omitempty"`
 	}
 	acks := make(chan acknowledgment, 16)
+	clocks := make(chan string, 1)
 	chatAcks := make(chan chatAcknowledgment, 16)
 	voiceAcks := make(chan voiceAcknowledgment, 16)
 	refresh := func(string) error { return conn.SetReadDeadline(time.Now().Add(3 * heartbeat)) }
@@ -122,6 +123,13 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			switch cmd.Action {
+			case "clock":
+				if len(cmd.RequestID) > 0 && len(cmd.RequestID) <= 32 && a.limits.allow(ip, "clock", 240, time.Now()) {
+					select {
+					case clocks <- cmd.RequestID:
+					default:
+					}
+				}
 			case "chat-send":
 				ack := chatAcknowledgment{ID: cmd.RequestID}
 				if !a.limits.allow(ip, "chat", 60, time.Now()) {
@@ -188,15 +196,15 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					ID:        cmd.ID,
 					Allowed:   cmd.Allowed,
 				}
-				accepted := a.limits.allow(ip, "playback", 120, time.Now()) && sub.ApplyPlayback(command) == nil
+				var revision uint64
+				accepted := a.limits.allow(ip, "playback", 120, time.Now())
+				if accepted {
+					var applyErr error
+					revision, applyErr = sub.ApplyPlaybackRevision(command)
+					accepted = applyErr == nil
+				}
 				if command.RequestID != "" && len(command.RequestID) <= 64 && command.Action == "seek" {
-					ack := acknowledgment{ID: command.RequestID, Accepted: accepted}
-					if accepted {
-						view, _ := sub.Snapshot()
-						if view.Playback != nil {
-							ack.Revision = view.Playback.Revision
-						}
-					}
+					ack := acknowledgment{ID: command.RequestID, Accepted: accepted, Revision: revision}
 					select {
 					case acks <- ack:
 					case <-stop:
@@ -258,6 +266,16 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		case <-done:
 			return
 		case <-changed:
+		case id := <-clocks:
+			if view.Status == "admitted" {
+				conn.SetWriteDeadline(time.Now().Add(timeout))
+				if conn.WriteJSON(struct {
+					Clock      string `json:"clock"`
+					ServerTime int64  `json:"serverTime"`
+				}{id, time.Now().UnixMilli()}) != nil {
+					return
+				}
+			}
 		case ack := <-acks:
 			conn.SetWriteDeadline(time.Now().Add(timeout))
 			if conn.WriteJSON(struct {

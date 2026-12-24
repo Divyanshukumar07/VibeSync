@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { newerSnapshot, type Playback } from './Sync'
+import { newerSnapshot, playbackClock, type Playback } from './Sync'
 import type { ChatMessage } from './chatUtils'
 import type { VoiceRole, VoiceSignal, VoiceState } from './voiceUtils'
 
@@ -40,7 +40,7 @@ export type View = {
   notifications?: RoomNotification[]
   playback?: Playback
   serverTime?: number
-  control?: { allowed: boolean; everyone: boolean; overrides?: Record<string, boolean> }
+  control?: { allowed: boolean; everyone: boolean; toggle?: boolean; overrides?: Record<string, boolean> }
   chat?: ChatState
   voice?: VoiceState
   movie?: { id: string; name: string; size: number; type: string; tracks?: string[]; compat?: MovieCompat; subtitles?: SubtitleTrack[] }
@@ -53,7 +53,7 @@ export type View = {
 }
 
 export type PlaybackCommand =
-  | { action: 'play' | 'pause' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
+  | { action: 'play' | 'pause' | 'toggle' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
   | { action: 'control-all' | 'chat-all' | 'voice-all'; allowed: boolean }
   | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive'; id: string; allowed: boolean | null }
   | { action: 'playback-error' }
@@ -143,21 +143,40 @@ export function useLive(session: Session) {
     let stopped = false
     let socket: WebSocket
     let retry: number
+    let probeTimer: number
+    let initialized = false
     let delay = 500
     function connect() {
       socket = new WebSocket('ws://' + location.host + (session.host || !session.remote ? '/api/live' : '/api/desktop/live'))
       const current = socket
+      const calibrate = playbackClock()
+      let probes = 0
+      let sent = 0
+      function probe() {
+        if (stopped || active.current !== current || current.readyState !== WebSocket.OPEN) return
+        sent = performance.now()
+        current.send(JSON.stringify({ action: 'clock', requestId: String(++probes) }))
+        probeTimer = window.setTimeout(probe, probes < 4 ? 350 : 15000)
+      }
       socket.onopen = () => socket.send(JSON.stringify(session.host ? { host: true } : { token: session.token }))
       socket.onmessage = event => {
         if (stopped || current !== socket) return
         const message: View & {
           ack?: SeekAck
+          clock?: string
           chatAck?: ChatAck
           chatHistory?: ChatMessage[]
           chatMessages?: ChatMessage[]
           voiceAck?: VoiceAck
           voiceSignal?: VoiceSignal
         } = JSON.parse(event.data)
+        if (message.clock) {
+          if (message.clock === String(probes) && message.serverTime !== undefined) {
+            const estimate = calibrate(sent, performance.now(), message.serverTime)
+            if (estimate !== undefined) setClockOffset(estimate)
+          }
+          return
+        }
         if (message.ack) { setSeekAck(message.ack); return }
         if (message.chatAck) { setChatAck(message.chatAck); return }
         if (message.voiceAck) { setVoiceAck(message.voiceAck); return }
@@ -181,7 +200,12 @@ export function useLive(session: Session) {
         if (!newerSnapshot(latest.current?.playback, next.playback)) return
         latest.current = next
         active.current = current
-        if (next.serverTime !== undefined) setClockOffset(next.serverTime - performance.now())
+        if (next.status === 'admitted' && !probes) {
+          // Bootstrap once for old hosts. Reconnect retains the previous estimate until measured.
+          if (!initialized && next.serverTime !== undefined) setClockOffset(next.serverTime - performance.now())
+          initialized = true
+          probe()
+        }
         setView(next)
         setConnected(true)
         delay = 500
@@ -193,6 +217,7 @@ export function useLive(session: Session) {
       }
       socket.onclose = () => {
         if (current !== socket) return
+        clearTimeout(probeTimer)
         active.current = null
         if (stopped) return
         setConnected(false)
@@ -202,12 +227,13 @@ export function useLive(session: Session) {
     }
     connect()
     // Release the old socket promptly on reload and support back/forward cache.
-    const pause = () => { clearTimeout(retry); active.current = null; setConnected(false); socket.onclose = null; socket.close() }
+    const pause = () => { clearTimeout(probeTimer); clearTimeout(retry); active.current = null; setConnected(false); socket.onclose = null; socket.close() }
     const resume = (event: PageTransitionEvent) => { if (event.persisted && !stopped) connect() }
     window.addEventListener('pagehide', pause)
     window.addEventListener('pageshow', resume)
     return () => {
       stopped = true
+      clearTimeout(probeTimer)
       active.current = null
       latest.current = undefined
       window.removeEventListener('pagehide', pause)

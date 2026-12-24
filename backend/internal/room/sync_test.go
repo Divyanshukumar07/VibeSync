@@ -2,6 +2,7 @@ package room
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -148,6 +149,19 @@ func TestPlaybackSynchronization(t *testing.T) {
 	if apply(guest, "play", 0) == nil {
 		t.Fatal("default grant")
 	}
+	if apply(guest, "toggle", 0) == nil {
+		t.Fatal("toggle bypassed permission")
+	}
+	s.movie.duration = 19.897
+	for i := 0; i < 100; i++ {
+		if apply(host, "toggle", 0) != nil || !state(host).Playback.Playing || apply(host, "toggle", 0) != nil || state(host).Playback.Playing {
+			t.Fatal("rapid toggle", i)
+		}
+	}
+	if apply(host, "seek", 17) != nil || apply(host, "skip", 5) != nil || state(host).Playback.Position != 19.897 || apply(host, "skip", -5) != nil || math.Abs(state(host).Playback.Position-14.897) > 1e-6 {
+		t.Fatal("duration clamp", state(host).Playback)
+	}
+	s.movie.duration = 0
 	if err := apply(host, "seek", 10); err != nil {
 		t.Fatal(err)
 	}

@@ -12,6 +12,31 @@ import (
 	"vibesync/internal/testmedia"
 )
 
+func TestMovieDuration(t *testing.T) {
+	for _, v := range []byte{0, 1} {
+		header := make([]byte, 32)
+		header[0] = v
+		if v == 0 {
+			binary.BigEndian.PutUint32(header[12:], 1000)
+			binary.BigEndian.PutUint32(header[16:], 19897)
+		} else {
+			binary.BigEndian.PutUint32(header[20:], 1000)
+			binary.BigEndian.PutUint64(header[24:], 19897)
+		}
+		b := testmedia.Box("moov", testmedia.Box("mvhd", header))
+		if got := movieDuration(bytes.NewReader(b), "video/mp4", int64(len(b))); got != 19.897 {
+			t.Fatal(v, got)
+		}
+	}
+	b := []byte("\x18\x53\x80\x67\xff\x15\x49\xa9\x66\x87\x44\x89\x84\x44\x7a\x00\x00")
+	if got := movieDuration(bytes.NewReader(b), "video/matroska", int64(len(b))); got != 1 {
+		t.Fatal(got)
+	}
+	if got := movieDuration(bytes.NewReader(b[:8]), "video/matroska", 8); got != 0 {
+		t.Fatal(got)
+	}
+}
+
 func TestInspectContainerAndCodecs(t *testing.T) {
 	box, track := testmedia.Box, testmedia.Track
 	video := track("vide", box("avc1", make([]byte, 78), box("avcC", []byte{1, 100, 0, 40})))

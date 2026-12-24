@@ -85,6 +85,22 @@ func TestPlaybackSocketBroadcast(t *testing.T) {
 		}
 	}
 	allowed := true
+	send(guest, room.PlaybackCommand{Action: "clock", RequestID: "probe"})
+	for {
+		var frame struct {
+			Clock      string
+			ServerTime int64
+		}
+		if err := guest.ReadJSON(&frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Clock == "probe" {
+			if frame.ServerTime <= 0 || frame.ServerTime > time.Now().UnixMilli() {
+				t.Fatal(frame)
+			}
+			break
+		}
+	}
 	position := 12.0
 	send(guest, room.PlaybackCommand{Action: "seek", MovieID: initial.Movie.ID, Position: &position, RequestID: "denied"})
 	read(guest, func(room.View) bool { _, ok := acknowledgments["denied"]; return ok })

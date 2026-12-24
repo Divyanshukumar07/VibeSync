@@ -9,14 +9,16 @@ import (
 // Playback is anchored at UpdatedAt (Unix milliseconds). Position is seconds.
 // Revisions are assigned under the room lock, including movie replacements.
 type Playback struct {
-	MovieID   string  `json:"movieId"`
-	Playing   bool    `json:"playing"`
-	Position  float64 `json:"position"`
-	UpdatedAt int64   `json:"updatedAt"`
-	Revision  uint64  `json:"revision"`
+	MovieID      string  `json:"movieId"`
+	Playing      bool    `json:"playing"`
+	Position     float64 `json:"position"`
+	UpdatedAt    int64   `json:"updatedAt"`
+	Revision     uint64  `json:"revision"`
+	SeekRevision uint64  `json:"seekRevision,omitempty"`
 }
 
 type Control struct {
+	Toggle    bool            `json:"toggle"`
 	Allowed   bool            `json:"allowed"`
 	Everyone  bool            `json:"everyone"`
 	Overrides map[string]bool `json:"overrides,omitempty"`
@@ -44,6 +46,17 @@ func (s *Store) canControl(p *participant) bool {
 // ApplyPlayback authenticates against the existing socket subscription. No
 // command can select a different actor or supply its own clock or revision.
 func (sub *Subscription) ApplyPlayback(c PlaybackCommand) error {
+	_, err := sub.ApplyPlaybackRevision(c)
+	return err
+}
+
+func (sub *Subscription) ApplyPlaybackRevision(c PlaybackCommand) (uint64, error) {
+	var revision uint64
+	err := sub.applyPlayback(c, &revision)
+	return revision, err
+}
+
+func (sub *Subscription) applyPlayback(c PlaybackCommand, revision *uint64) error {
 	s, p := sub.store, sub.person
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -77,7 +90,7 @@ func (sub *Subscription) ApplyPlayback(c PlaybackCommand) error {
 			}
 		}
 		return ErrRequest
-	case "play", "pause", "seek", "skip":
+	case "play", "pause", "toggle", "seek", "skip":
 		if !s.canControl(p) {
 			return ErrDenied
 		}
@@ -85,11 +98,17 @@ func (sub *Subscription) ApplyPlayback(c PlaybackCommand) error {
 			return ErrAction
 		}
 		next := s.playback
+		duration := s.movie.duration
 		now := time.Now().UnixMilli()
 		if next.Playing {
 			next.Position += math.Max(0, float64(now-next.UpdatedAt)/1000)
+			if duration > 0 && next.Position >= duration {
+				next.Position, next.Playing = duration, false
+			}
 		}
 		switch c.Action {
+		case "toggle":
+			next.Playing = !next.Playing
 		case "play":
 			next.Playing = true
 		case "pause":
@@ -107,8 +126,15 @@ func (sub *Subscription) ApplyPlayback(c PlaybackCommand) error {
 				next.Position = math.Max(0, next.Position+*c.Position)
 			}
 		}
+		if duration > 0 && next.Position >= duration {
+			next.Position, next.Playing = duration, false
+		}
 		next.UpdatedAt = now
 		next.Revision++
+		if c.Action == "seek" || c.Action == "skip" {
+			next.SeekRevision = next.Revision
+		}
+		*revision = next.Revision
 		s.playback = next
 		compatSess := s.movie.compat
 		movieID := s.movie.ID
@@ -119,20 +145,14 @@ func (sub *Subscription) ApplyPlayback(c PlaybackCommand) error {
 			s.Record(logs.Skip)
 		}
 		if compatSess != nil && (c.Action == "seek" || c.Action == "skip") {
-			// Run keyframe lookup outside s.mu so seeks never stall chat, voice, or snapshots.
-			s.notify()
-			s.mu.Unlock()
-			if gen, off, gerr := compatSess.SyncPlayback(pos, false); gerr == nil {
+			// Snapshots read ActiveStatus directly. A callback only wakes subscribers.
+			compatSess.QueueSeek(pos, next.Revision, func() {
 				s.mu.Lock()
-				if s.movie != nil && s.movie.ID == movieID && s.movie.compat == compatSess && s.movie.Movie.Compat != nil {
-					s.movie.Movie.Compat.Generation = gen
-					s.movie.Movie.Compat.Offset = off
+				defer s.mu.Unlock()
+				if s.movie != nil && s.movie.ID == movieID && s.movie.compat == compatSess {
 					s.notify()
 				}
-				s.mu.Unlock()
-			}
-			s.mu.Lock()
-			return nil
+			})
 		}
 	case "playback-error":
 		s.Record(logs.PlaybackError)
