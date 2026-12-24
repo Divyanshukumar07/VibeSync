@@ -236,31 +236,44 @@ body:has(.room) .brand img {
   flex: none;
 }
 
-/* Persistent tiny green dots visible ONLY while fullscreen controls are faded */
+/* Persistent floating green status pill in fullscreen (draggable by mouse/touch; hidden in windowed mode). */
 .quiet-indicators {
   display: none;
 }
-.movie-screen.playing.quiet .quiet-indicators:not(:empty) {
+.watch-shell:fullscreen .movie-screen .quiet-indicators:not(:empty),
+html.native-fullscreen .watch-shell .movie-screen .quiet-indicators:not(:empty),
+html:fullscreen .watch-shell .movie-screen .quiet-indicators:not(:empty),
+.movie-screen.playing.quiet .quiet-indicators:not(:empty),
+.movie-screen .quiet-indicators.dragging:not(:empty) {
   display: flex;
   align-items: center;
   gap: 8px;
   position: absolute;
-  top: 14px;
-  right: 16px;
-  z-index: 6;
-  padding: 6px 8px;
+  top: max(14px, env(safe-area-inset-top));
+  right: max(16px, env(safe-area-inset-right));
+  z-index: 7;
+  padding: 7px 9px;
   border-radius: 999px;
-  background: #0c101088;
+  background: #0c1010aa;
+  border: 1px solid rgba(155, 237, 88, 0.25);
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+.movie-screen .quiet-indicators.dragging:not(:empty) {
+  cursor: grabbing;
+  border-color: rgba(155, 237, 88, 0.65);
 }
 .quiet-dot {
-  width: 9px;
-  height: 9px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
   background: #9bed58;
   box-shadow: 0 0 6px #9bed58aa;
   padding: 0;
   border: 0;
   cursor: pointer;
+  flex: none;
 }
 .quiet-dot.pending {
   background: #c2fa75;
@@ -286,10 +299,10 @@ body:has(.room) .brand img {
 /* Settings drawer */
 .settings-panel {
   position: fixed;
-  top: 16px;
-  right: 16px;
-  width: min(390px, calc(100vw - 24px));
-  max-height: calc(100vh - 32px);
+  top: max(16px, env(safe-area-inset-top));
+  right: max(16px, env(safe-area-inset-right));
+  width: min(390px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
   background: #151e1df5;
@@ -410,11 +423,11 @@ body:has(.room) .brand img {
 @media (max-width: 650px) {
   .settings-panel {
     top: auto;
-    left: 8px;
-    right: 8px;
-    bottom: 8px;
+    left: max(8px, env(safe-area-inset-left));
+    right: max(8px, env(safe-area-inset-right));
+    bottom: max(8px, env(safe-area-inset-bottom));
     width: auto;
-    max-height: 78vh;
+    max-height: 78dvh;
   }
   .no-movie-dock {
     flex-wrap: wrap;

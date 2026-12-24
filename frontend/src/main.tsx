@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { clearGuest, desktop, local, message, post, restoreGuest, saveGuest, useLive, type Session, type View } from './client'
+import { clearInviteFromUrl, loadDisplayName, parseInvite, saveDisplayName, validateDisplayName, type InviteResult } from './invite'
 import './style.css'
 import './room.css'
 import { MoviePlayer } from './MoviePlayer'
@@ -8,9 +9,8 @@ import { restoreNativeFullscreen, toggleFullscreen } from './fullscreen'
 import { NotificationsPanel, NotificationsTrigger, useNotifications } from './Notifications'
 import { ChatPanel, ChatTrigger, useChat } from './Chat'
 import { RoomSettingsPanel } from './RoomSettings'
+import { loadIndicatorPrefs, saveIndicatorPrefs, type IndicatorPrefs } from './indicator'
 import { useVoice, VoiceAudioElements, VoiceDockButtons, VoiceSettingsSection } from './Voice'
-
-const initialCode = new URLSearchParams(location.hash.slice(1)).get('join')?.toUpperCase().slice(0, 8) || ''
 
 function Approval({ checked, change, disabled }: {
   checked: boolean; change: (value: boolean) => void; disabled?: boolean
@@ -22,36 +22,145 @@ function Approval({ checked, change, disabled }: {
   </label>
 }
 
-function Home({ enter }: { enter: (session: Session) => void }) {
-  const [create, mode] = useState(local && !initialCode)
-  const [name, setName] = useState('')
-  const [code, setCode] = useState(initialCode)
+function Home({
+  invite,
+  enter,
+  onClearInvite,
+}: {
+  invite: InviteResult
+  enter: (session: Session) => void
+  onClearInvite: () => void
+}) {
+  const inviteCode = invite.status === 'valid' ? invite.code : ''
+  const [savedName, setSavedName] = useState(() => loadDisplayName())
+  const [manualMode, setManualMode] = useState(false)
+  const [editingName, setEditingName] = useState(false)
+  const [create, mode] = useState(() => local && invite.status !== 'valid' && invite.status !== 'invalid')
+  const [name, setName] = useState(() => loadDisplayName())
+  const [code, setCode] = useState('')
   const [address, setAddress] = useState('')
-  const [manual, setManual] = useState(false)
+  const [manualAddress, setManualAddress] = useState(false)
   const [approval, setApproval] = useState(true)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(() => invite.status === 'invalid' ? invite.reason : '')
   const [busy, setBusy] = useState(false)
-  async function submit(event: FormEvent) {
-    event.preventDefault()
+  const [autoFailed, setAutoFailed] = useState(false)
+  const autoAttemptedRef = useRef('')
+  const attemptSeqRef = useRef(0)
+
+  // Reset onboarding state whenever a different invitation URL is opened.
+  useEffect(() => {
+    attemptSeqRef.current += 1
+    setManualMode(false)
+    setEditingName(false)
+    setAutoFailed(false)
+    setBusy(false)
+    if (invite.status === 'invalid') {
+      setError(invite.reason)
+      mode(false)
+      setCode('')
+    } else if (invite.status === 'valid') {
+      setError('')
+      mode(false)
+      setCode('')
+    } else {
+      setError('')
+    }
+  }, [invite])
+
+  const performJoin = useCallback(async (targetCode: string, rawName: string, isAuto: boolean) => {
+    const validName = validateDisplayName(rawName)
+    if (!validName) {
+      setError('Use a name of 1–32 characters without control characters.')
+      if (isAuto) { setAutoFailed(true); setEditingName(true) }
+      return
+    }
+    const seq = ++attemptSeqRef.current
     setBusy(true)
     setError('')
     try {
-      if (create) {
-        const data = await post<{addresses: string[] | null}>('create', { name, approval })
-        enter({ host: true, addresses: data.addresses ?? [] })
-      } else {
-        // Check storage before creating a request that could not survive reload.
-        saveGuest('')
-        const { token } = await post<{token: string}>(desktop ? 'desktop/join' : 'join', desktop ? { name, code, address } : { name, code })
-        try { saveGuest(token, desktop) } catch (error) {
-          void post(desktop ? 'desktop/leave' : 'leave', { token }).catch(() => {})
-          throw error
-        }
-        enter({ host: false, token, remote: desktop })
+      // Verify sessionStorage before creating a join request that could not survive reload.
+      saveGuest('')
+      const { token } = await post<{ token: string }>(
+        desktop ? 'desktop/join' : 'join',
+        desktop ? { name: validName, code: targetCode, address } : { name: validName, code: targetCode },
+      )
+      if (seq !== attemptSeqRef.current) {
+        // User cancelled or switched invite while this join was in flight; release the ghost request.
+        void post(desktop ? 'desktop/leave' : 'leave', { token }).catch(() => {})
+        return
       }
-    } catch (err) { setError(message(err)); if (desktop && !create) setManual(true) }
-    finally { setBusy(false) }
+      try {
+        saveGuest(token, desktop)
+      } catch (err) {
+        void post(desktop ? 'desktop/leave' : 'leave', { token }).catch(() => {})
+        throw err
+      }
+      saveDisplayName(validName)
+      setSavedName(validName)
+      clearInviteFromUrl()
+      enter({ host: false, token, remote: desktop })
+    } catch (err) {
+      if (seq !== attemptSeqRef.current) return
+      setError(message(err))
+      if (isAuto) setAutoFailed(true)
+      if (desktop) setManualAddress(true)
+    } finally {
+      if (seq === attemptSeqRef.current) setBusy(false)
+    }
+  }, [address, enter])
+
+  // CASE A: Valid invite link + saved display name -> auto-join once per invite code.
+  useEffect(() => {
+    if (invite.status !== 'valid' || !savedName || manualMode || editingName || autoFailed) return
+    if (autoAttemptedRef.current === invite.code) return
+    autoAttemptedRef.current = invite.code
+    void performJoin(invite.code, savedName, true)
+  }, [invite, savedName, manualMode, editingName, autoFailed, performJoin])
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!create && !manualMode && inviteCode) {
+      await performJoin(inviteCode, name, false)
+      return
+    }
+    if (create) {
+      const validName = validateDisplayName(name)
+      if (!validName) {
+        setError('Use a name of 1–32 characters without control characters.')
+        return
+      }
+      setBusy(true)
+      setError('')
+      try {
+        const data = await post<{ addresses: string[] | null }>('create', { name: validName, approval })
+        saveDisplayName(validName)
+        setSavedName(validName)
+        enter({ host: true, addresses: data.addresses ?? [] })
+      } catch (err) {
+        setError(message(err))
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+    await performJoin(code.trim().toUpperCase(), name, false)
   }
+
+  function switchToManual() {
+    attemptSeqRef.current += 1
+    setBusy(false)
+    setManualMode(true)
+    setEditingName(false)
+    setAutoFailed(false)
+    setError('')
+    mode(false)
+    clearInviteFromUrl()
+    onClearInvite()
+  }
+
+  const inviteActive = invite.status === 'valid' && !manualMode
+  // CASE A in progress: minimal status view without asking for code or name again.
+  const autoJoining = inviteActive && Boolean(savedName) && !editingName && !autoFailed
 
   return <main className="home">
     <section className="intro">
@@ -59,38 +168,57 @@ function Home({ enter }: { enter: (session: Session) => void }) {
       <p>Get everyone together on the same Wi-Fi.<br />No accounts or internet needed.</p>
       <img src="/night.svg" alt="" />
     </section>
-    <form className="panel entry" onSubmit={submit}>
-      {local ? <div className="modes">
+    {autoJoining ? <section className="panel entry" aria-label="Joining room">
+      <h2>Joining room…</h2>
+      <p className="note">Joining as <strong>{savedName}</strong> using your invitation link.</p>
+      <div className="actions" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
+        <button type="button" onClick={() => {
+          attemptSeqRef.current += 1
+          setBusy(false)
+          setEditingName(true)
+          setError('')
+        }}>Change name</button>
+        <button type="button" onClick={switchToManual}>Enter code manually</button>
+      </div>
+    </section> : <form className="panel entry" onSubmit={submit}>
+      {inviteActive ? <>
+        <h2>You’re invited</h2>
+        <p className="note" style={{ textAlign: 'left', marginTop: 0 }}>
+          {error ? 'Update your display name or retry with this invitation link.' : 'Enter your display name to join using this invitation link.'}
+        </p>
+      </> : local ? <div className="modes">
         {[true, false].map(option => <button type="button" key={String(option)} disabled={busy}
           aria-pressed={option === create} onClick={() => { mode(option); setError('') }}>
           {option ? desktop ? 'Host room' : 'Create room' : 'Join room'}
         </button>)}
       </div> : <h2>Join a room</h2>}
       <label>Display name
-        <input required autoComplete="off" placeholder="Enter your name" maxLength={32}
+        <input required autoComplete="nickname" placeholder="Enter your name" maxLength={32}
+          autoFocus={inviteActive && !savedName}
           value={name} onChange={e => setName(e.target.value)} />
       </label>
-      {create ? <Approval checked={approval} change={setApproval} /> :
+      {!inviteActive && (create ? <Approval checked={approval} change={setApproval} /> :
         <label>Room code
           <input required autoComplete="off" spellCheck="false" placeholder="8-character code"
             minLength={8} maxLength={8} value={code} onChange={e => setCode(e.target.value.trim().toUpperCase())} />
-        </label>}
+        </label>)}
       {desktop && !create && <>
-        <button type="button" onClick={() => setManual(!manual)}>{manual ? 'Hide LAN address' : 'Enter LAN address manually'}</button>
-        {manual && <label>Host LAN address
+        <button type="button" onClick={() => setManualAddress(!manualAddress)}>{manualAddress ? 'Hide LAN address' : 'Enter LAN address manually'}</button>
+        {manualAddress && <label>Host LAN address
           <input autoComplete="off" placeholder="192.168.1.5:8787" value={address} onChange={e => setAddress(e.target.value)} />
           <small>Leave empty to find the room on this network.</small>
         </label>}
       </>}
       {error && <p className="error" role="alert">{error}</p>}
-      <button className="primary" disabled={busy || !name.trim() || (!create && code.length !== 8)}>
-        {busy ? 'Connecting…' : create ? 'Create room' : 'Join room'}
+      <button className="primary" disabled={busy || !name.trim() || (!create && !inviteActive && code.trim().length !== 8)}>
+        {busy ? 'Connecting…' : create ? 'Create room' : autoFailed && savedName === name.trim() ? 'Try again' : 'Join room'}
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
           <path d="M4 12h16m-7-7 7 7-7 7" /></svg>
       </button>
-      <small className="note">{create ? 'Only you can manage this room.' : 'Your name is temporary for this room.'}</small>
+      {inviteActive && <button type="button" onClick={switchToManual}>Enter code manually</button>}
+      <small className="note">{create ? 'Only you can manage this room.' : 'Your display name is saved on this browser for future rooms.'}</small>
       <a className="note" href={desktop ? '/diagnostics.html?desktop=1' : '/diagnostics.html'} target={desktop ? undefined : '_blank'} rel="noopener">Check this connection</a>
-    </form>
+    </form>}
   </main>
 }
 
@@ -100,6 +228,11 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
   const [busy, setBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [codeCopied, setCodeCopied] = useState(false)
+  const [indicatorPrefs, setIndicatorPrefs] = useState<IndicatorPrefs>(() => loadIndicatorPrefs())
+  const updateIndicatorPrefs = (next: IndicatorPrefs) => {
+    setIndicatorPrefs(next)
+    saveIndicatorPrefs(next)
+  }
   const notificationState = useNotifications(view?.notifications)
   const chatState = useChat({ feed: chatFeed, chatAck, chatState: view?.chat, selfId: view?.self, sendChat })
   const voiceState = useVoice({ view, connected, sendVoiceState, sendVoiceSignal, voiceSignal, voiceAck })
@@ -221,6 +354,8 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
       onExitAction={exitAction}
       setError={setError}
       voiceSettingsSlot={<VoiceSettingsSection state={voiceState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
+      indicatorPrefs={indicatorPrefs}
+      onIndicatorPrefsChange={updateIndicatorPrefs}
     />}
   </>
 
@@ -274,6 +409,8 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
             dockLaunchers={dockLaunchers}
             dockMediaSlot={<VoiceDockButtons state={voiceState} connected={connected} />}
             quietIndicators={quietIndicators}
+            indicatorPrefs={indicatorPrefs}
+            onIndicatorPrefsChange={updateIndicatorPrefs}
           /> : <>
             <section className="no-movie-stage" aria-label="Waiting for movie">
               <h1>{view.movie ? 'Reconnecting to movie…' : 'Waiting for movie'}</h1>
@@ -298,10 +435,25 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
 
 function App() {
   useEffect(restoreNativeFullscreen, [])
-  const [session, enter] = useState<Session | undefined>(restoreGuest)
-  const [loading, setLoading] = useState(local && !initialCode && !session)
+  const [invite, setInvite] = useState<InviteResult>(() => parseInvite(location.search, location.hash))
+  const [session, enter] = useState<Session | undefined>(() => {
+    if (parseInvite(location.search, location.hash).status === 'valid') return undefined
+    return restoreGuest()
+  })
+  const [loading, setLoading] = useState(() => local && invite.status === 'none' && !session)
   const [failed, setFailed] = useState(false)
   const [closing, setClosing] = useState(false)
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = parseInvite(location.search, location.hash)
+      if (next.status !== 'none') {
+        setInvite(next)
+        if (next.status === 'valid') enter(prev => prev?.host ? prev : undefined)
+      }
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
   useEffect(() => {
     let timer = 0
     const onClosing = () => {
@@ -329,9 +481,13 @@ function App() {
       <main className="panel notice">Cannot reach the server. <button onClick={() => location.reload()}>Retry</button></main> :
       session ? <Room session={session} exit={() => {
         clearGuest()
-        if (!session.host && session.remote) void post('desktop/leave').catch(() => {}).finally(() => enter(undefined))
-        else enter(undefined)
-      }} /> : <Home enter={enter} />}
+        const exitTo = () => {
+          setInvite(parseInvite(location.search, location.hash))
+          enter(undefined)
+        }
+        if (!session.host && session.remote) void post('desktop/leave').catch(() => {}).finally(exitTo)
+        else exitTo()
+      }} /> : <Home invite={invite} enter={enter} onClearInvite={() => setInvite({ status: 'none' })} />}
   </>
 }
 

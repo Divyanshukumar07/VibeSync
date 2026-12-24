@@ -5,11 +5,26 @@ import { toggleFullscreen } from './fullscreen'
 import { createTapArbitrator } from './gestures'
 import { inspectSupport, movieError, movieInfo, movieTime, recommendation, type PlaybackCheck } from './movie'
 import { canPlayNativeHls, chooseHlsEngine, compatPlaylistUrl, loadHlsConstructor, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from './compat'
+import { computeBufferedRanges, serializeBufferedRanges, type BufferedRange } from './buffered'
+import { clampIndicatorPosition, isDragMovement, resolveIndicatorPosition, toIndicatorRatios, type IndicatorPosition, type IndicatorPrefs } from './indicator'
+import {
+  DEFAULT_ZOOM_STATE,
+  PAN_DRAG_THRESHOLD_PX,
+  clampZoomState,
+  clampZoomTranslation,
+  computePinchState,
+  isZoomActive,
+  isZoomScaled,
+  touchDistance,
+  touchMidpoint,
+  videoTransformCss,
+  type VideoZoomState,
+} from './zoom'
 import { activeSubtitleLines, MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
 import { MovieActions, type MovieActionsProps } from './MovieActions'
 import './movie.css'
 
-export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, cameraOverlay, dockMediaSlot, management }: {
+export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, indicatorPrefs, onIndicatorPrefsChange, cameraOverlay, dockMediaSlot, management }: {
   atomicToggle?: boolean
   management?: MovieActionsProps
   movie: NonNullable<View['movie']>; session: Session; playback: Playback; allowed: boolean;
@@ -18,10 +33,45 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   dockLaunchers?: ReactNode
   overlays?: ReactNode
   quietIndicators?: ReactNode
+  indicatorPrefs?: IndicatorPrefs
+  onIndicatorPrefsChange?: (prefs: IndicatorPrefs) => void
   cameraOverlay?: ReactNode
   dockMediaSlot?: ReactNode
 }) {
   const video = useRef<HTMLVideoElement>(null)
+  const screenRef = useRef<HTMLDivElement>(null)
+  const surfaceRef = useRef<HTMLDivElement>(null)
+  const dotRef = useRef<HTMLDivElement>(null)
+  const dotDragRef = useRef<{ pointerId: number; startX: number; startY: number; origX: number; origY: number; moved: boolean } | null>(null)
+  const dotDragCleanupRef = useRef<(() => void) | null>(null)
+  const suppressDotClickRef = useRef(false)
+  const [zoom, setZoom] = useState<VideoZoomState>(DEFAULT_ZOOM_STATE)
+  const zoomRef = useRef<VideoZoomState>(DEFAULT_ZOOM_STATE)
+  const zoomRafRef = useRef(0)
+  const pinchRef = useRef<{
+    active: boolean
+    suppressUntil: number
+    startDist: number
+    startMid: { x: number; y: number }
+    startState: VideoZoomState
+  }>({ active: false, suppressUntil: 0, startDist: 0, startMid: { x: 0, y: 0 }, startState: DEFAULT_ZOOM_STATE })
+  const panRef = useRef<{
+    id: number
+    startX: number
+    startY: number
+    startTx: number
+    startTy: number
+    moved: boolean
+  } | null>(null)
+  const indicatorPrefsRef = useRef<IndicatorPrefs>({ visible: true })
+  const onIndicatorPrefsChangeRef = useRef<((prefs: IndicatorPrefs) => void) | undefined>(undefined)
+  const [dotDragging, setDotDragging] = useState(false)
+  const [dotPos, setDotPos] = useState<IndicatorPosition | null>(null)
+  const effectiveIndicatorPrefs = indicatorPrefs ?? { visible: true }
+  indicatorPrefsRef.current = effectiveIndicatorPrefs
+  onIndicatorPrefsChangeRef.current = onIndicatorPrefsChange
+  const [bufferedRanges, setBufferedRanges] = useState<BufferedRange[]>([])
+  const lastBufferedKeyRef = useRef('')
   const info = movieInfo(movie.type, movie.tracks)
   // The player is keyed by movie ID. Probe only once on this device, never on the host for guests.
   const [assess] = useState(() => {
@@ -98,6 +148,256 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     compatOffsetRef.current = compatOffset
   }
   syncClockRef.current = { playback, clockOffset, compatDuration, compatOffset, compatWindowStart }
+
+  const clearBuffered = useCallback(() => {
+    if (lastBufferedKeyRef.current !== '') {
+      lastBufferedKeyRef.current = ''
+      setBufferedRanges([])
+    }
+  }, [])
+
+  const syncBuffered = useCallback(() => {
+    const v = video.current
+    if (!v || failed.current) {
+      clearBuffered()
+      return
+    }
+    const generationReady = !compatActive || (compatGen > 0 && attachedGenRef.current === compatGen)
+    const effDuration = compatDuration || v.duration
+    const next = computeBufferedRanges(v.buffered, effDuration, compatOffsetRef.current, generationReady)
+    const key = serializeBufferedRanges(next)
+    if (key !== lastBufferedKeyRef.current) {
+      lastBufferedKeyRef.current = key
+      setBufferedRanges(next)
+    }
+  }, [compatActive, compatDuration, compatGen, clearBuffered])
+
+  useEffect(() => {
+    const v = video.current
+    if (!v) return
+    syncBuffered()
+    const events = ['progress', 'loadedmetadata', 'durationchange', 'seeked', 'canplay', 'playing', 'timeupdate', 'emptied'] as const
+    for (const evt of events) v.addEventListener(evt, syncBuffered)
+    return () => {
+      for (const evt of events) v.removeEventListener(evt, syncBuffered)
+    }
+  }, [src, compatActive, compatGen, error, syncBuffered])
+
+  const reclampDot = useCallback(() => {
+    if (effectiveIndicatorPrefs.xRatio === undefined || effectiveIndicatorPrefs.yRatio === undefined) {
+      setDotPos(null)
+      return
+    }
+    const screen = screenRef.current
+    const dot = dotRef.current
+    if (!screen || !dot) return
+    const sr = screen.getBoundingClientRect()
+    const dr = dot.getBoundingClientRect()
+    if (sr.width <= 0 || sr.height <= 0 || dr.width <= 0 || dr.height <= 0) return
+    setDotPos(resolveIndicatorPosition(effectiveIndicatorPrefs, dr.width, dr.height, sr.width, sr.height))
+  }, [effectiveIndicatorPrefs])
+
+  useEffect(() => {
+    reclampDot()
+    window.addEventListener('resize', reclampDot)
+    window.addEventListener('orientationchange', reclampDot)
+    document.addEventListener('fullscreenchange', reclampDot)
+    return () => {
+      window.removeEventListener('resize', reclampDot)
+      window.removeEventListener('orientationchange', reclampDot)
+      document.removeEventListener('fullscreenchange', reclampDot)
+    }
+  }, [reclampDot, hidden, dotDragging, effectiveIndicatorPrefs.visible])
+
+  useEffect(() => () => {
+    dotDragCleanupRef.current?.()
+    if (zoomRafRef.current) window.cancelAnimationFrame(zoomRafRef.current)
+  }, [])
+
+  const applyZoom = useCallback((next: VideoZoomState, commitState = true) => {
+    zoomRef.current = next
+    const v = video.current
+    if (v) {
+      v.style.objectFit = next.fitMode === 'fill' ? 'cover' : 'contain'
+      v.style.transform = videoTransformCss(next)
+      v.dataset.zoomScale = String(next.scale)
+      v.dataset.zoomTx = String(next.tx)
+      v.dataset.zoomTy = String(next.ty)
+      v.dataset.fitMode = next.fitMode
+    }
+    if (commitState) {
+      if (zoomRafRef.current) {
+        window.cancelAnimationFrame(zoomRafRef.current)
+        zoomRafRef.current = 0
+      }
+      setZoom(next)
+    } else if (!zoomRafRef.current) {
+      zoomRafRef.current = window.requestAnimationFrame(() => {
+        zoomRafRef.current = 0
+        setZoom(zoomRef.current)
+      })
+    }
+  }, [])
+
+  const resetZoom = useCallback(() => {
+    pinchRef.current.active = false
+    panRef.current = null
+    applyZoom(DEFAULT_ZOOM_STATE, true)
+  }, [applyZoom])
+
+  const toggleFitFill = useCallback(() => {
+    const nextFit = zoomRef.current.fitMode === 'fill' ? 'fit' : 'fill'
+    applyZoom({ fitMode: nextFit, scale: 1, tx: 0, ty: 0 }, true)
+  }, [applyZoom])
+
+  const reclampZoom = useCallback(() => {
+    const surf = surfaceRef.current
+    const v = video.current
+    if (!surf || !v) return
+    const rect = surf.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    const cur = zoomRef.current
+    const clamped = clampZoomState(cur, rect.width, rect.height, v.videoWidth, v.videoHeight)
+    if (clamped.scale !== cur.scale || clamped.tx !== cur.tx || clamped.ty !== cur.ty || clamped.fitMode !== cur.fitMode) {
+      applyZoom(clamped, true)
+    }
+  }, [applyZoom])
+
+  useEffect(() => {
+    resetZoom()
+  }, [movie.id, resetZoom])
+
+  useEffect(() => {
+    reclampZoom()
+    window.addEventListener('resize', reclampZoom)
+    window.addEventListener('orientationchange', reclampZoom)
+    document.addEventListener('fullscreenchange', reclampZoom)
+    return () => {
+      window.removeEventListener('resize', reclampZoom)
+      window.removeEventListener('orientationchange', reclampZoom)
+      document.removeEventListener('fullscreenchange', reclampZoom)
+    }
+  }, [reclampZoom])
+
+  // Non-passive touch handlers on .movie-surface block browser page pinch-zoom
+  // while keeping normal page scrolling/accessibility outside the video area.
+  useEffect(() => {
+    const surf = surfaceRef.current
+    if (!surf) return
+    const isBlockedTarget = (target: EventTarget | null) =>
+      target instanceof HTMLElement && Boolean(target.closest('.movie-controls, .notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators, .zoom-reset-btn, button, input, select'))
+    const onTouchStart = (e: TouchEvent) => {
+      if (isBlockedTarget(e.target)) return
+      if (e.touches.length >= 2) {
+        e.preventDefault()
+        e.stopPropagation()
+        tapArbitrator.current?.cancel()
+        panRef.current = null
+        const t0 = e.touches[0], t1 = e.touches[1]
+        const rect = surf.getBoundingClientRect()
+        const mid = touchMidpoint({ x: t0.clientX, y: t0.clientY }, { x: t1.clientX, y: t1.clientY })
+        pinchRef.current = {
+          active: true,
+          suppressUntil: performance.now() + 450,
+          startDist: touchDistance({ x: t0.clientX, y: t0.clientY }, { x: t1.clientX, y: t1.clientY }),
+          startMid: { x: mid.x - (rect.left + rect.width / 2), y: mid.y - (rect.top + rect.height / 2) },
+          startState: zoomRef.current,
+        }
+        return
+      }
+      if (e.touches.length === 1 && isZoomScaled(zoomRef.current) && !pinchRef.current.active && performance.now() >= pinchRef.current.suppressUntil) {
+        const t = e.touches[0]
+        panRef.current = {
+          id: t.identifier,
+          startX: t.clientX,
+          startY: t.clientY,
+          startTx: zoomRef.current.tx,
+          startTy: zoomRef.current.ty,
+          moved: false,
+        }
+      }
+    }
+    const onTouchMove = (e: TouchEvent) => {
+      const pinch = pinchRef.current
+      if (pinch.active && e.touches.length >= 2) {
+        e.preventDefault()
+        e.stopPropagation()
+        tapArbitrator.current?.cancel()
+        const t0 = e.touches[0], t1 = e.touches[1]
+        const p0 = { x: t0.clientX, y: t0.clientY }, p1 = { x: t1.clientX, y: t1.clientY }
+        const rect = surf.getBoundingClientRect()
+        const mid = touchMidpoint(p0, p1)
+        const midFromCenter = { x: mid.x - (rect.left + rect.width / 2), y: mid.y - (rect.top + rect.height / 2) }
+        const dist = touchDistance(p0, p1)
+        if (pinch.startDist < 8) {
+          if (dist < 8) return
+          pinch.startDist = dist
+          pinch.startMid = midFromCenter
+          pinch.startState = zoomRef.current
+          return
+        }
+        const v = video.current
+        const next = computePinchState(
+          pinch.startState, pinch.startDist, dist, pinch.startMid, midFromCenter,
+          rect.width, rect.height, v?.videoWidth ?? 0, v?.videoHeight ?? 0,
+        )
+        applyZoom(next, false)
+        return
+      }
+      const pan = panRef.current
+      if (pan && e.touches.length === 1 && !pinch.active) {
+        const t = Array.from(e.touches).find(item => item.identifier === pan.id)
+        if (!t) return
+        const dx = t.clientX - pan.startX
+        const dy = t.clientY - pan.startY
+        if (!pan.moved && Math.hypot(dx, dy) < PAN_DRAG_THRESHOLD_PX) return
+        if (!pan.moved) {
+          pan.moved = true
+          tapArbitrator.current?.cancel()
+        }
+        e.preventDefault()
+        e.stopPropagation()
+        const rect = surf.getBoundingClientRect()
+        const v = video.current
+        const clamped = clampZoomTranslation(
+          pan.startTx + dx, pan.startTy + dy, zoomRef.current.scale,
+          rect.width, rect.height, v?.videoWidth ?? 0, v?.videoHeight ?? 0, zoomRef.current.fitMode,
+        )
+        applyZoom({ ...zoomRef.current, tx: clamped.tx, ty: clamped.ty }, false)
+      }
+    }
+    const finishTouch = (e: TouchEvent) => {
+      if (pinchRef.current.active) {
+        e.stopPropagation()
+        pinchRef.current.suppressUntil = performance.now() + 450
+        if (e.touches.length < 2) {
+          pinchRef.current.active = false
+          applyZoom(zoomRef.current, true)
+        }
+        return
+      }
+      if (panRef.current) {
+        const stillPresent = Array.from(e.touches).some(item => item.identifier === panRef.current?.id)
+        if (!stillPresent) {
+          if (panRef.current.moved) {
+            pinchRef.current.suppressUntil = performance.now() + 250
+            applyZoom(zoomRef.current, true)
+          }
+          panRef.current = null
+        }
+      }
+    }
+    surf.addEventListener('touchstart', onTouchStart, { passive: false })
+    surf.addEventListener('touchmove', onTouchMove, { passive: false })
+    surf.addEventListener('touchend', finishTouch, { passive: false })
+    surf.addEventListener('touchcancel', finishTouch, { passive: false })
+    return () => {
+      surf.removeEventListener('touchstart', onTouchStart)
+      surf.removeEventListener('touchmove', onTouchMove)
+      surf.removeEventListener('touchend', finishTouch)
+      surf.removeEventListener('touchcancel', finishTouch)
+    }
+  }, [error, applyZoom])
 
   const commandRef = useRef({ allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send })
   commandRef.current = { allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send }
@@ -326,6 +626,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     let transientRetries = 0
     let retryTimer = 0
     setStatus('Preparing compatible audio…')
+    clearBuffered()
     applied.current = -1
     mediaSeek.current = null
     recovering.current = false
@@ -361,6 +662,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
           const f0 = data.details?.fragments?.[0]
           attachedGenRef.current = compatGen
           compatOffsetRef.current = sourceBaseFromFragment(f0?.start, f0?.programDateTime, attachedFallbackOffsetRef.current)
+          syncBuffered()
         })
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (cancelled || !data.fatal) return
@@ -483,6 +785,16 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     : compatWarningActive && (status === 'Ready' || status === 'Checking compatibility…')
       ? 'Compatibility unavailable · Direct attempt'
       : status
+  const safeDuration = Number.isFinite(displayDuration) && displayDuration > 0 ? displayDuration : 0
+  const playedPct = safeDuration > 0 ? Math.min(100, Math.max(0, ((preview ?? time) / safeDuration) * 100)) : 0
+  const dotStyle = dotPos ? { left: `${dotPos.x}px`, top: `${dotPos.y}px`, right: 'auto' as const } : undefined
+  const zoomActive = isZoomActive(zoom)
+  const zoomScaled = isZoomScaled(zoom)
+  const videoTransform = videoTransformCss(zoom)
+  const videoStyle = {
+    objectFit: (zoom.fitMode === 'fill' ? 'cover' : 'contain') as 'cover' | 'contain',
+    transform: videoTransform || undefined,
+  }
   const noSubsDetected = Boolean(info?.subtitles && !captions.length && !embeddedSubs.length && !localSub && displayDuration > 0)
   return <section className="movie" aria-label="Movie player">
     <div className="movie-meta-line">
@@ -494,7 +806,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     {fullscreenError && <p className="error" role="alert">{fullscreenError}</p>}
     {!error && warning && <p className="error" role="status">{warning}</p>}
     {subError && <p className="error" role="status">{subError}</p>}
-    <div className={'movie-screen' + (hidden && !blocked && preview === undefined ? ' quiet' : '') + (playing ? ' playing' : '')} onPointerMove={event => {
+    <div ref={screenRef} className={'movie-screen' + (hidden && !blocked && preview === undefined ? ' quiet' : '') + (playing ? ' playing' : '')} onPointerMove={event => {
+      if (dotDragRef.current) return
       if (lastPointer.current?.x === event.clientX && lastPointer.current?.y === event.clientY) return
       lastPointer.current = { x: event.clientX, y: event.clientY }; activity()
     }} onPointerDown={activity} onKeyDown={activity}>
@@ -502,7 +815,11 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         <h2>Movie unavailable</h2>
         <p>{error}</p>
         {!session.host && <p>You’re still in the room. The host can choose another movie.</p>}
-      </div> : <div className="movie-surface" onPointerUp={event => {
+      </div> : <div ref={surfaceRef} className={'movie-surface' + (zoomScaled ? ' zoomed' : '')} onPointerUp={event => {
+        if (dotDragRef.current || pinchRef.current.active || performance.now() < pinchRef.current.suppressUntil || panRef.current?.moved) {
+          tapArbitrator.current?.cancel()
+          return
+        }
         const isFullscreen = Boolean(document.fullscreenElement || document.documentElement.classList.contains('native-fullscreen'))
         if (hidden && isFullscreen && event.pointerType === 'touch') {
           activity()
@@ -511,18 +828,24 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         activity()
         if (!allowed || !displayDuration || event.button !== 0) return
         const target = event.target
-        if (target instanceof HTMLElement && target.closest('.movie-controls, .notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators, button, input, select')) return
+        if (target instanceof HTMLElement && target.closest('.movie-controls, .notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators, .zoom-reset-btn, button, input, select')) return
         const bounds = event.currentTarget.getBoundingClientRect()
         const side: -1 | 1 = event.clientX < bounds.left + bounds.width / 2 ? -1 : 1
         tapIntent.current = { revision: playback.revision, playing: playback.playing }
         tapArbitrator.current?.tap(side, allowed)
       }}><video ref={video} src={compatActive ? undefined : (src || undefined)} preload="metadata" playsInline
+        style={videoStyle}
+        data-zoom-scale={zoom.scale}
+        data-zoom-tx={zoom.tx}
+        data-zoom-ty={zoom.ty}
+        data-fit-mode={zoom.fitMode}
         onLoadedMetadata={e => {
           const v = e.currentTarget
           // A generation can start exactly on a paused keyframe. Local time
           // stays at zero, so neither seeked nor timeupdate is guaranteed.
           setTime(toSourceTime(v.currentTime, compatOffsetRef.current))
           setDuration(v.duration || 0)
+          reclampZoom()
           if (info && !v.videoWidth) {
             playbackFailed(`This device can’t show the picture in this movie (${info.video}).`, 'missing-video')
             return
@@ -546,12 +869,110 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
       {!error && activeLines.length > 0 && <div className="subtitle-overlay" aria-live="off">
         {activeLines.map((line, i) => <div key={i} className="subtitle-cue">{line}</div>)}
       </div>}
-      {!error && <div className="movie-overlay" aria-live="polite">{warning || (status === 'Buffering…' || status === 'Syncing…' ? status : '')}</div>}
+      {!error && zoomActive && <button
+        type="button"
+        className="zoom-reset-btn"
+        aria-label="Reset zoom"
+        onPointerDown={e => e.stopPropagation()}
+        onPointerUp={e => e.stopPropagation()}
+        onClick={e => { e.stopPropagation(); activity(); resetZoom() }}
+      >{zoomScaled ? `Reset ${zoom.scale.toFixed(2).replace(/\.?0+$/, '')}×` : 'Reset Fill'}</button>}
+      {!error && <div className={'movie-overlay' + (zoomActive ? ' offset' : '')} aria-live="polite">{warning || (status === 'Buffering…' || status === 'Syncing…' ? status : '')}</div>}
       {cameraOverlay}
-      <div className="quiet-indicators" onPointerEnter={activity} onPointerDown={event => { event.stopPropagation(); activity() }}>{quietIndicators}</div>
+      {effectiveIndicatorPrefs.visible && <div
+        ref={dotRef}
+        className={'quiet-indicators' + (dotDragging ? ' dragging' : '')}
+        style={dotStyle}
+        onPointerDown={event => {
+          event.stopPropagation()
+          if (pinchRef.current.active || performance.now() < pinchRef.current.suppressUntil) return
+          if (event.pointerType === 'mouse' && event.button !== 0) return
+          window.clearTimeout(timer.current)
+          const screen = screenRef.current
+          const dot = event.currentTarget
+          if (!screen) return
+          const sr = screen.getBoundingClientRect()
+          const dr = dot.getBoundingClientRect()
+          suppressDotClickRef.current = false
+          const drag = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            origX: dr.left - sr.left,
+            origY: dr.top - sr.top,
+            moved: false,
+          }
+          dotDragCleanupRef.current?.()
+          dotDragRef.current = drag
+          const onMove = (e: PointerEvent) => {
+            if (e.pointerId !== drag.pointerId) return
+            if (!drag.moved && !isDragMovement(drag.startX, drag.startY, e.clientX, e.clientY)) return
+            if (!drag.moved) {
+              drag.moved = true
+              suppressDotClickRef.current = true
+              setDotDragging(true)
+            }
+            const sc = screenRef.current
+            const el = dotRef.current
+            if (!sc || !el) return
+            const scr = sc.getBoundingClientRect()
+            const elr = el.getBoundingClientRect()
+            setDotPos(clampIndicatorPosition(
+              { x: drag.origX + (e.clientX - drag.startX), y: drag.origY + (e.clientY - drag.startY) },
+              elr.width, elr.height, scr.width, scr.height,
+            ))
+          }
+          const finish = (e: PointerEvent, cancelled: boolean) => {
+            if (e.pointerId !== drag.pointerId) return
+            cleanup()
+            dotDragRef.current = null
+            if (!drag.moved) return
+            setDotDragging(false)
+            if (cancelled) {
+              suppressDotClickRef.current = false
+              reclampDot()
+              return
+            }
+            const sc = screenRef.current
+            const el = dotRef.current
+            if (sc && el && onIndicatorPrefsChangeRef.current) {
+              const scr = sc.getBoundingClientRect()
+              const elr = el.getBoundingClientRect()
+              const pos = clampIndicatorPosition(
+                { x: drag.origX + (e.clientX - drag.startX), y: drag.origY + (e.clientY - drag.startY) },
+                elr.width, elr.height, scr.width, scr.height,
+              )
+              setDotPos(pos)
+              onIndicatorPrefsChangeRef.current({
+                ...indicatorPrefsRef.current,
+                ...toIndicatorRatios(pos, elr.width, elr.height, scr.width, scr.height),
+              })
+            }
+            window.setTimeout(() => { suppressDotClickRef.current = false }, 0)
+          }
+          const onUp = (e: PointerEvent) => finish(e, false)
+          const onCancel = (e: PointerEvent) => finish(e, true)
+          const cleanup = () => {
+            window.removeEventListener('pointermove', onMove)
+            window.removeEventListener('pointerup', onUp)
+            window.removeEventListener('pointercancel', onCancel)
+            if (dotDragCleanupRef.current === cleanup) dotDragCleanupRef.current = null
+          }
+          dotDragCleanupRef.current = cleanup
+          window.addEventListener('pointermove', onMove)
+          window.addEventListener('pointerup', onUp)
+          window.addEventListener('pointercancel', onCancel)
+        }}
+        onClickCapture={event => {
+          if (suppressDotClickRef.current) {
+            event.preventDefault()
+            event.stopPropagation()
+            suppressDotClickRef.current = false
+          }
+        }}
+      >{quietIndicators}</div>}
       <div className="movie-controls" onFocus={activity} onPointerDown={event => event.stopPropagation()} onPointerUp={event => event.stopPropagation()}>
-        {!error && <>
-        {blocked && playback.playing && <button type="button" onClick={() => {
+        {!error && blocked && playback.playing && <button type="button" className="dock-resume" onClick={() => {
           autoplayBlocked.current = false; setBlocked(false)
           const v = video.current
           void v?.play().catch(err => {
@@ -560,72 +981,97 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
             else mediaFailed(v.error?.code ?? 4)
           })
         }}>Resume on this device</button>}
-        <button type="button" className="dock-icon" aria-label={playback.playing ? 'Pause' : 'Play'} title={playback.playing ? 'Pause' : 'Play'} disabled={!allowed || !displayDuration} onClick={togglePlayback}>
-          {playback.playing ? <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg> :
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l15 8-15 8z"/></svg>}
-        </button>
-        <button type="button" className="dock-skip" disabled={!allowed || !displayDuration} onClick={() => command('skip', -intervalSeconds)}>−{intervalSeconds}s</button>
-        <input aria-label="Seek movie" disabled={!allowed || !displayDuration} type="range" min="0" max={Number.isFinite(displayDuration) ? displayDuration : 0} step="0.1" value={preview ?? time}
-          onPointerDown={e => { tapArbitrator.current?.cancel(); window.clearTimeout(seekTimer.current); dragging.current = true; setPreview(Number(e.currentTarget.value)); e.currentTarget.setPointerCapture(e.pointerId) }}
-          onPointerUp={e => { if (dragging.current) commitSeek(Number(e.currentTarget.value)) }}
-          onPointerCancel={cancelSeek}
-          onLostPointerCapture={() => { if (dragging.current) cancelSeek() }}
-          onChange={e => { const position = Number(e.target.value); if (dragging.current) setPreview(position); else commitSeek(position) }} />
-        <button type="button" className="dock-skip" disabled={!allowed || !displayDuration} onClick={() => command('skip', intervalSeconds)}>+{intervalSeconds}s</button>
-        <span className="dock-time">{movieTime(preview ?? time, displayDuration)}</span>
-        <select aria-label="Seek interval" value={intervalSeconds} onChange={e => setIntervalSeconds(Number(e.target.value))}>{[5, 10, 15, 30].map(n => <option key={n} value={n}>{n}s</option>)}</select>
-        <input className="dock-volume" aria-label="Movie volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={e => { const n = Number(e.target.value); setVolume(n); if (video.current) video.current.volume = n }} />
-        <input ref={subInputRef} type="file" accept=".srt,.vtt,text/vtt" hidden aria-label="External subtitle file"
-          onChange={e => {
-            const file = e.target.files?.[0]
-            e.target.value = ''
-            if (!file) return
-            if (file.size > MAX_EXTERNAL_SUBTITLE_BYTES) {
-              setSubError('Subtitle file must be 4 MB or smaller.')
-              return
-            }
-            void file.text().then(text => {
-              const cues = parseSubtitles(text)
-              if (!cues.length) {
-                setSubError('No readable SRT or WebVTT cues found in that file.')
-                return
-              }
-              setSubError('')
-              setLocalSub({ name: file.name, cues })
-              captions.forEach(t => { t.mode = 'disabled' })
-              setSubSelection('local')
-            }).catch(() => setSubError('Could not read the selected subtitle file.'))
-          }} />
-        <select className="dock-subs" aria-label="Movie subtitles" value={subSelection}
-          onChange={e => {
-            const val = e.target.value
-            if (val === 'load') {
-              subInputRef.current?.click()
-              return
-            }
-            setSubError('')
-            captions.forEach((t, i) => { t.mode = val === `native:${i}` ? 'showing' : 'disabled' })
-            if (captions.length) setCaptions([...captions])
-            setSubSelection(val)
-          }}>
-          <option value="off">CC off</option>
-          {captions.map((t, i) => <option key={`n${i}`} value={`native:${i}`}>{t.label || t.language || `CC ${i + 1}`}</option>)}
-          {embeddedSubs.map(t => <option key={`e${t.index}`} value={`emb:${t.index}`}>{[t.title || t.language || `Track ${t.index + 1}`, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')}</option>)}
-          {localSub && <option value="local">{localSub.name}</option>}
-          <option value="load">Load SRT/VTT…</option>
-        </select>
-        </>}
-        {session.host && management && <MovieActions {...management} failed={!!error} />}
-        {dockMediaSlot}
-        <div className="dock-launchers">{dockLaunchers}</div>
-        <button type="button" className="dock-icon" aria-label="Room fullscreen" title="Room fullscreen" onClick={event => {
-          if (event.detail > 0) event.currentTarget.blur()
-          activity()
-          setFullscreenError('')
-          void toggleFullscreen().catch(() => setFullscreenError('Fullscreen unavailable.'))
-        }}>
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
-        </button>
+        {!error && <div className="seek-track">
+          <div className="seek-rail" aria-hidden="true">
+            {bufferedRanges.map(r => (
+              <span key={`${r.leftPct}:${r.widthPct}`} className="seek-buffered-range" data-start={r.start.toFixed(2)} data-end={r.end.toFixed(2)} style={{ left: `${r.leftPct}%`, width: `${r.widthPct}%` }} />
+            ))}
+            <span className="seek-played-fill" style={{ width: `${playedPct}%` }} />
+          </div>
+          <input aria-label="Seek movie" disabled={!allowed || !displayDuration} type="range" min="0" max={Number.isFinite(displayDuration) ? displayDuration : 0} step="0.1" value={preview ?? time}
+            onPointerDown={e => { tapArbitrator.current?.cancel(); window.clearTimeout(seekTimer.current); dragging.current = true; setPreview(Number(e.currentTarget.value)); e.currentTarget.setPointerCapture(e.pointerId) }}
+            onPointerUp={e => { if (dragging.current) commitSeek(Number(e.currentTarget.value)) }}
+            onPointerCancel={cancelSeek}
+            onLostPointerCapture={() => { if (dragging.current) cancelSeek() }}
+            onChange={e => { const position = Number(e.target.value); if (dragging.current) setPreview(position); else commitSeek(position) }} />
+        </div>}
+        <div className="dock-controls-row">
+          {!error && <div className="dock-primary">
+            <button type="button" className="dock-icon" aria-label={playback.playing ? 'Pause' : 'Play'} title={playback.playing ? 'Pause' : 'Play'} disabled={!allowed || !displayDuration} onClick={togglePlayback}>
+              {playback.playing ? <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg> :
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l15 8-15 8z"/></svg>}
+            </button>
+            <button type="button" className="dock-skip" disabled={!allowed || !displayDuration} onClick={() => command('skip', -intervalSeconds)}>−{intervalSeconds}s</button>
+            <button type="button" className="dock-skip" disabled={!allowed || !displayDuration} onClick={() => command('skip', intervalSeconds)}>+{intervalSeconds}s</button>
+            <span className="dock-time">{movieTime(preview ?? time, displayDuration)}</span>
+            <select aria-label="Seek interval" value={intervalSeconds} onChange={e => setIntervalSeconds(Number(e.target.value))}>{[5, 10, 15, 30].map(n => <option key={n} value={n}>{n}s</option>)}</select>
+            <input className="dock-volume" aria-label="Movie volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={e => { const n = Number(e.target.value); setVolume(n); if (video.current) video.current.volume = n }} />
+          </div>}
+          <div className="dock-secondary">
+            {!error && <>
+              <input ref={subInputRef} type="file" accept=".srt,.vtt,text/vtt" hidden aria-label="External subtitle file"
+                onChange={e => {
+                  const file = e.target.files?.[0]
+                  e.target.value = ''
+                  if (!file) return
+                  if (file.size > MAX_EXTERNAL_SUBTITLE_BYTES) {
+                    setSubError('Subtitle file must be 4 MB or smaller.')
+                    return
+                  }
+                  void file.text().then(text => {
+                    const cues = parseSubtitles(text)
+                    if (!cues.length) {
+                      setSubError('No readable SRT or WebVTT cues found in that file.')
+                      return
+                    }
+                    setSubError('')
+                    setLocalSub({ name: file.name, cues })
+                    captions.forEach(t => { t.mode = 'disabled' })
+                    setSubSelection('local')
+                  }).catch(() => setSubError('Could not read the selected subtitle file.'))
+                }} />
+              <select className="dock-subs" aria-label="Movie subtitles" value={subSelection}
+                onChange={e => {
+                  const val = e.target.value
+                  if (val === 'load') {
+                    subInputRef.current?.click()
+                    return
+                  }
+                  setSubError('')
+                  captions.forEach((t, i) => { t.mode = val === `native:${i}` ? 'showing' : 'disabled' })
+                  if (captions.length) setCaptions([...captions])
+                  setSubSelection(val)
+                }}>
+                <option value="off">CC off</option>
+                {captions.map((t, i) => <option key={`n${i}`} value={`native:${i}`}>{t.label || t.language || `CC ${i + 1}`}</option>)}
+                {embeddedSubs.map(t => <option key={`e${t.index}`} value={`emb:${t.index}`}>{[t.title || t.language || `Track ${t.index + 1}`, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')}</option>)}
+                {localSub && <option value="local">{localSub.name}</option>}
+                <option value="load">Load SRT/VTT…</option>
+              </select>
+            </>}
+            {session.host && management && <MovieActions {...management} failed={!!error} />}
+            {dockMediaSlot}
+            <div className="dock-launchers">{dockLaunchers}</div>
+            <div className="dock-view-group">
+              {!error && <button
+                type="button"
+                className="dock-fit"
+                aria-label={zoom.fitMode === 'fill' ? 'Fit video' : 'Fill screen'}
+                aria-pressed={zoom.fitMode === 'fill'}
+                title={zoom.fitMode === 'fill' ? 'Switch to Fit' : 'Switch to Fill'}
+                onClick={e => { if (e.detail > 0) e.currentTarget.blur(); activity(); toggleFitFill() }}
+              >{zoom.fitMode === 'fill' ? 'Fit' : 'Fill'}</button>}
+              <button type="button" className="dock-icon" aria-label="Room fullscreen" title="Room fullscreen" onClick={event => {
+                if (event.detail > 0) event.currentTarget.blur()
+                activity()
+                setFullscreenError('')
+                void toggleFullscreen().catch(() => setFullscreenError('Fullscreen unavailable.'))
+              }}>
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
       {overlays}
     </div>

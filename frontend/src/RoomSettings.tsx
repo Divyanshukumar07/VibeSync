@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { desktop, post, type CacheStats, type ClearCacheResult, type Member, type PlaybackCommand, type Session, type View } from './client'
+import type { IndicatorPrefs } from './indicator'
 
 function formatMiB(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MiB`
@@ -61,6 +62,8 @@ export function RoomSettingsPanel({
   setError,
   voiceSettingsSlot,
   cameraSettingsSlot,
+  indicatorPrefs,
+  onIndicatorPrefsChange,
 }: {
   session: Session
   view: View
@@ -76,6 +79,8 @@ export function RoomSettingsPanel({
   setError: (msg: string) => void
   voiceSettingsSlot?: ReactNode
   cameraSettingsSlot?: ReactNode
+  indicatorPrefs?: IndicatorPrefs
+  onIndicatorPrefsChange?: (prefs: IndicatorPrefs) => void
 }) {
   const waiting = view.waiting ?? []
   const [cacheStats, setCacheStats] = useState<CacheStats>()
@@ -197,6 +202,18 @@ export function RoomSettingsPanel({
           {cameraSettingsSlot}
         </> : <p className="settings-note">Voice and camera controls are planned for Milestones 3B and 3C.</p>}
       </section>
+
+      {indicatorPrefs && onIndicatorPrefsChange && <section className="settings-section" aria-label="Player display">
+        <h3>Player display</h3>
+        <label className="approval">
+          <span>Show floating status indicator<small>Draggable green dot overlay in fullscreen.</small></span>
+          <input type="checkbox" role="switch" checked={indicatorPrefs.visible}
+            onChange={e => onIndicatorPrefsChange({ ...indicatorPrefs, visible: e.target.checked })} />
+        </label>
+        {indicatorPrefs.xRatio !== undefined && <button type="button" onClick={() => onIndicatorPrefsChange({ visible: indicatorPrefs.visible })}>
+          Reset indicator position
+        </button>}
+      </section>}
 
       {session.host && <section className="settings-section" aria-label="Storage and cache">
         <h3>Storage &amp; cache</h3>

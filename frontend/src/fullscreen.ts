@@ -11,7 +11,11 @@ export async function toggleFullscreen() {
   if (desktop) { await post('desktop/fullscreen'); await refreshNativeState(); return }
   if (document.fullscreenElement) { await document.exitFullscreen(); return }
   const watchRoom = document.querySelector<HTMLElement>('.watch-shell') ?? document.querySelector<HTMLElement>('.movie') ?? document.documentElement
-  await watchRoom.requestFullscreen()
+  try {
+    await watchRoom.requestFullscreen({ navigationUI: 'hide' })
+  } catch {
+    await watchRoom.requestFullscreen()
+  }
 }
 
 export function restoreNativeFullscreen() {
