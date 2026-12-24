@@ -43,6 +43,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
   const hlsRef = useRef<{ destroy: () => void } | null>(null)
   const nativeHlsRef = useRef(false)
   const compatOffsetRef = useRef(0)
+  const syncClockRef = useRef({ playback, clockOffset, compatDuration: 0 })
   const [error, fail] = useState('')
   const [fullscreenError, setFullscreenError] = useState('')
   const failed = useRef(false)
@@ -84,6 +85,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
   const compatDuration = compatActive && movie.compat?.duration ? movie.compat.duration : 0
   const displayDuration = compatDuration || duration
   compatOffsetRef.current = compatActive ? compatOffset : 0
+  syncClockRef.current = { playback, clockOffset, compatDuration }
 
   const commandRef = useRef({ allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send })
   commandRef.current = { allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send }
@@ -282,7 +284,18 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
       const engine = chooseHlsEngine(Hls.isSupported(), canPlayNativeHls(v))
       if (engine === 'hls.js') {
         nativeHlsRef.current = false
-        const hls = new Hls({ enableWorker: false, lowLatencyMode: false, maxBufferLength: 16, maxMaxBufferLength: 32 })
+        // Start late joiners directly at the room's current segment instead of
+        // downloading seg-00000.m4s and immediately seeking after decoder startup.
+        const sc = syncClockRef.current
+        const initTarget = targetPosition(sc.playback, performance.now() + sc.clockOffset, sc.compatDuration || Infinity)
+        const initLocal = toLocalTime(initTarget, compatOffsetRef.current)
+        const hls = new Hls({
+          enableWorker: false,
+          lowLatencyMode: false,
+          maxBufferLength: 16,
+          maxMaxBufferLength: 32,
+          startPosition: initLocal > 0.5 ? initLocal : -1,
+        })
         hlsRef.current = hls
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (cancelled || !data.fatal) return

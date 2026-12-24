@@ -48,7 +48,8 @@ var (
 var SupportedAudioCodecs = map[string]bool{
 	"eac3": true,
 	"ac3":  true,
-	"dca":  true, // DTS
+	"dca":  true, // DTS (codec_name emitted by some ffprobe builds)
+	"dts":  true, // DTS (codec_name emitted by ffprobe 8.x on Matroska)
 }
 
 type ProbeInfo struct {
@@ -516,7 +517,9 @@ func (s *Session) runFFmpeg(ctx context.Context, g *generation) {
 		"-protocol_whitelist", "file",
 	}
 	if g.offset > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.6f", g.offset))
+		// Lock video copy and AAC transcode to the same keyframe; without -noaccurate_seek,
+		// FFmpeg trims audio to -ss while dropping video back to the prior keyframe (up to GOP-length gap).
+		args = append(args, "-noaccurate_seek", "-ss", fmt.Sprintf("%.6f", g.offset))
 	}
 	args = append(args,
 		"-readrate", "4", "-readrate_initial_burst", "10",
@@ -534,7 +537,7 @@ func (s *Session) runFFmpeg(ctx context.Context, g *generation) {
 		"-hls_segment_type", "fmp4",
 		"-hls_fmp4_init_filename", "init.mp4",
 		"-hls_segment_filename", "seg-%05d.m4s",
-		"-hls_flags", "temp_file",
+		"-hls_flags", "temp_file+independent_segments",
 		"index.m3u8",
 	)
 	cmd := exec.CommandContext(ctx, s.engine.ffmpeg, args...)

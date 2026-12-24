@@ -361,3 +361,39 @@ func TestSubtitleProbeExtractAndDedup(t *testing.T) {
 		t.Fatalf("expected ErrSubtitleNotFound for invalid track, got %v", err)
 	}
 }
+
+func TestDTSProbeAcceptedAndIndependentSegments(t *testing.T) {
+	if !SupportedAudioCodecs["dts"] || !SupportedAudioCodecs["dca"] {
+		t.Fatal("expected both dts and dca in SupportedAudioCodecs")
+	}
+	if os.Getenv("VIBESYNC_FFMPEG_DIR") == "" || os.Getenv("VIBESYNC_FIXTURES") == "" {
+		t.Skip("VIBESYNC_FFMPEG_DIR and VIBESYNC_FIXTURES required")
+	}
+	dts := filepath.Join(os.Getenv("VIBESYNC_FIXTURES"), "avsync", "av-dts.mkv")
+	if _, err := os.Stat(dts); err != nil {
+		t.Skip("av-dts.mkv fixture missing")
+	}
+	eng := Open()
+	if eng == nil {
+		t.Fatal("expected compat engine")
+	}
+	defer eng.Close()
+	info, err := eng.Probe(context.Background(), dts)
+	if err != nil || info.AudioCodec != "dts" {
+		t.Fatalf("DTS probe failed: info=%+v err=%v", info, err)
+	}
+	sess, err := eng.StartSession("testdts000000001", dts, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sess.SyncPlayback(10, true); err != nil {
+		t.Fatal(err)
+	}
+	playlist, _, _, _, err := sess.OpenAsset(context.Background(), "g1", "index.m3u8", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(playlist), "#EXT-X-INDEPENDENT-SEGMENTS") {
+		t.Fatalf("missing EXT-X-INDEPENDENT-SEGMENTS in playlist:\n%s", string(playlist))
+	}
+}

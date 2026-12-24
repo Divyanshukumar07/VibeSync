@@ -8,6 +8,7 @@ declare module 'hls.js/light' {
       lowLatencyMode?: boolean
       maxBufferLength?: number
       maxMaxBufferLength?: number
+      startPosition?: number
     })
     on(event: string, listener: (event: string, data: HlsErrorData) => void): void
     loadSource(url: string): void
