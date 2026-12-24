@@ -34,6 +34,8 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/media-session", a.mediaSession)
+	mux.HandleFunc("GET /api/movie/{id}/compat/{gen}/{asset}", a.movieCompat)
+	mux.HandleFunc("GET /api/movie/{id}/subtitle/{file}", a.movieSubtitle)
 	mux.HandleFunc("GET /api/movie/{id}", a.movie)
 	mux.HandleFunc("POST /api/host", a.host)
 	mux.HandleFunc("POST /api/create", a.create)
@@ -70,6 +72,11 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 			category, maximum := "api", 120
 			if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
 				category, maximum = "entry", 20
+			} else if strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/") {
+				// Separate media segment/playlist quota sized from measured 10-viewer shared-IP
+				// HLS load (~690 req/min incl. join/seek bursts) with headroom for extra seeks
+				// and subtitles, while keeping flood protection and strict entry/api quotas intact.
+				category, maximum = "media", 1200
 			}
 			if !a.limits.allow(endpoint(r.RemoteAddr), category, maximum, time.Now()) {
 				w.Header().Set("Retry-After", "60")
@@ -77,7 +84,7 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 				return
 			}
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; connect-src 'self' ws://"+r.Host+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; media-src 'self' blob:; connect-src 'self' ws://"+r.Host+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		mux.ServeHTTP(w, r)
 	})
 }

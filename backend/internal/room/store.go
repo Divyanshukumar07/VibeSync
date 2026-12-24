@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"vibesync/internal/compat"
 	"vibesync/internal/logs"
 )
 
@@ -81,6 +82,7 @@ type participant struct {
 // mutations or building unbounded message queues.
 type Store struct {
 	Logger          *logs.Logger
+	Compat          *compat.Engine
 	events          []Notification
 	eventID         uint64
 	chat            []ChatMessage
@@ -232,6 +234,12 @@ func (s *Store) Admin(token string, c Command) error {
 		if s.movie == nil || c.ID != s.movie.ID {
 			return ErrAction
 		}
+		if s.movie.compat != nil {
+			s.movie.compat.Close()
+		}
+		if s.movie.subs != nil {
+			s.movie.subs.Close()
+		}
 		s.movie.file.Close()
 		s.movie = nil
 		s.playback = Playback{Revision: s.playback.Revision + 1}
@@ -247,6 +255,12 @@ func (s *Store) Admin(token string, c Command) error {
 		s.playback = Playback{}
 		s.controlEveryone = false
 		if s.movie != nil {
+			if s.movie.compat != nil {
+				s.movie.compat.Close()
+			}
+			if s.movie.subs != nil {
+				s.movie.subs.Close()
+			}
 			s.movie.file.Close()
 			s.movie = nil
 		}
@@ -425,6 +439,11 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 		playback := s.playback
 		v.Playback = &playback
 		m := s.movie.Movie
+		if s.movie.compat != nil && m.Compat != nil {
+			cp := *m.Compat
+			cp.Generation, cp.Offset = s.movie.compat.ActiveStatus()
+			m.Compat = &cp
+		}
 		v.Movie = &m
 	}
 	if p.Host {

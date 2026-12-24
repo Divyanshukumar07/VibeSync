@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"vibesync/internal/compat"
 	"vibesync/internal/discovery"
 	"vibesync/internal/logs"
 	"vibesync/internal/room"
@@ -31,7 +32,9 @@ func main() {
 		log.Fatal("Build the frontend first: ", err)
 	}
 	links := server.Addresses(*port)
-	rooms := &room.Store{Logger: logger}
+	compatEngine := compat.Open()
+	defer compatEngine.Close()
+	rooms := &room.Store{Logger: logger, Compat: compatEngine}
 	handler := server.New(rooms, http.FileServer(http.Dir(*web)), links)
 	srv := server.HTTPServer(*port, handler)
 	listener, err := net.Listen("tcp4", srv.Addr)

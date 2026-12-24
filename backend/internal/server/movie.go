@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -58,6 +59,106 @@ func (a api) movie(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", m.Type)
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(&movieWriter{w, r}, r, m.Name, time.Time{}, reader)
+}
+
+func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
+	viewer := r.URL.Query().Get("viewer")
+	token := owner(r)
+	if token == "" && viewer != "" {
+		if c, e := r.Cookie("vs_media_" + viewer); e == nil {
+			token = c.Value
+		}
+	}
+	if token == "" {
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	if a.rooms.IsOwner(token) && owner(r) != token {
+		http.Error(w, "Session unavailable", 403)
+		return
+	}
+	if a.rooms.IsOwner(token) {
+		viewer = ""
+	}
+	data, f, size, ct, err := a.rooms.OpenCompatAsset(
+		r.Context(), token, r.PathValue("id"), r.PathValue("gen"), r.PathValue("asset"), viewer,
+	)
+	if err != nil {
+		switch err.Error() {
+		case "Session unavailable.":
+			http.Error(w, "Movie unavailable", 403)
+		case "Invalid compatibility media request.":
+			http.Error(w, "Invalid media request", 400)
+		default:
+			http.Error(w, "Segment unavailable", 404)
+		}
+		return
+	}
+	if !a.limits.acquire(endpoint(r.RemoteAddr)) {
+		if f != nil {
+			f.Close()
+		}
+		http.Error(w, "Too many streams", 429)
+		return
+	}
+	defer a.limits.release(endpoint(r.RemoteAddr))
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-store")
+	if data != nil {
+		w.WriteHeader(200)
+		_, _ = (&movieWriter{w, r}).Write(data)
+		return
+	}
+	defer f.Close()
+	_ = size
+	http.ServeContent(&movieWriter{w, r}, r, r.PathValue("asset"), time.Time{}, f)
+}
+
+func (a api) movieSubtitle(w http.ResponseWriter, r *http.Request) {
+	viewer := r.URL.Query().Get("viewer")
+	token := owner(r)
+	if token == "" && viewer != "" {
+		if c, e := r.Cookie("vs_media_" + viewer); e == nil {
+			token = c.Value
+		}
+	}
+	if token == "" {
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	if a.rooms.IsOwner(token) && owner(r) != token {
+		http.Error(w, "Session unavailable", 403)
+		return
+	}
+	file := r.PathValue("file")
+	if !strings.HasSuffix(file, ".vtt") {
+		http.Error(w, "Invalid subtitle request", 400)
+		return
+	}
+	idx, err := strconv.Atoi(strings.TrimSuffix(file, ".vtt"))
+	if err != nil || idx < 0 || idx >= 16 {
+		http.Error(w, "Invalid subtitle request", 400)
+		return
+	}
+	if !a.limits.acquire(endpoint(r.RemoteAddr)) {
+		http.Error(w, "Too many streams", 429)
+		return
+	}
+	defer a.limits.release(endpoint(r.RemoteAddr))
+	data, err := a.rooms.OpenSubtitle(r.Context(), token, r.PathValue("id"), idx)
+	if err != nil {
+		switch err.Error() {
+		case "Session unavailable.":
+			http.Error(w, "Subtitle unavailable", 403)
+		case "Subtitle track exceeds size limit.":
+			http.Error(w, "Subtitle track too large", 413)
+		default:
+			http.Error(w, "Subtitle unavailable", 404)
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(200)
+	_, _ = (&movieWriter{w, r}).Write(data)
 }
 
 // Refresh a bounded write deadline for each chunk; large movies must not inherit

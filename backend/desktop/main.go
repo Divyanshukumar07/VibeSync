@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"vibesync/internal/compat"
 	"vibesync/internal/discovery"
 	"vibesync/internal/logs"
 	"vibesync/internal/room"
@@ -65,7 +66,9 @@ func main() {
 		}
 	}
 	defer cleanupProfile()
-	rooms := &room.Store{Logger: logger}
+	compatEngine := compat.Open()
+	defer compatEngine.Close()
+	rooms := &room.Store{Logger: logger, Compat: compatEngine}
 	desktop := newDesktop()
 	web, _ := fs.Sub(assets, "web")
 	handler := server.New(rooms, desktop.web(http.FileServer(http.FS(web))), server.Addresses(actual), desktop)
@@ -87,7 +90,7 @@ func main() {
 	}
 	app := application.New(application.Options{
 		Name: "VibeSync", Description: "Local rooms with your people", Windows: options,
-		OnShutdown:   func() { closeDiscovery(); srv.Close() },
+		OnShutdown:   func() { compatEngine.Close(); closeDiscovery(); srv.Close() },
 		PostShutdown: cleanupProfile,
 	})
 	window := app.Window.NewWithOptions(application.WebviewWindowOptions{

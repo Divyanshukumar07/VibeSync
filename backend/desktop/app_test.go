@@ -361,3 +361,34 @@ func TestGuestAdapterForwardsVoiceAndBlocksHostVoiceCommands(t *testing.T) {
 		t.Fatalf("desktop proxy allowed host voice-all spoof: %+v", hView.Voice)
 	}
 }
+
+func TestDesktopCompatProxyAllowlist(t *testing.T) {
+	d := newDesktop()
+	local := httptest.NewServer(server.New(&room.Store{}, http.NotFoundHandler(), nil, d))
+	defer local.Close()
+	for _, bad := range []string{
+		"/api/desktop/movie/0123456789abcdef/compat/g1/seg-00000.m4s.tmp",
+		"/api/desktop/movie/0123456789abcdef/compat/g0/index.m3u8",
+		"/api/desktop/movie/0123456789abcdef/compat/g1/../../admin",
+	} {
+		req, _ := http.NewRequest("GET", local.URL+bad, nil)
+		req.AddCookie(&http.Cookie{Name: "vs_desktop", Value: d.secret})
+		res, err := local.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 404 && res.StatusCode != 403 {
+			t.Fatalf("%s returned %d", bad, res.StatusCode)
+		}
+	}
+	if !desktopCompatPattern.MatchString("0123456789abcdef/compat/g12/seg-00042.m4s") {
+		t.Fatal("valid compat path rejected")
+	}
+	if !desktopSubtitlePattern.MatchString("0123456789abcdef/subtitle/0.vtt") ||
+		!desktopSubtitlePattern.MatchString("0123456789abcdef/subtitle/15.vtt") ||
+		desktopSubtitlePattern.MatchString("0123456789abcdef/subtitle/16.vtt") ||
+		desktopSubtitlePattern.MatchString("0123456789abcdef/subtitle/../0.vtt") {
+		t.Fatal("subtitle allowlist mismatch")
+	}
+}

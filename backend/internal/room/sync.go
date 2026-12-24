@@ -110,10 +110,29 @@ func (sub *Subscription) ApplyPlayback(c PlaybackCommand) error {
 		next.UpdatedAt = now
 		next.Revision++
 		s.playback = next
+		compatSess := s.movie.compat
+		movieID := s.movie.ID
+		pos := next.Position
 		if c.Action == "seek" {
 			s.Record(logs.Seek)
 		} else if c.Action == "skip" {
 			s.Record(logs.Skip)
+		}
+		if compatSess != nil && (c.Action == "seek" || c.Action == "skip") {
+			// Run keyframe lookup outside s.mu so seeks never stall chat, voice, or snapshots.
+			s.notify()
+			s.mu.Unlock()
+			if gen, off, gerr := compatSess.SyncPlayback(pos, false); gerr == nil {
+				s.mu.Lock()
+				if s.movie != nil && s.movie.ID == movieID && s.movie.compat == compatSess && s.movie.Movie.Compat != nil {
+					s.movie.Movie.Compat.Generation = gen
+					s.movie.Movie.Compat.Offset = off
+					s.notify()
+				}
+				s.mu.Unlock()
+			}
+			s.mu.Lock()
+			return nil
 		}
 	case "playback-error":
 		s.Record(logs.PlaybackError)

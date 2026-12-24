@@ -4,9 +4,13 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var desktopCompatPattern = regexp.MustCompile(`^([A-Za-z0-9_-]{16})/compat/(g[1-9]\d{0,11})/(index\.m3u8|init\.mp4|seg-\d{5}\.m4s)$`)
+var desktopSubtitlePattern = regexp.MustCompile(`^([A-Za-z0-9_-]{16})/subtitle/([0-9]|1[0-5])\.vtt$`)
 
 func (d *Desktop) movie(w http.ResponseWriter, r *http.Request) {
 	c, e := r.Cookie("vs_desktop")
@@ -14,8 +18,13 @@ func (d *Desktop) movie(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Session unavailable", 403)
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/desktop/movie/")
-	if len(id) != 16 || strings.ContainsAny(id, "/?.") {
+	sub := strings.TrimPrefix(r.URL.Path, "/api/desktop/movie/")
+	var remotePath string
+	if len(sub) == 16 && !strings.ContainsAny(sub, "/?.") {
+		remotePath = "/api/movie/" + sub
+	} else if desktopCompatPattern.MatchString(sub) || desktopSubtitlePattern.MatchString(sub) {
+		remotePath = "/api/movie/" + sub
+	} else {
 		http.NotFound(w, r)
 		return
 	}
@@ -37,7 +46,7 @@ func (d *Desktop) movie(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	idle := time.AfterFunc(15*time.Second, cancel)
 	defer idle.Stop()
-	req, e := http.NewRequestWithContext(ctx, r.Method, "http://"+target+"/api/movie/"+id, nil)
+	req, e := http.NewRequestWithContext(ctx, r.Method, "http://"+target+remotePath, nil)
 	if e != nil {
 		http.Error(w, "Movie unavailable", 502)
 		return

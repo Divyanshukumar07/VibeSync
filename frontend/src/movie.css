@@ -36,6 +36,18 @@
 .movie-controls select { width: auto; margin: 0; padding: 6px 8px; font-size: 12px; border-radius: 8px }
 .member-control select { max-width: 150px; margin: 0 }
 .movie-overlay { display: none }
+.subtitle-overlay {
+  position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%);
+  max-width: min(88%, 760px); z-index: 4; pointer-events: none;
+  display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center;
+}
+.subtitle-cue {
+  white-space: pre-line; padding: 3px 10px; border-radius: 6px;
+  background: rgba(8, 12, 12, .82); color: #f7faf8;
+  font-size: clamp(13px, 2vw, 20px); line-height: 1.32;
+  text-shadow: 0 1px 2px #000;
+}
+.movie-controls .dock-subs { max-width: 126px }
 
 /* Browser & Wails native fullscreen wrap .watch-shell (video + side chat + controls + overlays). */
 html.native-fullscreen:has(.watch-shell), html:fullscreen:has(.watch-shell) { overflow: hidden; background: #000 }
@@ -102,6 +114,8 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
   opacity: 1; pointer-events: auto;
 }
 .watch-shell:fullscreen .movie-overlay, html.native-fullscreen .watch-shell .movie-overlay, html:fullscreen .watch-shell .movie-overlay { display: block; position: absolute; top: 16px; left: 16px; z-index: 1; color: white; pointer-events: none }
+.watch-shell:fullscreen .subtitle-overlay, html.native-fullscreen .watch-shell .subtitle-overlay, html:fullscreen .watch-shell .subtitle-overlay { bottom: 84px; transition: bottom .25s ease }
+.watch-shell:fullscreen .playing.quiet .subtitle-overlay, html.native-fullscreen .watch-shell .playing.quiet .subtitle-overlay, html:fullscreen .watch-shell .playing.quiet .subtitle-overlay { bottom: 28px }
 
 /* Keep no-movie stage usable when fullscreened too. */
 .watch-shell .movie-screen:has(.movie-problem) .movie-controls { position: relative; background: #151b1b }

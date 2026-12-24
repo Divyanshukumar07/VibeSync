@@ -20,6 +20,22 @@ export type Device = { connection: string; platform: string; browser?: string; v
 export type Member = { id: string; name: string; host: boolean; online: boolean; device?: Device }
 export type RoomNotification = { id: number; kind: string; name?: string; at: number }
 export type Session = { host: true; addresses: string[] } | { host: false; token: string; remote?: boolean }
+export type MovieCompat = {
+  available: boolean
+  audioCodec?: string
+  duration?: number
+  generation?: number
+  offset?: number
+}
+
+export type SubtitleTrack = {
+  index: number
+  language?: string
+  title?: string
+  codec: string
+  styled?: boolean
+}
+
 export type View = {
   notifications?: RoomNotification[]
   playback?: Playback
@@ -27,7 +43,7 @@ export type View = {
   control?: { allowed: boolean; everyone: boolean; overrides?: Record<string, boolean> }
   chat?: ChatState
   voice?: VoiceState
-  movie?: { id: string; name: string; size: number; type: string; tracks?: string[] }
+  movie?: { id: string; name: string; size: number; type: string; tracks?: string[]; compat?: MovieCompat; subtitles?: SubtitleTrack[] }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
   self?: string
   code?: string

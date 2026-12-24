@@ -1,24 +1,39 @@
 package room
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"vibesync/internal/compat"
 )
 
+type MovieCompat struct {
+	Available  bool    `json:"available"`
+	AudioCodec string  `json:"audioCodec,omitempty"`
+	Duration   float64 `json:"duration,omitempty"`
+	Generation uint64  `json:"generation,omitempty"`
+	Offset     float64 `json:"offset,omitempty"`
+}
+
 type Movie struct {
-	ID     string   `json:"id"`
-	Name   string   `json:"name"`
-	Size   int64    `json:"size"`
-	Type   string   `json:"type"`
-	Tracks []string `json:"tracks,omitempty"`
+	ID        string                 `json:"id"`
+	Name      string                 `json:"name"`
+	Size      int64                  `json:"size"`
+	Type      string                 `json:"type"`
+	Tracks    []string               `json:"tracks,omitempty"`
+	Compat    *MovieCompat           `json:"compat,omitempty"`
+	Subtitles []compat.SubtitleTrack `json:"subtitles,omitempty"`
 }
 type movieFile struct {
 	Movie
-	file *os.File
+	file   *os.File
+	path   string                // host-only unexported path; never exposed to guests, URLs or logs
+	compat *compat.Session       // nil when direct playback is used
+	subs   *compat.SubtitleCache // nil when no extracted text subtitles are available
 }
 
 // SelectMovie is called only by the native picker; no HTTP path is accepted.
@@ -49,20 +64,89 @@ func (s *Store) SelectMovie(owner, path string) error {
 		f.Close()
 		return err
 	}
+	absPath, _ := filepath.Abs(path)
+	var compatSession *compat.Session
+	if compat.NeedsAudioCompat(m.Tracks) {
+		if s.Compat != nil && absPath != "" {
+			if probe, perr := s.Compat.Probe(context.Background(), absPath); perr == nil {
+				if sess, serr := s.Compat.StartSession(m.ID, absPath, probe); serr == nil {
+					if gen, off, gerr := sess.SyncPlayback(0, true); gerr == nil {
+						compatSession = sess
+						m.Compat = &MovieCompat{
+							Available:  true,
+							AudioCodec: probe.AudioCodec,
+							Duration:   probe.Duration,
+							Generation: gen,
+							Offset:     off,
+						}
+					} else {
+						sess.Close()
+					}
+				}
+			}
+		}
+		if m.Compat == nil {
+			m.Compat = &MovieCompat{Available: false}
+		}
+	}
+	var subCache *compat.SubtitleCache
+	if s.Compat != nil && absPath != "" && compat.HasTextSubtitleHint(m.Tracks) {
+		if subTracks, serr := s.Compat.ProbeSubtitles(context.Background(), absPath); serr == nil && len(subTracks) > 0 {
+			subCache = s.Compat.NewSubtitleCache(absPath, subTracks)
+			m.Subtitles = subCache.Tracks()
+		}
+	}
 	// Keep disk I/O outside the room lock. The room may have ended during inspection.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.isOwner(owner) {
+		if compatSession != nil {
+			compatSession.Close()
+		}
+		if subCache != nil {
+			subCache.Close()
+		}
 		f.Close()
 		return ErrDenied
 	}
 	if s.movie != nil {
+		if s.movie.compat != nil {
+			s.movie.compat.Close()
+		}
+		if s.movie.subs != nil {
+			s.movie.subs.Close()
+		}
 		s.movie.file.Close()
 	}
-	s.movie = &movieFile{m, f}
+	s.movie = &movieFile{Movie: m, file: f, path: absPath, compat: compatSession, subs: subCache}
 	s.playback = Playback{MovieID: s.movie.ID, UpdatedAt: time.Now().UnixMilli(), Revision: s.playback.Revision + 1}
 	s.notify()
 	return nil
+}
+
+// OpenCompatAsset authorizes and opens a converted HLS playlist or segment for the active movie.
+// Unauthorized requests are rejected before touching the conversion session.
+func (s *Store) OpenCompatAsset(ctx context.Context, token, id, gen, asset, viewer string) ([]byte, *os.File, int64, string, error) {
+	s.mu.Lock()
+	if !s.mediaAllowed(token) || s.movie == nil || s.movie.ID != id || s.movie.compat == nil {
+		s.mu.Unlock()
+		return nil, nil, 0, "", ErrDenied
+	}
+	sess := s.movie.compat
+	s.mu.Unlock()
+	return sess.OpenAsset(ctx, gen, asset, viewer)
+}
+// OpenSubtitle authorizes and returns extracted WebVTT bytes for an embedded text
+// subtitle track of the active movie without exposing source paths or tokens.
+func (s *Store) OpenSubtitle(ctx context.Context, token, id string, idx int) ([]byte, error) {
+	s.mu.Lock()
+	if !s.mediaAllowed(token) || s.movie == nil || s.movie.ID != id || s.movie.subs == nil {
+		s.mu.Unlock()
+		return nil, ErrDenied
+	}
+	cache := s.movie.subs
+	s.mu.Unlock()
+	return cache.GetWebVTT(ctx, idx)
 }
 func (s *Store) mediaAllowed(token string) bool {
 	for _, p := range s.people {

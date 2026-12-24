@@ -4,6 +4,8 @@ import { correction, targetPosition, type Playback } from './Sync'
 import { toggleFullscreen } from './fullscreen'
 import { createTapArbitrator } from './gestures'
 import { inspectSupport, movieError, movieInfo, movieTime, recommendation, type PlaybackCheck } from './movie'
+import { canPlayNativeHls, chooseHlsEngine, compatPlaylistUrl, loadHlsConstructor, shouldUseCompat, toLocalTime, toSourceTime } from './compat'
+import { activeSubtitleLines, MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
 import { MovieActions, type MovieActionsProps } from './MovieActions'
 import './movie.css'
 
@@ -27,9 +29,20 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
   })
   const [check, setCheck] = useState<PlaybackCheck>('initial')
   const [captions, setCaptions] = useState<TextTrack[]>([])
+  const [subSelection, setSubSelection] = useState('off')
+  const [embSubCues, setEmbSubCues] = useState<Record<number, SubtitleCue[]>>({})
+  const [localSub, setLocalSub] = useState<{ name: string; cues: SubtitleCue[] } | null>(null)
+  const [subError, setSubError] = useState('')
+  const subInputRef = useRef<HTMLInputElement>(null)
   const audioStart = useRef<number | null>(null)
   const timer = useRef<number>(0)
   const [src, source] = useState('')
+  const [viewerId, setViewerId] = useState('')
+  const [initialRoute] = useState(() => assess('initial'))
+  const [compatActive, setCompatActive] = useState(() => shouldUseCompat(movie.compat, initialRoute, 'initial'))
+  const hlsRef = useRef<{ destroy: () => void } | null>(null)
+  const nativeHlsRef = useRef(false)
+  const compatOffsetRef = useRef(0)
   const [error, fail] = useState('')
   const [fullscreenError, setFullscreenError] = useState('')
   const failed = useRef(false)
@@ -66,8 +79,14 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
   const [intervalSeconds, setIntervalSeconds] = useState(5)
   const [preview, setPreview] = useState<number>()
   const [seekFeedback, setSeekFeedback] = useState<{ side: -1 | 1; label: string } | null>(null)
-  const commandRef = useRef({ allowed, duration, playing: playback.playing, intervalSeconds, movieId: movie.id, send })
-  commandRef.current = { allowed, duration, playing: playback.playing, intervalSeconds, movieId: movie.id, send }
+  const compatGen = movie.compat?.generation ?? 0
+  const compatOffset = movie.compat?.offset ?? 0
+  const compatDuration = compatActive && movie.compat?.duration ? movie.compat.duration : 0
+  const displayDuration = compatDuration || duration
+  compatOffsetRef.current = compatActive ? compatOffset : 0
+
+  const commandRef = useRef({ allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send })
+  commandRef.current = { allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send }
   const tapArbitrator = useRef<ReturnType<typeof createTapArbitrator> | null>(null)
   if (!tapArbitrator.current) {
     tapArbitrator.current = createTapArbitrator({
@@ -75,7 +94,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
       onSingleTap: () => {
         const cur = commandRef.current
         if (!cur.allowed || !cur.duration) return
-        if (!cur.playing && video.current && video.current.currentTime >= cur.duration - 0.05) {
+        const currentGlobal = video.current ? toSourceTime(video.current.currentTime, compatOffsetRef.current) : 0
+        if (!cur.playing && video.current && currentGlobal >= cur.duration - 0.05) {
           cur.send({ action: 'seek', movieId: cur.movieId, position: 0 })
         }
         cur.send({ action: cur.playing ? 'pause' : 'play', movieId: cur.movieId })
@@ -129,6 +149,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
       window.clearTimeout(seekTimer.current)
       window.clearTimeout(feedbackTimer.current)
       tapArbitrator.current?.cancel()
+      hlsRef.current?.destroy()
+      hlsRef.current = null
       // Cancel outstanding Range loads when the keyed player is retired.
       if (element?.hasAttribute('src')) {
         element.pause()
@@ -142,15 +164,21 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
       const v = video.current
       if (!v || failed.current || v.readyState === 0 || v.error || (movie.tracks && !v.videoWidth)) return
       if (dragging.current || pending.current) return
-      const target = targetPosition(playback, performance.now() + clockOffset, v.duration)
-      const atEnd = Number.isFinite(v.duration) && target >= v.duration - 0.05
+      const effectiveDuration = compatDuration || v.duration
+      const target = targetPosition(playback, performance.now() + clockOffset, effectiveDuration)
+      const offset = compatOffsetRef.current
+      // Wait for the server's new compat generation when a distant seek jumps outside the cached window.
+      if (compatActive && target < offset - 1) return
+      const localTarget = toLocalTime(target, offset)
+      if (compatActive && Number.isFinite(v.duration) && v.duration > 0 && localTarget > v.duration + 4) return
+      const atEnd = Number.isFinite(effectiveDuration) && effectiveDuration > 0 && target >= effectiveDuration - 0.05
       const shouldPlay = playback.playing && !atEnd
       const changed = applied.current !== playback.revision
       if (!shouldPlay) { v.pause(); v.playbackRate = 1 }
       if (v.seeking) return
       if (!changed && shouldPlay && v.readyState < 3) return
-      const adjust = correction(target - v.currentTime, shouldPlay, changed)
-      if (adjust.seek) v.currentTime = target
+      const adjust = correction(localTarget - v.currentTime, shouldPlay, changed)
+      if (adjust.seek) v.currentTime = localTarget
       v.playbackRate = adjust.rate
       applied.current = playback.revision
       if (atEnd && playback.playing && session.host && endedRevision.current !== playback.revision) {
@@ -162,6 +190,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
         void v.play().catch(err => {
           if (video.current !== v || failed.current || err.name === 'AbortError') return
           if (err.name === 'NotAllowedError') { autoplayBlocked.current = true; setBlocked(true) }
+          else if (compatActive && err.name === 'NotSupportedError' && v.readyState === 0) return
           else mediaFailed(v.error?.code ?? 4)
         }).finally(() => { starting.current = false })
       }
@@ -175,7 +204,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     v?.addEventListener('canplay', align)
     v?.addEventListener('ended', align)
     return () => { window.clearInterval(interval); v?.removeEventListener('loadedmetadata', align); v?.removeEventListener('canplay', align); v?.removeEventListener('ended', align) }
-  }, [playback, clockOffset, movie.id, session.host, send, seekAck, error, mediaFailed])
+  }, [playback, clockOffset, movie.id, session.host, send, seekAck, error, mediaFailed, compatActive, compatDuration, compatGen])
   const activity = useCallback(() => {
     hide(false)
     window.clearTimeout(timer.current)
@@ -191,8 +220,9 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     return () => document.removeEventListener('fullscreenchange', onFsChange)
   }, [activity])
   function togglePlayback() {
-    if (!allowed || !duration) return
-    if (!playback.playing && video.current && video.current.currentTime >= duration - 0.05) command('seek', 0)
+    if (!allowed || !displayDuration) return
+    const currentGlobal = video.current ? toSourceTime(video.current.currentTime, compatOffsetRef.current) : 0
+    if (!playback.playing && video.current && currentGlobal >= displayDuration - 0.05) command('seek', 0)
     command(playback.playing ? 'pause' : 'play')
   }
   useEffect(() => {
@@ -200,7 +230,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
       const target = event.target
       if (target instanceof HTMLElement && target.closest('.notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators')) return
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('button, textarea, select, input:not([aria-label="Seek movie"])'))) return
-      if (event.altKey || event.ctrlKey || event.metaKey || !allowed || !duration) return
+      if (event.altKey || event.ctrlKey || event.metaKey || !allowed || !displayDuration) return
       if (!['ArrowLeft', 'ArrowRight', ' '].includes(event.key)) return
       event.preventDefault()
       if (event.repeat) return
@@ -218,6 +248,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
         let suffix = ''
         if (!session.host && !session.remote) {
           const result = await post<{viewer: string}>('media-session', { token: session.token })
+          if (active) setViewerId(result.viewer)
           suffix = '?viewer=' + encodeURIComponent(result.viewer)
         }
         if (active) source('/api/' + (!session.host && session.remote ? 'desktop/' : '') + 'movie/' + movie.id + suffix)
@@ -226,6 +257,61 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     void authorize()
     return () => { active = false; window.clearTimeout(timer.current) }
   }, [movie.id, session, playbackFailed])
+
+  // Switch automatically to audio-compatibility fMP4/HLS when direct audio is unsupported.
+  useEffect(() => {
+    if (shouldUseCompat(movie.compat, initialRoute, check)) setCompatActive(true)
+  }, [movie.compat, initialRoute, check])
+
+  // Attach/reload HLS when compat mode is active or the server switches generation on distant seek.
+  useEffect(() => {
+    if (!compatActive || !movie.compat?.available || !compatGen || !src || error) return
+    const v = video.current
+    if (!v) return
+    const remoteDesktop = !session.host && !!session.remote
+    if (!session.host && !session.remote && !viewerId) return
+    const playlist = compatPlaylistUrl(movie.id, compatGen, !session.host && !session.remote ? viewerId : undefined, remoteDesktop)
+    let cancelled = false
+    setStatus('Preparing compatible audio…')
+    applied.current = -1
+    hlsRef.current?.destroy()
+    hlsRef.current = null
+    nativeHlsRef.current = false
+    void loadHlsConstructor().then(Hls => {
+      if (cancelled || video.current !== v || failed.current) return
+      const engine = chooseHlsEngine(Hls.isSupported(), canPlayNativeHls(v))
+      if (engine === 'hls.js') {
+        nativeHlsRef.current = false
+        const hls = new Hls({ enableWorker: false, lowLatencyMode: false, maxBufferLength: 16, maxMaxBufferLength: 32 })
+        hlsRef.current = hls
+        hls.on(Hls.Events.ERROR, (_, data) => {
+          if (cancelled || !data.fatal) return
+          playbackFailed('Audio compatibility stream failed. Try reopening the movie.')
+        })
+        hls.loadSource(playlist)
+        hls.attachMedia(v)
+      } else if (engine === 'native') {
+        nativeHlsRef.current = true
+        v.src = playlist
+      } else {
+        playbackFailed('This device does not support compatible audio playback (HLS/MSE).')
+      }
+    }).catch(() => {
+      if (cancelled || video.current !== v || failed.current) return
+      if (canPlayNativeHls(v)) {
+        nativeHlsRef.current = true
+        v.src = playlist
+      } else {
+        playbackFailed('Could not load audio compatibility player.')
+      }
+    })
+    return () => {
+      cancelled = true
+      nativeHlsRef.current = false
+      hlsRef.current?.destroy()
+      hlsRef.current = null
+    }
+  }, [compatActive, movie.compat?.available, compatGen, movie.id, src, session, viewerId, error, playbackFailed])
   useEffect(() => {
     const tracks = video.current?.textTracks
     if (!tracks || !info?.subtitles) return
@@ -238,12 +324,41 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
       tracks.removeEventListener('removetrack', refresh)
     }
   }, [info?.subtitles])
+  // Load selected embedded server-extracted subtitle track on demand per viewer.
+  useEffect(() => {
+    if (!subSelection.startsWith('emb:')) return
+    const idx = Number(subSelection.slice(4))
+    if (!Number.isInteger(idx) || embSubCues[idx]) return
+    const remoteDesktop = !session.host && !!session.remote
+    if (!session.host && !session.remote && !viewerId) return
+    let active = true
+    setSubError('')
+    const url = subtitleTrackUrl(movie.id, idx, !session.host && !session.remote ? viewerId : undefined, remoteDesktop)
+    fetch(url)
+      .then(async res => {
+        if (!res.ok) throw new Error(res.status === 413 ? 'Subtitle track is too large.' : 'Subtitle track unavailable.')
+        return res.text()
+      })
+      .then(text => {
+        if (!active) return
+        const cues = parseSubtitles(text)
+        if (!cues.length) {
+          setSubError('Selected subtitle track has no readable cues.')
+          return
+        }
+        setEmbSubCues(prev => ({ ...prev, [idx]: cues }))
+      })
+      .catch(err => {
+        if (active) setSubError(err instanceof Error ? err.message : 'Subtitle track unavailable.')
+      })
+    return () => { active = false }
+  }, [subSelection, embSubCues, movie.id, session, viewerId])
   // Some players skip an unsupported audio track without reporting a media error.
   // Only warn when the engine exposes evidence. Silence alone isn't a decode failure.
   function updateTime(v: HTMLVideoElement & { webkitAudioDecodedByteCount?: number; audioTracks?: { length: number } }) {
-    setTime(v.currentTime)
+    setTime(toSourceTime(v.currentTime, compatOffsetRef.current))
     if (!info || v.paused || v.seeking || v.readyState < 2) return
-    if (!info.audio || (v.webkitAudioDecodedByteCount ?? 0) > 0) {
+    if (compatActive || !info.audio || (v.webkitAudioDecodedByteCount ?? 0) > 0) {
       setCheck('decoded')
       return
     }
@@ -253,16 +368,36 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
     }
   }
   const route = assess(check)
-  const warning = check === 'missing-audio' ? `No audio decoded on this device. ${info?.audio} may be unsupported. ${recommendation[route]}` : ''
+  const compatUnavailable = Boolean(movie.compat && !movie.compat.available && route === 'audio')
+  const compatWarningActive = !compatActive && compatUnavailable && check !== 'decoded'
+  const warning = compatWarningActive
+    ? `Audio compatibility is unavailable on this host${info?.audio ? ` (${info.audio} cannot be converted without the host audio engine)` : ''}. Direct playback is still attempted, or choose an MP4 with H.264 video and AAC audio.`
+    : !compatActive && check === 'missing-audio'
+      ? `No audio decoded on this device. ${info?.audio} may be unsupported. ${recommendation[route]}`
+      : ''
+  const embeddedSubs = movie.subtitles ?? []
+  const activeCues = subSelection === 'local'
+    ? (localSub?.cues ?? [])
+    : subSelection.startsWith('emb:')
+      ? (embSubCues[Number(subSelection.slice(4))] ?? [])
+      : []
+  const activeLines = activeSubtitleLines(activeCues, preview ?? time)
+  const displayedStatus = error
+    ? 'Playback unavailable'
+    : compatWarningActive && (status === 'Ready' || status === 'Checking compatibility…')
+      ? 'Compatibility unavailable · Direct attempt'
+      : status
+  const noSubsDetected = Boolean(info?.subtitles && !captions.length && !embeddedSubs.length && !localSub && displayDuration > 0)
   return <section className="movie" aria-label="Movie player">
     <div className="movie-meta-line">
       <strong title={movie.name}>{movie.name}</strong>
-      {info && <small>{info.summary}{!!info.subtitles && !captions.length && duration > 0 && ' · Embedded subtitles unavailable on this device'}
-        {!error && check === 'initial' && route === 'audio' && ' · Audio support uncertain on this device'}</small>}
-      <small>{error ? 'Playback unavailable' : `${status} · ${allowed ? 'Controls enabled' : 'Following host'} · Volume is personal`}</small>
+      {info && <small>{info.summary}{compatActive && ' → AAC audio compatibility'}{noSubsDetected && ' · Embedded subtitles unavailable on this device'}
+        {!error && !compatActive && !compatWarningActive && check === 'initial' && route === 'audio' && ' · Audio support uncertain on this device'}</small>}
+      <small>{error ? 'Playback unavailable' : `${displayedStatus} · ${allowed ? 'Controls enabled' : 'Following host'} · Volume is personal`}</small>
     </div>
     {fullscreenError && <p className="error" role="alert">{fullscreenError}</p>}
     {!error && warning && <p className="error" role="status">{warning}</p>}
+    {subError && <p className="error" role="status">{subError}</p>}
     <div className={'movie-screen' + (hidden && !blocked && preview === undefined ? ' quiet' : '') + (playing ? ' playing' : '')} onPointerMove={event => {
       if (lastPointer.current?.x === event.clientX && lastPointer.current?.y === event.clientY) return
       lastPointer.current = { x: event.clientX, y: event.clientY }; activity()
@@ -278,13 +413,13 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
           return
         }
         activity()
-        if (!allowed || !duration || event.button !== 0) return
+        if (!allowed || !displayDuration || event.button !== 0) return
         const target = event.target
         if (target instanceof HTMLElement && target.closest('.movie-controls, .notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators, button, input, select')) return
         const bounds = event.currentTarget.getBoundingClientRect()
         const side: -1 | 1 = event.clientX < bounds.left + bounds.width / 2 ? -1 : 1
         tapArbitrator.current?.tap(side, allowed)
-      }}><video ref={video} src={src || undefined} preload="metadata" playsInline
+      }}><video ref={video} src={compatActive ? undefined : (src || undefined)} preload="metadata" playsInline
         onLoadedMetadata={e => {
           const v = e.currentTarget
           setDuration(v.duration || 0)
@@ -298,11 +433,19 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
         onPause={() => { setPlaying(false); setStatus('Paused') }}
         onWaiting={() => setStatus('Buffering…')}
         onSeeking={() => setStatus('Syncing…')}
-        onSeeked={() => setStatus(video.current?.paused ? 'Paused' : 'Playing')}
+        onSeeked={e => { setTime(toSourceTime(e.currentTarget.currentTime, compatOffsetRef.current)); setStatus(e.currentTarget.paused ? 'Paused' : 'Playing') }}
         onCanPlay={() => setStatus(video.current?.paused ? 'Ready' : 'Playing')}
         onTimeUpdate={e => updateTime(e.currentTarget)}
-        onError={e => { if (e.currentTarget === video.current) mediaFailed(e.currentTarget.error?.code ?? 0) }} /></div>}
+        onError={e => {
+          if (e.currentTarget !== video.current) return
+          // In HLS/MSE compat mode, ignore transient empty-src errors; fatal errors come from hls.js.
+          if (compatActive && !nativeHlsRef.current && e.currentTarget.readyState === 0) return
+          mediaFailed(e.currentTarget.error?.code ?? 0)
+        }} /></div>}
       {seekFeedback && <div className={'seek-feedback ' + (seekFeedback.side < 0 ? 'left' : 'right')} aria-hidden="true">{seekFeedback.label}</div>}
+      {!error && activeLines.length > 0 && <div className="subtitle-overlay" aria-live="off">
+        {activeLines.map((line, i) => <div key={i} className="subtitle-cue">{line}</div>)}
+      </div>}
       {!error && <div className="movie-overlay" aria-live="polite">{warning || (status === 'Buffering…' || status === 'Syncing…' ? status : '')}</div>}
       {cameraOverlay}
       <div className="quiet-indicators" onPointerEnter={activity} onPointerDown={event => { event.stopPropagation(); activity() }}>{quietIndicators}</div>
@@ -317,29 +460,60 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, cloc
             else mediaFailed(v.error?.code ?? 4)
           })
         }}>Resume on this device</button>}
-        <button type="button" className="dock-icon" aria-label={playback.playing ? 'Pause' : 'Play'} title={playback.playing ? 'Pause' : 'Play'} disabled={!allowed || !duration} onClick={togglePlayback}>
+        <button type="button" className="dock-icon" aria-label={playback.playing ? 'Pause' : 'Play'} title={playback.playing ? 'Pause' : 'Play'} disabled={!allowed || !displayDuration} onClick={togglePlayback}>
           {playback.playing ? <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg> :
             <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l15 8-15 8z"/></svg>}
         </button>
-        <button type="button" className="dock-skip" disabled={!allowed || !duration} onClick={() => command('skip', -intervalSeconds)}>−{intervalSeconds}s</button>
-        <input aria-label="Seek movie" disabled={!allowed || !duration} type="range" min="0" max={Number.isFinite(duration) ? duration : 0} step="0.1" value={preview ?? time}
+        <button type="button" className="dock-skip" disabled={!allowed || !displayDuration} onClick={() => command('skip', -intervalSeconds)}>−{intervalSeconds}s</button>
+        <input aria-label="Seek movie" disabled={!allowed || !displayDuration} type="range" min="0" max={Number.isFinite(displayDuration) ? displayDuration : 0} step="0.1" value={preview ?? time}
           onPointerDown={e => { window.clearTimeout(seekTimer.current); dragging.current = true; setPreview(Number(e.currentTarget.value)); e.currentTarget.setPointerCapture(e.pointerId) }}
           onPointerUp={e => { if (dragging.current) commitSeek(Number(e.currentTarget.value)) }}
           onPointerCancel={cancelSeek}
           onLostPointerCapture={() => { if (dragging.current) cancelSeek() }}
           onChange={e => { const position = Number(e.target.value); if (dragging.current) setPreview(position); else commitSeek(position) }} />
-        <button type="button" className="dock-skip" disabled={!allowed || !duration} onClick={() => command('skip', intervalSeconds)}>+{intervalSeconds}s</button>
-        <span className="dock-time">{movieTime(preview ?? time, duration)}</span>
+        <button type="button" className="dock-skip" disabled={!allowed || !displayDuration} onClick={() => command('skip', intervalSeconds)}>+{intervalSeconds}s</button>
+        <span className="dock-time">{movieTime(preview ?? time, displayDuration)}</span>
         <select aria-label="Seek interval" value={intervalSeconds} onChange={e => setIntervalSeconds(Number(e.target.value))}>{[5, 10, 15, 30].map(n => <option key={n} value={n}>{n}s</option>)}</select>
         <input className="dock-volume" aria-label="Movie volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={e => { const n = Number(e.target.value); setVolume(n); if (video.current) video.current.volume = n }} />
-        {captions.length > 0 && <select aria-label="Movie subtitles" value={captions.findIndex(t => t.mode === 'showing')}
+        <input ref={subInputRef} type="file" accept=".srt,.vtt,text/vtt" hidden aria-label="External subtitle file"
           onChange={e => {
-            captions.forEach((t, i) => { t.mode = i === Number(e.target.value) ? 'showing' : 'disabled' })
-            setCaptions([...captions])
+            const file = e.target.files?.[0]
+            e.target.value = ''
+            if (!file) return
+            if (file.size > MAX_EXTERNAL_SUBTITLE_BYTES) {
+              setSubError('Subtitle file must be 4 MB or smaller.')
+              return
+            }
+            void file.text().then(text => {
+              const cues = parseSubtitles(text)
+              if (!cues.length) {
+                setSubError('No readable SRT or WebVTT cues found in that file.')
+                return
+              }
+              setSubError('')
+              setLocalSub({ name: file.name, cues })
+              captions.forEach(t => { t.mode = 'disabled' })
+              setSubSelection('local')
+            }).catch(() => setSubError('Could not read the selected subtitle file.'))
+          }} />
+        <select className="dock-subs" aria-label="Movie subtitles" value={subSelection}
+          onChange={e => {
+            const val = e.target.value
+            if (val === 'load') {
+              subInputRef.current?.click()
+              return
+            }
+            setSubError('')
+            captions.forEach((t, i) => { t.mode = val === `native:${i}` ? 'showing' : 'disabled' })
+            if (captions.length) setCaptions([...captions])
+            setSubSelection(val)
           }}>
-          <option value={-1}>CC off</option>
-          {captions.map((t, i) => <option key={i} value={i}>{t.label || t.language || `CC ${i + 1}`}</option>)}
-        </select>}
+          <option value="off">CC off</option>
+          {captions.map((t, i) => <option key={`n${i}`} value={`native:${i}`}>{t.label || t.language || `CC ${i + 1}`}</option>)}
+          {embeddedSubs.map(t => <option key={`e${t.index}`} value={`emb:${t.index}`}>{[t.title || t.language || `Track ${t.index + 1}`, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')}</option>)}
+          {localSub && <option value="local">{localSub.name}</option>}
+          <option value="load">Load SRT/VTT…</option>
+        </select>
         </>}
         {session.host && management && <MovieActions {...management} failed={!!error} />}
         {dockMediaSlot}
