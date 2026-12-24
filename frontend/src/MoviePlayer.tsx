@@ -4,7 +4,7 @@ import { correction, targetPosition, type Playback } from './Sync'
 import { toggleFullscreen } from './fullscreen'
 import { createTapArbitrator } from './gestures'
 import { inspectSupport, movieError, movieInfo, movieTime, recommendation, type PlaybackCheck } from './movie'
-import { canPlayNativeHls, chooseHlsEngine, compatPlaylistUrl, loadHlsConstructor, shouldUseCompat, toLocalTime, toSourceTime } from './compat'
+import { canPlayNativeHls, chooseHlsEngine, compatPlaylistUrl, loadHlsConstructor, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from './compat'
 import { activeSubtitleLines, MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
 import { MovieActions, type MovieActionsProps } from './MovieActions'
 import './movie.css'
@@ -44,7 +44,9 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   const hlsRef = useRef<{ destroy: () => void } | null>(null)
   const nativeHlsRef = useRef(false)
   const compatOffsetRef = useRef(0)
-  const syncClockRef = useRef({ playback, clockOffset, compatDuration: 0 })
+  const attachedGenRef = useRef(0)
+  const attachedFallbackOffsetRef = useRef(0)
+  const syncClockRef = useRef({ playback, clockOffset, compatDuration: 0, compatOffset: 0, compatWindowStart: 0 })
   const [error, fail] = useState('')
   const [fullscreenError, setFullscreenError] = useState('')
   const failed = useRef(false)
@@ -85,10 +87,17 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   const [seekFeedback, setSeekFeedback] = useState<{ side: -1 | 1; label: string } | null>(null)
   const compatGen = movie.compat?.generation ?? 0
   const compatOffset = movie.compat?.offset ?? 0
+  const compatWindowStart = movie.compat?.windowStart ?? compatOffset
   const compatDuration = compatActive && movie.compat?.duration ? movie.compat.duration : 0
   const displayDuration = compatDuration || duration
-  compatOffsetRef.current = compatActive ? compatOffset : 0
-  syncClockRef.current = { playback, clockOffset, compatDuration }
+  // Only bind offset synchronously when no generation is attached yet or direct mode is active.
+  // During a compatGen rollover, keep the prior attached offset until LEVEL_LOADED/loadedmetadata confirms swap.
+  if (!compatActive) {
+    compatOffsetRef.current = 0
+  } else if (attachedGenRef.current === 0) {
+    compatOffsetRef.current = compatOffset
+  }
+  syncClockRef.current = { playback, clockOffset, compatDuration, compatOffset, compatWindowStart }
 
   const commandRef = useRef({ allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send })
   commandRef.current = { allowed, duration: displayDuration, playing: playback.playing, intervalSeconds, movieId: movie.id, send }
@@ -314,6 +323,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     if (!session.host && !session.remote && !viewerId) return
     const playlist = compatPlaylistUrl(movie.id, compatGen, !session.host && !session.remote ? viewerId : undefined, remoteDesktop)
     let cancelled = false
+    let transientRetries = 0
+    let retryTimer = 0
     setStatus('Preparing compatible audio…')
     applied.current = -1
     mediaSeek.current = null
@@ -322,33 +333,57 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     hlsRef.current?.destroy()
     hlsRef.current = null
     nativeHlsRef.current = false
+    const nextFallbackOffset = syncClockRef.current.compatOffset
+    attachedFallbackOffsetRef.current = nextFallbackOffset
     void loadHlsConstructor().then(Hls => {
       if (cancelled || video.current !== v || failed.current) return
       const engine = chooseHlsEngine(Hls.isSupported(), canPlayNativeHls(v))
       if (engine === 'hls.js') {
         nativeHlsRef.current = false
-        // Start late joiners directly at the room's current segment instead of
-        // downloading seg-00000.m4s and immediately seeking after decoder startup.
+        // Start late joiners at the room's current position within the sliding window.
         const sc = syncClockRef.current
         const initTarget = targetPosition(sc.playback, performance.now() + sc.clockOffset, sc.compatDuration || Infinity)
-        const initLocal = toLocalTime(initTarget, compatOffsetRef.current)
+        const baseOffset = sc.compatWindowStart > sc.compatOffset ? sc.compatWindowStart : sc.compatOffset
+        const initLocal = toLocalTime(initTarget, baseOffset)
         const hls = new Hls({
           enableWorker: false,
           lowLatencyMode: false,
           maxBufferLength: 16,
           maxMaxBufferLength: 32,
-          // -1 selects the live edge of an unfinished EVENT playlist, even at movie zero.
           startPosition: initLocal,
+          manifestLoadingMaxRetry: 6,
+          levelLoadingMaxRetry: 6,
+          fragLoadingMaxRetry: 6,
         })
         hlsRef.current = hls
+        hls.on(Hls.Events.LEVEL_LOADED, (_, data) => {
+          if (cancelled) return
+          const f0 = data.details?.fragments?.[0]
+          attachedGenRef.current = compatGen
+          compatOffsetRef.current = sourceBaseFromFragment(f0?.start, f0?.programDateTime, attachedFallbackOffsetRef.current)
+        })
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (cancelled || !data.fatal) return
+          const code = data.response?.code
+          const retryable = code === 503 || code === 409 || data.type === 'networkError' || data.type === 'mediaError'
+          if (retryable && transientRetries < 3) {
+            transientRetries += 1
+            window.clearTimeout(retryTimer)
+            retryTimer = window.setTimeout(() => {
+              if (cancelled || hlsRef.current !== hls) return
+              if (data.type === 'mediaError') hls.recoverMediaError()
+              else hls.startLoad()
+            }, 350 * transientRetries)
+            return
+          }
           playbackFailed('Audio compatibility stream failed. Try reopening the movie.')
         })
         hls.loadSource(playlist)
         hls.attachMedia(v)
       } else if (engine === 'native') {
         nativeHlsRef.current = true
+        attachedGenRef.current = compatGen
+        compatOffsetRef.current = nextFallbackOffset
         v.src = playlist
       } else {
         playbackFailed('This device does not support compatible audio playback (HLS/MSE).')
@@ -357,6 +392,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
       if (cancelled || video.current !== v || failed.current) return
       if (canPlayNativeHls(v)) {
         nativeHlsRef.current = true
+        attachedGenRef.current = compatGen
+        compatOffsetRef.current = nextFallbackOffset
         v.src = playlist
       } else {
         playbackFailed('Could not load audio compatibility player.')
@@ -364,6 +401,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     })
     return () => {
       cancelled = true
+      window.clearTimeout(retryTimer)
       nativeHlsRef.current = false
       hlsRef.current?.destroy()
       hlsRef.current = null

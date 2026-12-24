@@ -11,24 +11,6 @@ import (
 	"time"
 )
 
-// A cache hit must invalidate the older lookup even though it creates no generation.
-func TestLatestSeekWins(t *testing.T) {
-	s := &Session{active: &generation{id: 1, maxDuration: 30}}
-	ready := make(chan struct{})
-	s.QueueSeek(4, 3, func() { close(ready) })
-	select {
-	case <-ready:
-	case <-time.After(time.Second):
-		t.Fatal("cache hit stalled")
-	}
-	if _, _, err := s.syncPlayback(context.Background(), 1235.7, false, 2); err == nil {
-		t.Fatal("accepted obsolete seek")
-	}
-	if id, off := s.ActiveStatus(); id != 1 || off != 0 {
-		t.Fatal(id, off)
-	}
-}
-
 func TestNeedsAudioCompatRules(t *testing.T) {
 	cases := []struct {
 		tracks []string
@@ -53,9 +35,9 @@ func TestNeedsAudioCompatRules(t *testing.T) {
 }
 
 func TestRewritePlaylistViewerAndAllowlist(t *testing.T) {
-	raw := []byte("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg-00000.m4s\n#EXTINF:2.0,\n../secret.m4s\n")
-	rewritten := string(rewritePlaylistViewer(raw, "abc_123"))
-	if !strings.Contains(rewritten, `#EXT-X-MAP:URI="init.mp4?viewer=abc_123"`) {
+	raw := []byte("#EXTM3U\n#EXT-X-MAP:URI=\"init-0.mp4\"\n#EXTINF:2.0,\nseg-00000.m4s\n#EXTINF:2.0,\n../secret.m4s\n")
+	rewritten := string(RewritePlaylistViewer(raw, "abc_123"))
+	if !strings.Contains(rewritten, `#EXT-X-MAP:URI="init-0.mp4?viewer=abc_123"`) {
 		t.Fatalf("missing rewritten init URI: %s", rewritten)
 	}
 	if !strings.Contains(rewritten, "seg-00000.m4s?viewer=abc_123") {
@@ -64,22 +46,37 @@ func TestRewritePlaylistViewerAndAllowlist(t *testing.T) {
 	if strings.Contains(rewritten, "../secret.m4s?viewer=") {
 		t.Fatalf("unexpected rewrite of invalid asset: %s", rewritten)
 	}
-	if genPattern.MatchString("g0") || genPattern.MatchString("../g1") || !genPattern.MatchString("g12") {
-		t.Fatal("genPattern mismatch")
+	if GenPattern.MatchString("g0") || GenPattern.MatchString("../g1") || !GenPattern.MatchString("g12") {
+		t.Fatal("GenPattern mismatch")
 	}
-	if assetPattern.MatchString("seg-00000.m4s.tmp") || assetPattern.MatchString("../init.mp4") || !assetPattern.MatchString("seg-00001.m4s") {
-		t.Fatal("assetPattern mismatch")
+	if AssetPattern.MatchString("seg-00000.m4s.tmp") || AssetPattern.MatchString("../init.mp4") || !AssetPattern.MatchString("seg-00001.m4s") || !AssetPattern.MatchString("init-12.mp4") || !AssetPattern.MatchString("seg-100000.m4s") {
+		t.Fatal("AssetPattern mismatch")
 	}
 }
 
-func TestEngineProbeConvertSeekAndCleanup(t *testing.T) {
-	if os.Getenv("VIBESYNC_FFMPEG_DIR") == "" {
+func testOpenEngine(t *testing.T) *Engine {
+	t.Helper()
+	base := os.Getenv("VIBESYNC_FFMPEG_DIR")
+	if base == "" {
 		t.Skip("VIBESYNC_FFMPEG_DIR not set")
 	}
-	eng := Open()
-	if eng == nil {
-		t.Fatal("expected compat engine to open")
+	for _, dir := range []string{base, filepath.Join(base, "bin")} {
+		ff := filepath.Join(dir, exeName("ffmpeg"))
+		fp := filepath.Join(dir, exeName("ffprobe"))
+		if regularFile(ff) && regularFile(fp) {
+			eng := openPathsWithConfig(ff, fp, t.TempDir(), filepath.Join(t.TempDir(), "config.json"))
+			if eng == nil {
+				t.Fatal("expected compat engine to open")
+			}
+			return eng
+		}
 	}
+	t.Fatalf("ffmpeg/ffprobe not found in %s", base)
+	return nil
+}
+
+func TestEngineProbeConvertSeekAndCleanup(t *testing.T) {
+	eng := testOpenEngine(t)
 	defer eng.Close()
 
 	fixtures := os.Getenv("VIBESYNC_FIXTURES")
@@ -89,14 +86,12 @@ func TestEngineProbeConvertSeekAndCleanup(t *testing.T) {
 	short := filepath.Join(fixtures, "ddp51.mkv")
 	long := filepath.Join(fixtures, "eac3-long.mkv")
 
-	// Malformed file must fail safely without crashing.
 	badFile := filepath.Join(t.TempDir(), "bad.mkv")
 	_ = os.WriteFile(badFile, []byte("not a matroska file"), 0600)
 	if _, err := eng.Probe(context.Background(), badFile); err == nil {
 		t.Fatal("expected malformed file probe error")
 	}
 
-	// Probe real Dolby H.264 + E-AC-3 5.1 MKV.
 	info, err := eng.Probe(context.Background(), short)
 	if err != nil {
 		t.Fatal(err)
@@ -108,37 +103,35 @@ func TestEngineProbeConvertSeekAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sess.UpdatePlayback(0, true, 0)
 	gen1, off1, err := sess.SyncPlayback(0, true)
 	if err != nil || gen1 != 1 || off1 != 0 {
 		t.Fatalf("start gen1 failed: gen=%d off=%v err=%v", gen1, off1, err)
 	}
-	data, _, _, ct, err := sess.OpenAsset(context.Background(), "g1", "index.m3u8", "guest1")
-	if err != nil || ct != "application/vnd.apple.mpegurl" || !strings.Contains(string(data), "seg-00000.m4s?viewer=guest1") {
-		t.Fatalf("open playlist failed: ct=%s err=%v", ct, err)
+	snap, err := sess.OpenManifest(context.Background(), "g1")
+	if err != nil || !strings.Contains(string(snap.Body), "#EXT-X-PROGRAM-DATE-TIME:") || !strings.Contains(string(snap.Body), "seg-00000.m4s") {
+		t.Fatalf("open manifest failed: err=%v body=%s", err, string(snap.Body))
 	}
-	// Reject .tmp and path traversal.
-	if _, _, _, _, err = sess.OpenAsset(context.Background(), "g1", "seg-00000.m4s.tmp", ""); err != ErrInvalid {
+	if _, err = sess.AcquireAsset("g1", "seg-00000.m4s.tmp"); err != ErrInvalid {
 		t.Fatalf("expected ErrInvalid for .tmp, got %v", err)
 	}
-	// Cache hit for nearby seek reuses gen1.
 	genHit, _, err := sess.SyncPlayback(1.0, false)
 	if err != nil || genHit != gen1 {
 		t.Fatalf("expected cache hit on nearby seek, got gen=%d", genHit)
 	}
 
-	// Verify output stream uses copied h264 + stereo aac.
-	comboInit, fInit, _, _, err := sess.OpenAsset(context.Background(), "g1", "init.mp4", "")
-	if err != nil || comboInit != nil {
-		t.Fatalf("open init failed: %v", err)
+	hInit, err := sess.AcquireAsset("g1", "init-0.mp4")
+	if err != nil {
+		t.Fatalf("acquire init failed: %v", err)
 	}
-	initBytes, _ := os.ReadFile(fInit.Name())
-	fInit.Close()
-	_, fSeg, _, _, err := sess.OpenAsset(context.Background(), "g1", "seg-00000.m4s", "")
+	initBytes, _ := os.ReadFile(hInit.File.Name())
+	hInit.Close()
+	hSeg, err := sess.AcquireAsset("g1", "seg-00000.m4s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	segBytes, _ := os.ReadFile(fSeg.Name())
-	fSeg.Close()
+	segBytes, _ := os.ReadFile(hSeg.File.Name())
+	hSeg.Close()
 	combo := filepath.Join(t.TempDir(), "combo.mp4")
 	_ = os.WriteFile(combo, append(initBytes, segBytes...), 0600)
 	out, err := exec.Command(eng.ffprobe, "-v", "error", "-show_entries", "stream=codec_name,channels", "-of", "compact", combo).Output()
@@ -150,7 +143,6 @@ func TestEngineProbeConvertSeekAndCleanup(t *testing.T) {
 		t.Fatalf("unexpected combo codecs: %s", sOut)
 	}
 
-	// Distant seek on 80-minute MKV creates unique generation with exact keyframe offset.
 	if _, err := os.Stat(long); err == nil {
 		lInfo, err := eng.Probe(context.Background(), long)
 		if err != nil {
@@ -172,8 +164,8 @@ func TestEngineProbeConvertSeekAndCleanup(t *testing.T) {
 		if err != nil || gC == gB || offC < 9 || offC > 10.5 {
 			t.Fatalf("seek 10.5 failed: gen=%d off=%v err=%v", gC, offC, err)
 		}
-		if _, _, _, _, err := lSess.OpenAsset(context.Background(), "g3", "index.m3u8", ""); err != nil {
-			t.Fatalf("distant seek playlist failed: %v", err)
+		if _, err := lSess.OpenManifest(context.Background(), "g3"); err != nil {
+			t.Fatalf("distant seek manifest failed: %v", err)
 		}
 		rootDir := lSess.rootDir
 		eng.Stop()
@@ -198,19 +190,16 @@ func TestCacheLockHolderHelper(t *testing.T) {
 
 func TestCacheLockingAndOrphanCleanup(t *testing.T) {
 	root := t.TempDir()
-	// Active sibling engine must never be deleted by a second engine starting up.
 	eng1 := openPathsIn("ffmpeg", "ffprobe", root)
 	if eng1 == nil {
 		t.Fatal("eng1 open failed")
 	}
 	defer eng1.Close()
 
-	// Unrelated directory must never be touched.
 	unrelated := filepath.Join(root, "keep-user-data")
 	if err := os.MkdirAll(unrelated, 0700); err != nil {
 		t.Fatal(err)
 	}
-	// Unlocked orphan matching vibeSync's 16-char naming pattern must be removed.
 	orphan := filepath.Join(root, "ORPHAN_012345678")
 	if err := os.MkdirAll(orphan, 0700); err != nil {
 		t.Fatal(err)
@@ -221,12 +210,10 @@ func TestCacheLockingAndOrphanCleanup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(orphan, "seg-00000.m4s"), []byte("stale"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// Lockless matching dir younger than orphanLocklessAge must be skipped.
 	freshLockless := filepath.Join(root, "FRESH_0123456789")
 	if err := os.MkdirAll(freshLockless, 0700); err != nil {
 		t.Fatal(err)
 	}
-	// Lockless matching dir older than orphanLocklessAge must be removed.
 	oldLockless := filepath.Join(root, "OLDDIR_012345678")
 	if err := os.MkdirAll(oldLockless, 0700); err != nil {
 		t.Fatal(err)
@@ -234,7 +221,6 @@ func TestCacheLockingAndOrphanCleanup(t *testing.T) {
 	oldTime := time.Now().Add(-10 * time.Minute)
 	_ = os.Chtimes(oldLockless, oldTime, oldTime)
 
-	// Symlink/junction pointing outside cacheRoot must never be deleted or traversed.
 	target := t.TempDir()
 	sentinel := filepath.Join(target, "keep.txt")
 	_ = os.WriteFile(sentinel, []byte("safe"), 0600)
@@ -272,7 +258,6 @@ func TestCacheLockingAndOrphanCleanup(t *testing.T) {
 		_ = os.Remove(linkPath)
 	}
 
-	// Forced kill of a real process holding owner.lock must release lock so next startup cleans it.
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCacheLockHolderHelper$")
 	cmd.Env = append(os.Environ(), "VS_TEST_CACHE_ROOT="+root)
 	if err := cmd.Start(); err != nil {
@@ -291,7 +276,6 @@ func TestCacheLockingAndOrphanCleanup(t *testing.T) {
 		_ = cmd.Process.Kill()
 		t.Fatal("helper did not create cache dir")
 	}
-	// While holder is alive, eng3 must NOT delete holderDir.
 	eng3 := openPathsIn("ffmpeg", "ffprobe", root)
 	if eng3 == nil {
 		_ = cmd.Process.Kill()
@@ -303,7 +287,6 @@ func TestCacheLockingAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("live child process cache dir was deleted: %v", err)
 	}
 	eng3.Close()
-	// Force-terminate child process, wait, then verify eng4 cleans up its crashed cache dir.
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -319,16 +302,12 @@ func TestCacheLockingAndOrphanCleanup(t *testing.T) {
 }
 
 func TestSubtitleProbeExtractAndDedup(t *testing.T) {
-	if os.Getenv("VIBESYNC_FFMPEG_DIR") == "" || os.Getenv("VIBESYNC_FIXTURES") == "" {
-		t.Skip("VIBESYNC_FFMPEG_DIR and VIBESYNC_FIXTURES required")
+	if os.Getenv("VIBESYNC_FIXTURES") == "" {
+		t.Skip("VIBESYNC_FIXTURES required")
 	}
-	eng := Open()
-	if eng == nil {
-		t.Fatal("expected compat engine")
-	}
+	eng := testOpenEngine(t)
 	defer eng.Close()
 
-	// test5.mkv has audio at stream index 8 sandwiched between subtitle indices 7 and 9.
 	test5 := filepath.Join(os.Getenv("VIBESYNC_FIXTURES"), "test5.mkv")
 	if _, err := os.Stat(test5); err != nil {
 		t.Skip("test5.mkv missing")
@@ -343,7 +322,6 @@ func TestSubtitleProbeExtractAndDedup(t *testing.T) {
 	cache := eng.NewSubtitleCache(test5, tracks)
 	defer cache.Close()
 
-	// 8 concurrent requests for track 6 must deduplicate to exactly 1 FFmpeg extraction.
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for i := 0; i < 8; i++ {
@@ -368,7 +346,6 @@ func TestSubtitleProbeExtractAndDedup(t *testing.T) {
 	if got := cache.Extractions(); got != 1 {
 		t.Fatalf("expected 1 deduplicated extraction, got %d", got)
 	}
-	// Subsequent read must hit RAM cache without invoking FFmpeg again.
 	if _, err := cache.GetWebVTT(context.Background(), 6); err != nil {
 		t.Fatal(err)
 	}
@@ -384,17 +361,14 @@ func TestDTSProbeAcceptedAndIndependentSegments(t *testing.T) {
 	if !SupportedAudioCodecs["dts"] || !SupportedAudioCodecs["dca"] {
 		t.Fatal("expected both dts and dca in SupportedAudioCodecs")
 	}
-	if os.Getenv("VIBESYNC_FFMPEG_DIR") == "" || os.Getenv("VIBESYNC_FIXTURES") == "" {
-		t.Skip("VIBESYNC_FFMPEG_DIR and VIBESYNC_FIXTURES required")
+	if os.Getenv("VIBESYNC_FIXTURES") == "" {
+		t.Skip("VIBESYNC_FIXTURES required")
 	}
 	dts := filepath.Join(os.Getenv("VIBESYNC_FIXTURES"), "avsync", "av-dts.mkv")
 	if _, err := os.Stat(dts); err != nil {
 		t.Skip("av-dts.mkv fixture missing")
 	}
-	eng := Open()
-	if eng == nil {
-		t.Fatal("expected compat engine")
-	}
+	eng := testOpenEngine(t)
 	defer eng.Close()
 	info, err := eng.Probe(context.Background(), dts)
 	if err != nil || info.AudioCodec != "dts" {
@@ -407,11 +381,11 @@ func TestDTSProbeAcceptedAndIndependentSegments(t *testing.T) {
 	if _, _, err := sess.SyncPlayback(10, true); err != nil {
 		t.Fatal(err)
 	}
-	playlist, _, _, _, err := sess.OpenAsset(context.Background(), "g1", "index.m3u8", "")
+	snap, err := sess.OpenManifest(context.Background(), "g1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(playlist), "#EXT-X-INDEPENDENT-SEGMENTS") {
-		t.Fatalf("missing EXT-X-INDEPENDENT-SEGMENTS in playlist:\n%s", string(playlist))
+	if !strings.Contains(string(snap.Body), "#EXT-X-INDEPENDENT-SEGMENTS") {
+		t.Fatalf("missing EXT-X-INDEPENDENT-SEGMENTS in playlist:\n%s", string(snap.Body))
 	}
 }

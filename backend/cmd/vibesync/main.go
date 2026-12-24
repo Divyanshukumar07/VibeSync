@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
 
 	"vibesync/internal/compat"
 	"vibesync/internal/discovery"
@@ -33,21 +38,43 @@ func main() {
 	}
 	links := server.Addresses(*port)
 	compatEngine := compat.Open()
-	defer compatEngine.Close()
 	rooms := &room.Store{Logger: logger, Compat: compatEngine}
 	handler := server.New(rooms, http.FileServer(http.Dir(*web)), links)
 	srv := server.HTTPServer(*port, handler)
 	listener, err := net.Listen("tcp4", srv.Addr)
 	if err != nil {
 		logger.Record(logs.ServiceError)
+		compatEngine.Close()
 		log.Fatal(err)
 	}
 	closeDiscovery, discoveryErr := discovery.Start(*port, rooms.MatchesCode)
-	defer closeDiscovery()
 	if discoveryErr != nil {
 		logger.Record(logs.ServiceError)
 		fmt.Println(discoveryErr)
 	}
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			closeDiscovery()
+			rooms.CloseForShutdown()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(ctx); err != nil {
+				_ = srv.Close()
+			}
+			compatEngine.Close()
+		})
+	}
+	defer shutdown()
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	go func() {
+		<-sigCtx.Done()
+		fmt.Println("\nClosing VibeSync — cleaning temporary movie files...")
+		shutdown()
+	}()
+
 	fmt.Printf("VibeSync host   http://localhost:%d\n", *port)
 	for _, link := range links {
 		fmt.Println("Guest address ", link)
@@ -55,6 +82,7 @@ func main() {
 	fmt.Println("Press Ctrl+C to stop and discard the room.")
 	if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 		logger.Record(logs.ServiceError)
+		shutdown()
 		log.Fatal(err)
 	}
 }

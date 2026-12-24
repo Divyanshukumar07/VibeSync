@@ -1,10 +1,14 @@
 package server
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"vibesync/internal/compat"
+	"vibesync/internal/room"
 )
 
 func (a api) mediaSession(w http.ResponseWriter, r *http.Request) {
@@ -79,38 +83,57 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 	if a.rooms.IsOwner(token) {
 		viewer = ""
 	}
-	data, f, size, ct, err := a.rooms.OpenCompatAsset(
-		r.Context(), token, r.PathValue("id"), r.PathValue("gen"), r.PathValue("asset"), viewer,
-	)
-	if err != nil {
-		switch err.Error() {
-		case "Session unavailable.":
-			http.Error(w, "Movie unavailable", 403)
-		case "Invalid compatibility media request.":
-			http.Error(w, "Invalid media request", 400)
-		default:
-			http.Error(w, "Segment unavailable", 404)
-		}
+	asset := r.PathValue("asset")
+	if !a.rooms.MediaAllowed(token) {
+		http.Error(w, "Movie unavailable", 403)
 		return
 	}
 	if !a.limits.acquire(endpoint(r.RemoteAddr)) {
-		if f != nil {
-			f.Close()
-		}
 		http.Error(w, "Too many streams", 429)
 		return
 	}
 	defer a.limits.release(endpoint(r.RemoteAddr))
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "no-store")
-	if data != nil {
+	if asset == "index.m3u8" {
+		snap, err := a.rooms.OpenCompatManifest(r.Context(), token, r.PathValue("id"), r.PathValue("gen"))
+		if err != nil {
+			writeCompatErr(w, err)
+			return
+		}
+		// Apply per-viewer URL rewriting in the delivery layer (keeps compat playlists viewer-agnostic for System A/B).
+		body := compat.RewritePlaylistViewer(snap.Body, viewer)
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-VibeSync-Generation", strconv.FormatUint(snap.Generation, 10))
+		w.Header().Set("X-VibeSync-Window-Start", fmt.Sprintf("%.3f", snap.WindowStart))
 		w.WriteHeader(200)
-		_, _ = (&movieWriter{w, r}).Write(data)
+		_, _ = (&movieWriter{w, r}).Write(body)
 		return
 	}
-	defer f.Close()
-	_ = size
-	http.ServeContent(&movieWriter{w, r}, r, r.PathValue("asset"), time.Time{}, f)
+	handle, err := a.rooms.AcquireCompatAsset(token, r.PathValue("id"), r.PathValue("gen"), asset)
+	if err != nil {
+		writeCompatErr(w, err)
+		return
+	}
+	defer handle.Close()
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(&movieWriter{w, r}, r, asset, time.Time{}, handle.File)
+}
+
+func writeCompatErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, room.ErrDenied):
+		http.Error(w, "Movie unavailable", 403)
+	case errors.Is(err, compat.ErrInvalid):
+		http.Error(w, "Invalid media request", 400)
+	case errors.Is(err, compat.ErrNotReady), errors.Is(err, compat.ErrLowDisk):
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, err.Error(), 503)
+	case errors.Is(err, compat.ErrSuperseded):
+		http.Error(w, err.Error(), 409)
+	default:
+		http.Error(w, "Segment unavailable", 404)
+	}
 }
 
 func (a api) movieSubtitle(w http.ResponseWriter, r *http.Request) {

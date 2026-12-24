@@ -1,5 +1,9 @@
-import { useState, type ReactNode } from 'react'
-import { desktop, post, type Member, type PlaybackCommand, type Session, type View } from './client'
+import { useEffect, useState, type ReactNode } from 'react'
+import { desktop, post, type CacheStats, type ClearCacheResult, type Member, type PlaybackCommand, type Session, type View } from './client'
+
+function formatMiB(bytes: number) {
+  return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MiB`
+}
 
 function SettingsPerson({ member, self, decide, busy, control }: {
   member: Member; self?: string; decide?: (action: string) => void; busy: boolean; control?: ReactNode
@@ -8,8 +12,7 @@ function SettingsPerson({ member, self, decide, busy, control }: {
     <span className="avatar" aria-hidden="true">{Array.from(member.name)[0]}</span>
     <div className="identity"><bdi>{member.name}</bdi>{self === member.id && ' (you)'}
       <small>{member.host ? 'Host' : '#' + member.id.slice(0, 6)} · {member.online ? 'Online' : 'Offline'}</small>
-      {member.device && <small>{member.device.connection} · {member.device.platform}{member.device.browser ? ` · ${member.device.browser} (reported)` : ''}
-        {member.device.verifiedLocal ? ' · Verified local app · Potential helper' : member.device.connection.startsWith('Windows app') ? ' · Potential helper candidate (unverified)' : ''}</small>}
+      {member.device && <small>{member.device.connection} · {member.device.platform}{member.device.browser ? ` · ${member.device.browser} (reported)` : ''}</small>}
     </div>
     {decide && <div className="actions">
       <button type="button" disabled={busy} onClick={() => decide('reject')}>Reject</button>
@@ -75,6 +78,36 @@ export function RoomSettingsPanel({
   cameraSettingsSlot?: ReactNode
 }) {
   const waiting = view.waiting ?? []
+  const [cacheStats, setCacheStats] = useState<CacheStats>()
+  const [cacheBusy, setCacheBusy] = useState(false)
+  const [cacheNote, setCacheNote] = useState('')
+  useEffect(() => {
+    if (!session.host) return
+    let active = true
+    void fetch('/api/cache').then(r => r.ok ? r.json() as Promise<CacheStats> : undefined)
+      .then(s => { if (active && s) setCacheStats(s) }).catch(() => {})
+    return () => { active = false }
+  }, [session.host])
+  async function updateCacheLimit(mib: number) {
+    setCacheBusy(true); setCacheNote(''); setError('')
+    try {
+      const next = await post<CacheStats>('cache/limit', { cacheLimitMiB: mib })
+      setCacheStats(next)
+      setCacheNote(`Limit saved (${mib} MiB).`)
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not update cache limit.') }
+    finally { setCacheBusy(false) }
+  }
+  async function clearUnusedCache() {
+    setCacheBusy(true); setCacheNote(''); setError('')
+    try {
+      const res = await post<ClearCacheResult>('cache/clear')
+      const next = await fetch('/api/cache').then(r => r.ok ? r.json() as Promise<CacheStats> : undefined).catch(() => undefined)
+      if (next) setCacheStats(next)
+      const reclaimed = formatMiB(res.reclaimedBytes)
+      setCacheNote(res.reclaimedBytes > 0 ? `Cleared ${reclaimed} of unused cache.` : 'No unused cache files to clear.')
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not clear cache.') }
+    finally { setCacheBusy(false) }
+  }
   return <section
     className="settings-panel"
     aria-label="Room settings"
@@ -164,6 +197,35 @@ export function RoomSettingsPanel({
           {cameraSettingsSlot}
         </> : <p className="settings-note">Voice and camera controls are planned for Milestones 3B and 3C.</p>}
       </section>
+
+      {session.host && <section className="settings-section" aria-label="Storage and cache">
+        <h3>Storage &amp; cache</h3>
+        <label className="member-control">Compatibility cache limit
+          <select aria-label="Compatibility cache limit" disabled={cacheBusy || disabled}
+            value={cacheStats?.cacheLimitMiB ?? 512}
+            onChange={e => void updateCacheLimit(Number(e.target.value))}>
+            <option value={256}>256 MiB — Low storage</option>
+            <option value={512}>512 MiB — Recommended</option>
+            <option value={1024}>1024 MiB — High bitrate</option>
+          </select>
+        </label>
+        <div className="log-location">
+          <small>Temporary movie cache (uses only what playback needs)</small>
+          <p>{cacheStats ? `${formatMiB(cacheStats.usedBytes)} used of ${cacheStats.cacheLimitMiB} MiB` : 'Loading cache usage…'}{cacheStats?.lowDisk ? ' · Low disk space' : ''}</p>
+          <small>Location</small>
+          <p>{cacheStats?.location || 'Cache unavailable'}</p>
+          <div className="actions">
+            <button type="button" disabled={cacheBusy || disabled} onClick={() => void clearUnusedCache()}>
+              {cacheBusy ? 'Working…' : 'Clear Unused Cache'}
+            </button>
+            {desktop && <button type="button" disabled={!cacheStats?.location || disabled}
+              onClick={() => void post('desktop/open-cache').catch(err => setError(err instanceof Error ? err.message : 'Could not open cache folder.'))}>
+              Open Folder
+            </button>}
+          </div>
+          {cacheNote && <small role="status">{cacheNote}</small>}
+        </div>
+      </section>}
 
       <section className="settings-section" aria-label="Logs and diagnostics">
         <h3>Logs &amp; diagnostics</h3>

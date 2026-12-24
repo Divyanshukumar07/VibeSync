@@ -144,15 +144,18 @@ func (sub *Subscription) applyPlayback(c PlaybackCommand, revision *uint64) erro
 		} else if c.Action == "skip" {
 			s.Record(logs.Skip)
 		}
-		if compatSess != nil && (c.Action == "seek" || c.Action == "skip") {
-			// Snapshots read ActiveStatus directly. A callback only wakes subscribers.
-			compatSess.QueueSeek(pos, next.Revision, func() {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				if s.movie != nil && s.movie.ID == movieID && s.movie.compat == compatSess {
-					s.notify()
-				}
-			})
+		if compatSess != nil {
+			compatSess.UpdatePlayback(pos, next.Playing, 0)
+			if c.Action == "seek" || c.Action == "skip" {
+				// Snapshots read ActiveWindow directly. A callback only wakes subscribers.
+				compatSess.QueueSeek(pos, next.Revision, func() {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					if s.movie != nil && s.movie.ID == movieID && s.movie.compat == compatSess {
+						s.notify()
+					}
+				})
+			}
 		}
 	case "playback-error":
 		s.Record(logs.PlaybackError)

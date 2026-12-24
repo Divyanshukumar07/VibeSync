@@ -35,6 +35,7 @@ type Desktop struct {
 	exitFullscreen    func()
 	openMovie         func(string) error
 	openLogs          func(string) error
+	openCache         func(string) error
 	slots             chan struct{}
 }
 
@@ -155,6 +156,19 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e = d.openLogs(c.Value); e != nil {
+			problem(w, 403, e.Error())
+			return
+		}
+		w.WriteHeader(204)
+		return
+	}
+	if route == "open-cache" && r.Method == "POST" {
+		c, e := r.Cookie("vs_owner")
+		if e != nil || d.openCache == nil {
+			problem(w, 403, "Host session required.")
+			return
+		}
+		if e = d.openCache(c.Value); e != nil {
 			problem(w, 403, e.Error())
 			return
 		}

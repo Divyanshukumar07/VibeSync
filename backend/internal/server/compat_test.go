@@ -244,3 +244,63 @@ func TestMediaRateLimitSharedIP(t *testing.T) {
 		t.Logf("flood_1220_reqs status429=%d health=%d", got429, hr.StatusCode)
 	})
 }
+
+func TestCacheConfigAndClearEndpointsOwnerOnly(t *testing.T) {
+	s := &room.Store{Compat: compat.Open()}
+	defer s.Compat.Close()
+	owner, _ := s.Create("Host", false)
+	defer s.Admin(owner, room.Command{Action: "end"})
+	srv := httptest.NewServer(New(s, http.NotFoundHandler(), nil))
+	defer srv.Close()
+
+	// Unauthenticated requests must be rejected with 403.
+	for _, tc := range []struct{ method, path, body string }{
+		{"GET", "/api/cache", ""},
+		{"POST", "/api/cache/limit", `{"cacheLimitMiB":256}`},
+		{"POST", "/api/cache/clear", `{}`},
+	} {
+		req, _ := http.NewRequest(tc.method, srv.URL+tc.path, strings.NewReader(tc.body))
+		if tc.method == "POST" {
+			req.Header.Set("Origin", srv.URL)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 403 {
+			t.Fatalf("%s %s unauth got %d, want 403", tc.method, tc.path, res.StatusCode)
+		}
+	}
+
+	// Owner can query, reject invalid limit, update valid limit, and clear unused cache.
+	cookie := &http.Cookie{Name: cookieName, Value: owner}
+	reqGet, _ := http.NewRequest("GET", srv.URL+"/api/cache", nil)
+	reqGet.AddCookie(cookie)
+	resGet, err := srv.Client().Do(reqGet)
+	if err != nil || resGet.StatusCode != 200 {
+		t.Fatalf("owner GET /api/cache failed: status=%v err=%v", resGet, err)
+	}
+	resGet.Body.Close()
+
+	reqBad, _ := http.NewRequest("POST", srv.URL+"/api/cache/limit", strings.NewReader(`{"cacheLimitMiB":123}`))
+	reqBad.AddCookie(cookie)
+	reqBad.Header.Set("Origin", srv.URL)
+	reqBad.Header.Set("Content-Type", "application/json")
+	resBad, err := srv.Client().Do(reqBad)
+	if err != nil || resBad.StatusCode != 400 {
+		t.Fatalf("invalid limit got %v err=%v, want 400", resBad, err)
+	}
+	resBad.Body.Close()
+
+	reqClr, _ := http.NewRequest("POST", srv.URL+"/api/cache/clear", strings.NewReader(`{}`))
+	reqClr.AddCookie(cookie)
+	reqClr.Header.Set("Origin", srv.URL)
+	reqClr.Header.Set("Content-Type", "application/json")
+	resClr, err := srv.Client().Do(reqClr)
+	if err != nil || resClr.StatusCode != 200 {
+		t.Fatalf("owner clear failed: status=%v err=%v", resClr, err)
+	}
+	resClr.Body.Close()
+}

@@ -158,6 +158,7 @@ type SubtitleCache struct {
 	closed      bool
 	entries     map[int]*subCacheEntry
 	extractions int // observable in tests to verify single-flight dedup
+	wg          sync.WaitGroup
 }
 
 func (e *Engine) NewSubtitleCache(sourcePath string, tracks []SubtitleTrack) *SubtitleCache {
@@ -224,9 +225,11 @@ func (c *SubtitleCache) GetWebVTT(ctx context.Context, idx int) ([]byte, error) 
 	entry := &subCacheEntry{done: make(chan struct{})}
 	c.entries[idx] = entry
 	c.extractions++
+	c.wg.Add(1)
 	c.mu.Unlock()
 
 	data, err := c.extract(track)
+	c.wg.Done()
 	c.mu.Lock()
 	entry.data = data
 	entry.err = err
@@ -295,4 +298,13 @@ func (c *SubtitleCache) Close() {
 	c.closed = true
 	c.entries = nil
 	c.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+	}
 }

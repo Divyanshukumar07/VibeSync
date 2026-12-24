@@ -47,6 +47,38 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 		}
 		respond(w, 200, map[string]string{"path": a.rooms.Logger.Path()})
 	})
+	mux.HandleFunc("GET /api/cache", func(w http.ResponseWriter, r *http.Request) {
+		if !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		respond(w, 200, a.rooms.Compat.Stats())
+	})
+	mux.HandleFunc("POST /api/cache/limit", func(w http.ResponseWriter, r *http.Request) {
+		if !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		var body struct {
+			CacheLimitMiB int `json:"cacheLimitMiB"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		stats, err := a.rooms.Compat.SetCacheLimitMiB(body.CacheLimitMiB)
+		if err != nil {
+			fail(w, 400, err)
+			return
+		}
+		respond(w, 200, stats)
+	})
+	mux.HandleFunc("POST /api/cache/clear", func(w http.ResponseWriter, r *http.Request) {
+		if !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		respond(w, 200, a.rooms.Compat.ClearUnusedCache())
+	})
 	mux.HandleFunc("POST /api/join", a.join)
 	mux.HandleFunc("POST /api/leave", a.leave)
 	mux.HandleFunc("GET /api/live", a.live)

@@ -234,15 +234,21 @@ func (s *Store) Admin(token string, c Command) error {
 		if s.movie == nil || c.ID != s.movie.ID {
 			return ErrAction
 		}
-		if s.movie.compat != nil {
-			s.movie.compat.Close()
-		}
-		if s.movie.subs != nil {
-			s.movie.subs.Close()
-		}
-		s.movie.file.Close()
+		old := s.movie
 		s.movie = nil
 		s.playback = Playback{Revision: s.playback.Revision + 1}
+		s.notify()
+		// Close FFmpeg & caches outside s.mu so chat/voice/snapshots never stall.
+		s.mu.Unlock()
+		if old.compat != nil {
+			old.compat.Close()
+		}
+		if old.subs != nil {
+			old.subs.Close()
+		}
+		old.file.Close()
+		s.mu.Lock()
+		return nil
 	case "end":
 		s.Record(logs.RoomEnded)
 		s.events = nil
@@ -254,16 +260,8 @@ func (s *Store) Admin(token string, c Command) error {
 		s.subs = nil
 		s.playback = Playback{}
 		s.controlEveryone = false
-		if s.movie != nil {
-			if s.movie.compat != nil {
-				s.movie.compat.Close()
-			}
-			if s.movie.subs != nil {
-				s.movie.subs.Close()
-			}
-			s.movie.file.Close()
-			s.movie = nil
-		}
+		old := s.movie
+		s.movie = nil
 		for _, p := range s.people {
 			if p.expiry != nil {
 				p.expiry.Stop()
@@ -271,6 +269,20 @@ func (s *Store) Admin(token string, c Command) error {
 			p.status = "ended"
 		}
 		s.code, s.people, s.approval = "", nil, false
+		s.notify()
+		// Close FFmpeg & caches outside s.mu so departing guests receive room-ended immediately.
+		s.mu.Unlock()
+		if old != nil {
+			if old.compat != nil {
+				old.compat.Close()
+			}
+			if old.subs != nil {
+				old.subs.Close()
+			}
+			old.file.Close()
+		}
+		s.mu.Lock()
+		return nil
 	case "policy":
 		if c.Approval == nil {
 			return ErrAction
@@ -297,6 +309,46 @@ func (s *Store) Admin(token string, c Command) error {
 	}
 	s.notify()
 	return nil
+}
+
+// CloseForShutdown ends the active room and notifies guests immediately before
+// releasing FFmpeg/movie handles outside the room lock.
+func (s *Store) CloseForShutdown() {
+	s.mu.Lock()
+	if s.code == "" && s.movie == nil && len(s.people) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.Record(logs.RoomEnded)
+	s.events = nil
+	s.eventID = 0
+	s.chat = nil
+	s.chatID = 0
+	s.chatDisabled = false
+	s.micDisabled = false
+	s.subs = nil
+	s.playback = Playback{}
+	s.controlEveryone = false
+	old := s.movie
+	s.movie = nil
+	for _, p := range s.people {
+		if p.expiry != nil {
+			p.expiry.Stop()
+		}
+		p.status = "ended"
+	}
+	s.code, s.people, s.approval = "", nil, false
+	s.notify()
+	s.mu.Unlock()
+	if old != nil {
+		if old.compat != nil {
+			old.compat.Close()
+		}
+		if old.subs != nil {
+			old.subs.Close()
+		}
+		old.file.Close()
+	}
 }
 
 func (s *Store) Leave(token string) error {
@@ -441,7 +493,9 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 		m := s.movie.Movie
 		if s.movie.compat != nil && m.Compat != nil {
 			cp := *m.Compat
-			cp.Generation, cp.Offset = s.movie.compat.ActiveStatus()
+			genID, off, ws, we, st := s.movie.compat.ActiveWindow()
+			cp.Generation, cp.Offset = genID, off
+			cp.WindowStart, cp.WindowEnd, cp.State = ws, we, string(st)
 			m.Compat = &cp
 		}
 		v.Movie = &m

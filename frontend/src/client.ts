@@ -26,6 +26,29 @@ export type MovieCompat = {
   duration?: number
   generation?: number
   offset?: number
+  windowStart?: number
+  windowEnd?: number
+  state?: string
+}
+
+export type CacheStats = {
+  usedBytes: number
+  configuredLimitBytes: number
+  effectiveLimitBytes: number
+  cacheLimitMiB: number
+  location: string
+  lowDisk?: boolean
+  activeMovie: boolean
+  workerState?: string
+  turnovers?: number
+}
+
+export type ClearCacheResult = {
+  reclaimedBytes: number
+  remainingUsedBytes: number
+  skippedLockedCount: number
+  activePreservedBytes: number
+  durationMs: number
 }
 
 export type SubtitleTrack = {

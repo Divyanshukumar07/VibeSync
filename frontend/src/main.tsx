@@ -229,7 +229,9 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
     <small>Reserved for participant facecams (Milestone 3C).</small>
   </section>
 
-  const movieReady = connected && view.movie && view.playback
+  // Keep MoviePlayer mounted during brief WS blips so buffer, volume, subtitles,
+  // and fullscreen survive reconnects; unmount immediately on closure/leave/auth loss.
+  const movieReady = Boolean(view.movie && view.playback)
   return <main className="room room-compact">
     <div className="room-bar">
       <div className="room-bar-left">
@@ -248,6 +250,7 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
       <div className="room-bar-right">{leave}</div>
     </div>
     {feedback}
+    {!connected && movieReady && <p className="voice-banner" role="status">Reconnecting to room… Playback state will sync automatically.</p>}
     <VoiceAudioElements state={voiceState} />
     <div className="watch-shell">
       {voiceState.autoplayBlocked && <div className="voice-banner" role="status"><span>Voice playback paused</span><button type="button" className="primary" onClick={voiceState.enableAutoplayAudio}>Enable Audio</button></div>}
@@ -298,6 +301,17 @@ function App() {
   const [session, enter] = useState<Session | undefined>(restoreGuest)
   const [loading, setLoading] = useState(local && !initialCode && !session)
   const [failed, setFailed] = useState(false)
+  const [closing, setClosing] = useState(false)
+  useEffect(() => {
+    let timer = 0
+    const onClosing = () => {
+      window.clearTimeout(timer)
+      // Show only if cleanup takes noticeable time; never delay exit artificially.
+      timer = window.setTimeout(() => setClosing(true), 300)
+    }
+    window.addEventListener('vibesync-closing', onClosing)
+    return () => { window.removeEventListener('vibesync-closing', onClosing); window.clearTimeout(timer) }
+  }, [])
   useEffect(() => {
     if (!loading) return
     post<{active: boolean; addresses?: string[]}>('host').then(data => {
@@ -310,7 +324,8 @@ function App() {
       <div className="actions"><div className="lan"><i />Local network</div>
         <button className="fullscreen" onClick={() => void toggleFullscreen().catch(() => {})}>Fullscreen</button>
       </div></header>
-    {loading ? <main>Opening VibeSync…</main> : failed ?
+    {closing ? <main className="panel notice" role="status"><h2>Closing VibeSync</h2><p>Cleaning temporary movie files…</p></main> :
+      loading ? <main>Opening VibeSync…</main> : failed ?
       <main className="panel notice">Cannot reach the server. <button onClick={() => location.reload()}>Retry</button></main> :
       session ? <Room session={session} exit={() => {
         clearGuest()

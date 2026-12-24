@@ -3,6 +3,7 @@
 package compat
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -10,6 +11,36 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func diskFreeBytes(dir string) (uint64, bool) {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return 0, false
+	}
+	var freeAvail, total, totalFree uint64
+	if err := windows.GetDiskFreeSpaceEx(p, &freeAvail, &total, &totalFree); err != nil {
+		return 0, false
+	}
+	return freeAvail, true
+}
+
+func isTransientLockErr(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+func isDiskFullErr(err error) bool {
+	return errors.Is(err, windows.ERROR_DISK_FULL) ||
+		errors.Is(err, windows.ERROR_HANDLE_DISK_FULL)
+}
+
+func (j *jobGuard) terminate() {
+	if j == nil || j.handle == 0 {
+		return
+	}
+	_ = windows.TerminateJobObject(j.handle, 1)
+}
 
 func isReparsePoint(path string) bool {
 	p, err := windows.UTF16PtrFromString(path)

@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { chooseHlsEngine, compatPlaylistUrl, shouldUseCompat, toLocalTime, toSourceTime } from './compat.ts'
+import { chooseHlsEngine, compatPlaylistUrl, PROGRAM_DATE_EPOCH_MS, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from './compat.ts'
+
+test('sourceBaseFromFragment derives source origin and falls back cleanly without PDT', () => {
+  assert.equal(sourceBaseFromFragment(8, PROGRAM_DATE_EPOCH_MS + 8000, 99), 0)
+  assert.equal(sourceBaseFromFragment(0, PROGRAM_DATE_EPOCH_MS + 25968, 0), 25.968)
+  assert.equal(sourceBaseFromFragment(2, '2020-01-01T00:05:02.000Z', 10), 300)
+  assert.equal(sourceBaseFromFragment(0, null, 300.005), 300.005)
+  assert.equal(sourceBaseFromFragment(undefined, PROGRAM_DATE_EPOCH_MS + 5000, 120), 120)
+  assert.equal(sourceBaseFromFragment(0, 'invalid-date', 42), 42)
+})
 
 test('chooseHlsEngine prefers hls.js over maybe native HLS and falls back cleanly', () => {
   assert.equal(chooseHlsEngine(true, true), 'hls.js')

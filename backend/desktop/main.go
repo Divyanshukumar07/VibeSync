@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -67,7 +69,6 @@ func main() {
 	}
 	defer cleanupProfile()
 	compatEngine := compat.Open()
-	defer compatEngine.Close()
 	rooms := &room.Store{Logger: logger, Compat: compatEngine}
 	desktop := newDesktop()
 	web, _ := fs.Sub(assets, "web")
@@ -82,18 +83,36 @@ func main() {
 	if discoveryErr != nil {
 		logger.Record(logs.ServiceError)
 	}
-	defer closeDiscovery()
-	defer srv.Close()
+	var window *application.WebviewWindow
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			// Signal UI so it renders the closing notice only if cleanup takes >300ms.
+			if window != nil {
+				window.ExecJS("window.dispatchEvent(new Event('vibesync-closing'))")
+			}
+			closeDiscovery()
+			rooms.CloseForShutdown()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(ctx); err != nil {
+				_ = srv.Close()
+			}
+			compatEngine.Close()
+		})
+	}
+	defer shutdown()
+
 	options := application.WindowsOptions{WebviewUserDataPath: filepath.Clean(profile)}
 	if *debug != 0 {
 		options.AdditionalBrowserArgs = []string{fmt.Sprintf("--remote-debugging-port=%d", *debug), "--remote-debugging-address=127.0.0.1"}
 	}
 	app := application.New(application.Options{
 		Name: "VibeSync", Description: "Local rooms with your people", Windows: options,
-		OnShutdown:   func() { compatEngine.Close(); closeDiscovery(); srv.Close() },
+		OnShutdown:   shutdown,
 		PostShutdown: cleanupProfile,
 	})
-	window := app.Window.NewWithOptions(application.WebviewWindowOptions{
+	window = app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title: "VibeSync", URL: origin + "/desktop/start/" + desktop.bootstrap,
 		Width: 1180, Height: 820, MinWidth: 400, MinHeight: 560,
 		BackgroundColour: application.NewRGB(12, 16, 16),
@@ -150,6 +169,20 @@ func main() {
 		if err := app.Browser.OpenFile(logger.Path()); err != nil {
 			logger.Record(logs.ServiceError)
 			return fmt.Errorf("Could not open the log file.")
+		}
+		return nil
+	}
+	desktop.openCache = func(owner string) error {
+		if !rooms.IsOwner(owner) {
+			return room.ErrDenied
+		}
+		loc := compatEngine.Stats().Location
+		if loc == "" {
+			return fmt.Errorf("Cache location unavailable.")
+		}
+		if err := app.Browser.OpenFile(loc); err != nil {
+			logger.Record(logs.ServiceError)
+			return fmt.Errorf("Could not open the cache folder.")
 		}
 		return nil
 	}

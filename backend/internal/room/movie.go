@@ -12,11 +12,14 @@ import (
 )
 
 type MovieCompat struct {
-	Available  bool    `json:"available"`
-	AudioCodec string  `json:"audioCodec,omitempty"`
-	Duration   float64 `json:"duration,omitempty"`
-	Generation uint64  `json:"generation,omitempty"`
-	Offset     float64 `json:"offset,omitempty"`
+	Available   bool    `json:"available"`
+	AudioCodec  string  `json:"audioCodec,omitempty"`
+	Duration    float64 `json:"duration,omitempty"`
+	Generation  uint64  `json:"generation,omitempty"`
+	Offset      float64 `json:"offset,omitempty"`
+	WindowStart float64 `json:"windowStart,omitempty"`
+	WindowEnd   float64 `json:"windowEnd,omitempty"`
+	State       string  `json:"state,omitempty"`
 }
 
 type Movie struct {
@@ -129,17 +132,28 @@ func (s *Store) SelectMovie(owner, path string) error {
 	return nil
 }
 
-// OpenCompatAsset authorizes and opens a converted HLS playlist or segment for the active movie.
-// Unauthorized requests are rejected before touching the conversion session.
-func (s *Store) OpenCompatAsset(ctx context.Context, token, id, gen, asset, viewer string) ([]byte, *os.File, int64, string, error) {
+// OpenCompatManifest authorizes and returns a viewer-agnostic sliding HLS playlist snapshot.
+func (s *Store) OpenCompatManifest(ctx context.Context, token, id, gen string) (compat.ManifestSnapshot, error) {
 	s.mu.Lock()
 	if !s.mediaAllowed(token) || s.movie == nil || s.movie.ID != id || s.movie.compat == nil {
 		s.mu.Unlock()
-		return nil, nil, 0, "", ErrDenied
+		return compat.ManifestSnapshot{}, ErrDenied
 	}
 	sess := s.movie.compat
 	s.mu.Unlock()
-	return sess.OpenAsset(ctx, gen, asset, viewer)
+	return sess.OpenManifest(ctx, gen)
+}
+
+// AcquireCompatAsset authorizes and pins an immutable segment or init file handle.
+func (s *Store) AcquireCompatAsset(token, id, gen, asset string) (*compat.SegmentHandle, error) {
+	s.mu.Lock()
+	if !s.mediaAllowed(token) || s.movie == nil || s.movie.ID != id || s.movie.compat == nil {
+		s.mu.Unlock()
+		return nil, ErrDenied
+	}
+	sess := s.movie.compat
+	s.mu.Unlock()
+	return sess.AcquireAsset(gen, asset)
 }
 
 // OpenSubtitle authorizes and returns extracted WebVTT bytes for an embedded text

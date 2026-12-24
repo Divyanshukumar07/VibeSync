@@ -1,10 +1,34 @@
 // Pure helpers and lazy loader for host-side audio compatibility playback (fMP4/HLS).
 import type { MovieCompat } from './client'
 
+export const PROGRAM_DATE_EPOCH_MS = Date.UTC(2020, 0, 1, 0, 0, 0)
+
 export function compatPlaylistUrl(movieId: string, gen: number, viewer?: string, remoteDesktop = false): string {
   const prefix = remoteDesktop ? '/api/desktop/movie/' : '/api/movie/'
   const base = `${prefix}${movieId}/compat/g${gen}/index.m3u8`
   return viewer ? `${base}?viewer=${encodeURIComponent(viewer)}` : base
+}
+
+/**
+ * Derive authoritative source-time origin for the active player timeline.
+ * Combines explicit server-advertised offset/windowStart with optional HLS
+ * EXT-X-PROGRAM-DATE-TIME so neither early nor late joiners drift after evictions,
+ * and PDT is never the sole source of truth.
+ */
+export function sourceBaseFromFragment(
+  fragStart: number | undefined,
+  programDateTime: number | string | null | undefined,
+  fallbackOffset: number,
+): number {
+  const safeFallback = Number.isFinite(fallbackOffset) && fallbackOffset > 0 ? fallbackOffset : 0
+  if (fragStart === undefined || !Number.isFinite(fragStart) || programDateTime == null) {
+    return safeFallback
+  }
+  const pdtMs = typeof programDateTime === 'number' ? programDateTime : Date.parse(programDateTime)
+  if (!Number.isFinite(pdtMs)) return safeFallback
+  const sourceStart = (pdtMs - PROGRAM_DATE_EPOCH_MS) / 1000
+  if (!Number.isFinite(sourceStart) || sourceStart < 0) return safeFallback
+  return Math.max(0, sourceStart - fragStart)
 }
 
 /** Map local HLS player timestamp back to authoritative source movie seconds. */
