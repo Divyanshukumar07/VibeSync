@@ -160,7 +160,7 @@ func (s *Store) AcquireCompatAsset(token, id, gen, asset string) (*compat.Segmen
 // subtitle track of the active movie without exposing source paths or tokens.
 func (s *Store) OpenSubtitle(ctx context.Context, token, id string, idx int) ([]byte, error) {
 	s.mu.Lock()
-	if !s.mediaAllowed(token) || s.movie == nil || s.movie.ID != id || s.movie.subs == nil {
+	if !s.mediaAllowed(token) || s.movie == nil || s.movie.ID != id || s.movie.subs == nil || !s.effectiveMediaMode().AllowSubtitles() {
 		s.mu.Unlock()
 		return nil, ErrDenied
 	}

@@ -89,6 +89,7 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		To        string          `json:"to,omitempty"`
 		Kind      string          `json:"kind,omitempty"`
 		Role      string          `json:"role,omitempty"`
+		Mode      string          `json:"mode,omitempty"`
 		Data      json.RawMessage `json:"data,omitempty"`
 	}
 	acks := make(chan acknowledgment, 16)
@@ -158,6 +159,11 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				_ = a.limits.allow(ip, "voice-perm", 120, time.Now()) && sub.ApplyVoicePermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
+			case "media-mode":
+				if !sub.IsHost() {
+					continue
+				}
+				_ = a.limits.allow(ip, "media-perm", 120, time.Now()) && sub.ApplyMediaPermissions(room.MediaPermissions(cmd.Mode)) == nil
 			case "voice-state":
 				ack := voiceAcknowledgment{ID: cmd.RequestID}
 				if cmd.Active == nil {
@@ -198,7 +204,7 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 				if (cmd.Action == "control-all" || cmd.Action == "control-member") && !sub.IsHost() {
 					continue
 				}
-				if cmd.Action == "playback-error" && (cmd.Text != "" || cmd.Active != nil || cmd.To != "" || cmd.Kind != "" || cmd.Role != "" || len(cmd.Data) != 0) {
+				if cmd.Action == "playback-error" && (cmd.Text != "" || cmd.Active != nil || cmd.To != "" || cmd.Kind != "" || cmd.Role != "" || cmd.Mode != "" || len(cmd.Data) != 0) {
 					continue
 				}
 				command := room.PlaybackCommand{

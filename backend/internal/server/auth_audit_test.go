@@ -795,6 +795,138 @@ func TestEqualSecretConstantTime(t *testing.T) {
 	}
 }
 
+// Host toggles media-mode via HTTP and WS; unauthorized actors are denied and host quota stays intact.
+func TestMediaPermissionsHTTPAndWS(t *testing.T) {
+	s := &room.Store{}
+		owner, _ := s.Create("Owner", false)
+		srv := httptest.NewServer(New(s, http.NotFoundHandler(), nil))
+		defer srv.Close()
+
+		dial := func(hello map[string]any, cookies string) *websocket.Conn {
+			t.Helper()
+			h := http.Header{"Origin": {srv.URL}}
+			if cookies != "" {
+				h.Set("Cookie", cookies)
+			}
+			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/live", h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { c.Close() })
+			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if err := c.WriteJSON(hello); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}
+		hc := dial(map[string]any{"host": true}, cookieName+"="+owner)
+		var hv room.View
+		if err := hc.ReadJSON(&hv); err != nil || hv.MediaPermissions != room.MediaSubtitlesOnly {
+			t.Fatalf("expected subtitles-only default, got err=%v mode=%q", err, hv.MediaPermissions)
+		}
+		gTok, _ := s.Join(hv.Code, "Guest")
+		gc := dial(map[string]any{"token": gTok}, "")
+		var gv room.View
+		if err := gc.ReadJSON(&gv); err != nil || gv.MediaPermissions != room.MediaSubtitlesOnly {
+			t.Fatalf("guest initial mode mismatch: err=%v mode=%q", err, gv.MediaPermissions)
+		}
+		// Guest HTTP + WS attempts MUST fail without starving host quota.
+		req, _ := http.NewRequest("POST", srv.URL+"/api/admin", strings.NewReader(`{"action":"media-mode","mode":"disable-both"}`))
+		req.Header.Set("Origin", srv.URL)
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: gTok})
+		res, err := srv.Client().Do(req)
+		if err != nil || res.StatusCode != 403 {
+			t.Fatalf("guest HTTP media-mode expected 403, got %v %v", err, res)
+		}
+		res.Body.Close()
+		for i := 0; i < 130; i++ {
+			_ = gc.WriteJSON(map[string]any{"action": "media-mode", "mode": "disable-both"})
+		}
+		// Host WS change succeeds immediately despite guest spam.
+		if err := hc.WriteJSON(map[string]any{"action": "media-mode", "mode": "audio-only"}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		gotAudio := false
+		for time.Now().Before(deadline) {
+			var v room.View
+			if err := gc.ReadJSON(&v); err != nil {
+				break
+			}
+			if v.MediaPermissions == room.MediaAudioOnly {
+				gotAudio = true
+				break
+			}
+		}
+		if !gotAudio {
+			t.Fatal("host media-mode update did not reach guest or was starved")
+		}
+		// Reconnect preserves audio-only.
+		gc.Close()
+		gc2 := dial(map[string]any{"token": gTok}, "")
+		var gv2 room.View
+		if err := gc2.ReadJSON(&gv2); err != nil || gv2.MediaPermissions != room.MediaAudioOnly {
+			t.Fatalf("reconnect lost mediaPermissions: err=%v mode=%q", err, gv2.MediaPermissions)
+		}
+		// Invalid HTTP enum rejected with 400.
+		badReq, _ := http.NewRequest("POST", srv.URL+"/api/admin", strings.NewReader(`{"action":"media-mode","mode":"bogus"}`))
+		badReq.Header.Set("Origin", srv.URL)
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.AddCookie(&http.Cookie{Name: cookieName, Value: owner})
+		badRes, err := srv.Client().Do(badReq)
+		if err != nil || badRes.StatusCode != 400 {
+			t.Fatalf("invalid media-mode expected 400, got %v %v", err, badRes)
+		}
+		badRes.Body.Close()
+		// Real embedded subtitle server-side enforcement test when FFmpeg + fixture exist.
+		eng := compat.Open()
+		fixtures := os.Getenv("VIBESYNC_FIXTURES")
+		if eng != nil && fixtures != "" {
+			defer eng.Close()
+			mkvSub := filepath.Join(fixtures, "eac3-long-sub.mkv")
+			if _, err := os.Stat(mkvSub); err == nil {
+				s2 := &room.Store{Compat: eng}
+				o2, _ := s2.Create("Owner", false)
+				h2, _ := s2.Subscribe(o2, true)
+				defer h2.Close()
+				if err := s2.SelectMovie(o2, mkvSub); err != nil {
+					t.Fatal(err)
+				}
+				hv2, _ := h2.Snapshot()
+				gt2, _ := s2.Join(hv2.Code, "SubGuest")
+				gs2, _ := s2.Subscribe(gt2, false)
+				defer gs2.Close()
+				srv2 := httptest.NewServer(New(s2, http.NotFoundHandler(), nil))
+				defer srv2.Close()
+				fetchSub := func() int {
+					r, _ := http.NewRequest("GET", srv2.URL+"/api/movie/"+hv2.Movie.ID+"/subtitle/0.vtt", nil)
+					r.Header.Set("Authorization", "Bearer "+gt2)
+					resp, e := srv2.Client().Do(r)
+					if e != nil {
+						t.Fatal(e)
+					}
+					resp.Body.Close()
+					return resp.StatusCode
+				}
+				if st := fetchSub(); st != 200 {
+					t.Fatalf("subtitles-only default expected 200 subtitle, got %d", st)
+				}
+				for _, mode := range []room.MediaPermissions{room.MediaDisableBoth, room.MediaAudioOnly} {
+					_ = h2.ApplyMediaPermissions(mode)
+					if st := fetchSub(); st != 403 {
+						t.Fatalf("mode %s expected 403 subtitle, got %d", mode, st)
+					}
+				}
+				_ = h2.ApplyMediaPermissions(room.MediaEnableBoth)
+				if st := fetchSub(); st != 200 {
+					t.Fatalf("enable-both expected 200 subtitle, got %d", st)
+				}
+				s2.CloseForShutdown()
+			}
+		}
+}
+
 func TestCompatSegmentAndDirectRangeMidStreamRevocation(t *testing.T) {
 	// L-4 controlled measurement: compare mid-transfer revocation on direct Range vs compat HLS segment.
 	fixtures := os.Getenv("VIBESYNC_FIXTURES")

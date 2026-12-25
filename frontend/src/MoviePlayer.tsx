@@ -21,12 +21,14 @@ import {
   type VideoZoomState,
 } from './zoom'
 import { activeSubtitleLines, MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
+import { DEFAULT_MEDIA_PERMISSIONS, resolveSubtitleDisplay, type MediaPermissions } from './mediaPermissions'
 import { MovieActions, type MovieActionsProps } from './MovieActions'
 import './movie.css'
 
-export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, indicatorPrefs, onIndicatorPrefsChange, cameraOverlay, dockMediaSlot, management }: {
+export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, indicatorPrefs, onIndicatorPrefsChange, cameraOverlay, dockMediaSlot, management, mediaPermissions = DEFAULT_MEDIA_PERMISSIONS }: {
   atomicToggle?: boolean
   management?: MovieActionsProps
+  mediaPermissions?: MediaPermissions
   movie: NonNullable<View['movie']>; session: Session; playback: Playback; allowed: boolean;
   clockOffset: number; send: (command: PlaybackCommand) => boolean
   seekAck?: SeekAck
@@ -85,6 +87,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   const [localSub, setLocalSub] = useState<{ name: string; cues: SubtitleCue[] } | null>(null)
   const [subError, setSubError] = useState('')
   const subInputRef = useRef<HTMLInputElement>(null)
+  const { allowed: subtitlesAllowed, effectiveSelection: effectiveSubSelection } = resolveSubtitleDisplay(subSelection, mediaPermissions)
   const audioStart = useRef<number | null>(null)
   const timer = useRef<number>(0)
   const [src, source] = useState('')
@@ -721,9 +724,20 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
       tracks.removeEventListener('removetrack', refresh)
     }
   }, [info?.subtitles])
+  // Keep native text tracks suspended while host policy disables subtitles,
+  // and restore the viewer's saved preference when re-enabled.
+  useEffect(() => {
+    const tracks = video.current?.textTracks
+    if (!tracks) return
+    const list = Array.from(tracks).filter(t => t.kind === 'subtitles' || t.kind === 'captions')
+    list.forEach((t, i) => {
+      t.mode = subtitlesAllowed && subSelection === `native:${i}` ? 'showing' : 'disabled'
+    })
+    if (!subtitlesAllowed) setSubError('')
+  }, [subtitlesAllowed, subSelection, captions.length])
   // Load selected embedded server-extracted subtitle track on demand per viewer.
   useEffect(() => {
-    if (!subSelection.startsWith('emb:')) return
+    if (!subtitlesAllowed || !subSelection.startsWith('emb:')) return
     const idx = Number(subSelection.slice(4))
     if (!Number.isInteger(idx) || embSubCues[idx]) return
     const remoteDesktop = !session.host && !!session.remote
@@ -733,7 +747,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     const url = subtitleTrackUrl(movie.id, idx, !session.host && !session.remote ? viewerId : undefined, remoteDesktop)
     fetch(url)
       .then(async res => {
-        if (!res.ok) throw new Error(res.status === 413 ? 'Subtitle track is too large.' : 'Subtitle track unavailable.')
+        if (!res.ok) throw new Error(res.status === 413 ? 'Subtitle track is too large.' : res.status === 403 ? 'Subtitles are disabled by the host.' : 'Subtitle track unavailable.')
         return res.text()
       })
       .then(text => {
@@ -749,7 +763,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         if (active) setSubError(err instanceof Error ? err.message : 'Subtitle track unavailable.')
       })
     return () => { active = false }
-  }, [subSelection, embSubCues, movie.id, session, viewerId])
+  }, [subtitlesAllowed, subSelection, embSubCues, movie.id, session, viewerId])
   // Some players skip an unsupported audio track without reporting a media error.
   // Only warn when the engine exposes evidence. Silence alone isn't a decode failure.
   function updateTime(v: HTMLVideoElement & { webkitAudioDecodedByteCount?: number; audioTracks?: { length: number } }) {
@@ -774,12 +788,12 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
       ? `No audio decoded on this device. ${info?.audio} may be unsupported. ${recommendation[route]}`
       : ''
   const embeddedSubs = movie.subtitles ?? []
-  const activeCues = subSelection === 'local'
+  const activeCues = effectiveSubSelection === 'local'
     ? (localSub?.cues ?? [])
-    : subSelection.startsWith('emb:')
-      ? (embSubCues[Number(subSelection.slice(4))] ?? [])
+    : effectiveSubSelection.startsWith('emb:')
+      ? (embSubCues[Number(effectiveSubSelection.slice(4))] ?? [])
       : []
-  const activeLines = activeSubtitleLines(activeCues, preview ?? time)
+  const activeLines = subtitlesAllowed ? activeSubtitleLines(activeCues, preview ?? time) : []
   const displayedStatus = error
     ? 'Playback unavailable'
     : compatWarningActive && (status === 'Ready' || status === 'Checking compatibility…')
@@ -795,7 +809,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     objectFit: (zoom.fitMode === 'fill' ? 'cover' : 'contain') as 'cover' | 'contain',
     transform: videoTransform || undefined,
   }
-  const noSubsDetected = Boolean(info?.subtitles && !captions.length && !embeddedSubs.length && !localSub && displayDuration > 0)
+  const noSubsDetected = Boolean(subtitlesAllowed && info?.subtitles && !captions.length && !embeddedSubs.length && !localSub && displayDuration > 0)
   return <section className="movie" aria-label="Movie player">
     <div className="movie-meta-line">
       <strong title={movie.name}>{movie.name}</strong>
@@ -1009,11 +1023,11 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
           </div>}
           <div className="dock-secondary">
             {!error && <>
-              <input ref={subInputRef} type="file" accept=".srt,.vtt,text/vtt" hidden aria-label="External subtitle file"
+              <input ref={subInputRef} type="file" accept=".srt,.vtt,text/vtt" hidden disabled={!subtitlesAllowed} aria-label="External subtitle file"
                 onChange={e => {
                   const file = e.target.files?.[0]
                   e.target.value = ''
-                  if (!file) return
+                  if (!file || !subtitlesAllowed) return
                   if (file.size > MAX_EXTERNAL_SUBTITLE_BYTES) {
                     setSubError('Subtitle file must be 4 MB or smaller.')
                     return
@@ -1030,8 +1044,11 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
                     setSubSelection('local')
                   }).catch(() => setSubError('Could not read the selected subtitle file.'))
                 }} />
-              <select className="dock-subs" aria-label="Movie subtitles" value={subSelection}
+              <select className="dock-subs" aria-label="Movie subtitles" value={effectiveSubSelection}
+                disabled={!subtitlesAllowed}
+                title={subtitlesAllowed ? undefined : 'Subtitles disabled by host'}
                 onChange={e => {
+                  if (!subtitlesAllowed) return
                   const val = e.target.value
                   if (val === 'load') {
                     subInputRef.current?.click()
@@ -1042,7 +1059,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
                   if (captions.length) setCaptions([...captions])
                   setSubSelection(val)
                 }}>
-                <option value="off">CC off</option>
+                <option value="off">{subtitlesAllowed ? 'CC off' : 'CC disabled by host'}</option>
                 {captions.map((t, i) => <option key={`n${i}`} value={`native:${i}`}>{t.label || t.language || `CC ${i + 1}`}</option>)}
                 {embeddedSubs.map(t => <option key={`e${t.index}`} value={`emb:${t.index}`}>{[t.title || t.language || `Track ${t.index + 1}`, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')}</option>)}
                 {localSub && <option value="local">{localSub.name}</option>}

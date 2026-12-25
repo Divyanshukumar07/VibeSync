@@ -172,6 +172,7 @@ func TestDesktopProxyDropsAllAdminAndEscalationCommands(t *testing.T) {
 		{"action": "policy", "approval": true},
 		{"action": "end"},
 		{"action": "stop-movie", "movieId": "0123456789abcdef"},
+		{"action": "media-mode", "mode": "disable-both"},
 		{"action": "chat-send", "text": "spoof", "isAdmin": true},
 		{"action": "chat-send", "text": "spoof", "from": hv.Self},
 	} {

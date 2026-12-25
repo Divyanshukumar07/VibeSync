@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { newerSnapshot, playbackClock, type Playback } from './Sync'
 import type { ChatMessage } from './chatUtils'
 import type { VoiceRole, VoiceSignal, VoiceState } from './voiceUtils'
+import type { MediaPermissions } from './mediaPermissions'
 
-export type { ChatMessage, VoiceSignal, VoiceState }
+export type { ChatMessage, MediaPermissions, VoiceSignal, VoiceState }
 export type VoiceAck = { id: string; accepted: boolean; error?: string }
 export type VoiceHandler = (signal: VoiceSignal, view: View) => void
 export type ChatState = {
@@ -66,6 +67,7 @@ export type View = {
   control?: { allowed: boolean; everyone: boolean; toggle?: boolean; overrides?: Record<string, boolean> }
   chat?: ChatState
   voice?: VoiceState
+  mediaPermissions?: MediaPermissions
   movie?: { id: string; name: string; size: number; type: string; tracks?: string[]; compat?: MovieCompat; subtitles?: SubtitleTrack[] }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
   self?: string
@@ -78,6 +80,7 @@ export type View = {
 export type PlaybackCommand =
   | { action: 'play' | 'pause' | 'toggle' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
   | { action: 'control-all' | 'chat-all' | 'voice-all'; allowed: boolean }
+  | { action: 'media-mode'; mode: MediaPermissions }
   | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive'; id: string; allowed: boolean | null }
   | { action: 'playback-error' }
 

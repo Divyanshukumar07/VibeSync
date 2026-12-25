@@ -40,10 +40,11 @@ type Member struct {
 type View struct {
 	Notifications []Notification `json:"notifications,omitempty"`
 	Playback      *Playback      `json:"playback,omitempty"`
-	Control       *Control       `json:"control,omitempty"`
-	Chat          *ChatState     `json:"chat,omitempty"`
-	Voice         *VoiceState    `json:"voice,omitempty"`
-	Movie         *Movie         `json:"movie,omitempty"`
+	Control          *Control         `json:"control,omitempty"`
+	Chat             *ChatState       `json:"chat,omitempty"`
+	Voice            *VoiceState      `json:"voice,omitempty"`
+	MediaPermissions MediaPermissions `json:"mediaPermissions,omitempty"`
+	Movie            *Movie           `json:"movie,omitempty"`
 	Status        string         `json:"status"`
 	Self          string         `json:"self,omitempty"`
 	Members       []Member       `json:"members,omitempty"`
@@ -54,9 +55,10 @@ type View struct {
 }
 
 type Command struct {
-	Action   string `json:"action"`
-	ID       string `json:"id"`
-	Approval *bool  `json:"approval"`
+	Action   string           `json:"action"`
+	ID       string           `json:"id"`
+	Approval *bool            `json:"approval"`
+	Mode     MediaPermissions `json:"mode,omitempty"`
 }
 
 type participant struct {
@@ -91,6 +93,7 @@ type Store struct {
 	chatID          uint64
 	chatDisabled    bool
 	micDisabled     bool
+	mediaMode       MediaPermissions
 	subs            []*Subscription
 	playback        Playback
 	controlEveryone bool
@@ -151,7 +154,7 @@ func (s *Store) Create(name string, approval bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.code, s.approval, s.people = newCode(), approval, []*participant{p}
+	s.code, s.approval, s.mediaMode, s.people = newCode(), approval, MediaSubtitlesOnly, []*participant{p}
 	s.Record(logs.RoomCreated)
 	s.notify()
 	return p.token, nil
@@ -268,6 +271,7 @@ func (s *Store) Admin(token string, c Command) error {
 		s.chatID = 0
 		s.chatDisabled = false
 		s.micDisabled = false
+		s.mediaMode = MediaSubtitlesOnly
 		s.subs = nil
 		s.playback = Playback{}
 		s.controlEveryone = false
@@ -301,6 +305,8 @@ func (s *Store) Admin(token string, c Command) error {
 		// A policy change applies to future joins only.
 		s.approval = *c.Approval
 		s.event(logs.PermissionChanged, "Join approval", "host")
+	case "media-mode":
+		return s.setMediaModeLocked(c.Mode)
 	case "accept", "reject":
 		for _, p := range s.people {
 			if p.ID == c.ID && p.status == "pending" {
@@ -477,6 +483,7 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 	v.Control = &Control{Toggle: true, Allowed: s.canControl(p), Everyone: s.controlEveryone}
 	v.Chat = &ChatState{Enabled: !s.chatDisabled, CanSend: s.canChatSend(p), CanReceive: s.canChatReceive(p)}
 	v.Voice = &VoiceState{Enabled: !s.micDisabled, CanSend: s.canMicSend(p), CanReceive: s.canMicReceive(p)}
+	v.MediaPermissions = s.effectiveMediaMode()
 	for _, other := range s.people {
 		if other.status == "admitted" && other.Online && other.micActive && s.canMicSend(other) {
 			v.Voice.Active = append(v.Voice.Active, other.ID)

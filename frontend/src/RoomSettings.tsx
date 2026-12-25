@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { desktop, post, type CacheStats, type ClearCacheResult, type Member, type PlaybackCommand, type Session, type View } from './client'
 import type { IndicatorPrefs } from './indicator'
+import { MEDIA_PERMISSION_OPTIONS, mediaPermissionLabel, normalizeMediaPermissions } from './mediaPermissions'
 
 function formatMiB(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MiB`
@@ -166,6 +167,36 @@ export function RoomSettingsPanel({
             onChange={e => onSendPlayback({ action: 'chat-all', allowed: e.target.checked })} />
         </label>
       </section>}
+
+      <section className="settings-section" aria-label="Media Permissions">
+        <h3>Media Permissions</h3>
+        <fieldset className="media-modes" role="radiogroup" aria-label="Media Permissions">
+          <legend className="visually-hidden">Media Permissions</legend>
+          {MEDIA_PERMISSION_OPTIONS.map(option => {
+            const current = normalizeMediaPermissions(view.mediaPermissions)
+            const checked = current === option.value
+            return <label key={option.value} className={'media-mode-option' + (checked ? ' selected' : '')}>
+              <input
+                type="radio"
+                name="media-permissions"
+                value={option.value}
+                checked={checked}
+                disabled={!session.host || disabled}
+                onChange={() => onSendPlayback({ action: 'media-mode', mode: option.value })}
+              />
+              <span className="media-mode-copy">
+                <strong>{option.label}</strong>
+                <small>{option.description}</small>
+              </span>
+            </label>
+          })}
+        </fieldset>
+        <p className="settings-note" data-testid="media-permissions-note">
+          {session.host
+            ? 'Room policy only (not DRM). Separate audio-language switching arrives in Phase 3; subtitle options depend on tracks available in the movie.'
+            : `Active policy: ${mediaPermissionLabel(view.mediaPermissions)} (managed by the host). Separate audio-language switching arrives in Phase 3.`}
+        </p>
+      </section>
 
       <section className="settings-section" aria-label="Members">
         <h3>Members <span>{view.members?.length ?? 0}</span></h3>
