@@ -41,7 +41,7 @@ func (a api) movie(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
-	if a.rooms.IsOwner(token) && owner(r) != token {
+	if a.rooms.IsOwner(token) && !room.EqualSecret(owner(r), token) {
 		http.Error(w, "Session unavailable", 403)
 		return
 	}
@@ -76,7 +76,7 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
-	if a.rooms.IsOwner(token) && owner(r) != token {
+	if a.rooms.IsOwner(token) && !room.EqualSecret(owner(r), token) {
 		http.Error(w, "Session unavailable", 403)
 		return
 	}
@@ -147,7 +147,7 @@ func (a api) movieSubtitle(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
-	if a.rooms.IsOwner(token) && owner(r) != token {
+	if a.rooms.IsOwner(token) && !room.EqualSecret(owner(r), token) {
 		http.Error(w, "Session unavailable", 403)
 		return
 	}

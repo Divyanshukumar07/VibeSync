@@ -158,7 +158,16 @@ func (sub *Subscription) applyPlayback(c PlaybackCommand, revision *uint64) erro
 			}
 		}
 	case "playback-error":
-		s.Record(logs.PlaybackError)
+		// Reject unexpected control fields and throttle per-participant log emission
+		// so admitted guests can still report playback faults without log amplification.
+		if c.MovieID != "" || c.Position != nil || c.ID != "" || c.Allowed != nil {
+			return ErrAction
+		}
+		now := time.Now()
+		if p.lastPlayErrAt.IsZero() || now.Sub(p.lastPlayErrAt) >= 10*time.Second {
+			p.lastPlayErrAt = now
+			s.Record(logs.PlaybackError)
+		}
 		return nil
 	default:
 		return ErrAction

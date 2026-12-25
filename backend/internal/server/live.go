@@ -148,14 +148,21 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			case "chat-all", "chat-member", "chat-receive":
+				// Check host ownership before charging the per-IP host quota (L-3).
+				if !sub.IsHost() {
+					continue
+				}
 				_ = a.limits.allow(ip, "chat-perm", 120, time.Now()) && sub.ApplyChatPermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
 			case "voice-all", "voice-member", "voice-receive":
+				if !sub.IsHost() {
+					continue
+				}
 				_ = a.limits.allow(ip, "voice-perm", 120, time.Now()) && sub.ApplyVoicePermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
 			case "voice-state":
 				ack := voiceAcknowledgment{ID: cmd.RequestID}
 				if cmd.Active == nil {
 					ack.Error = room.ErrAction.Error()
-				} else if !a.limits.allow(ip, "voice-perm", 60, time.Now()) {
+				} else if !a.limits.allow(ip, "voice-state", 60, time.Now()) {
 					ack.Error = room.ErrVoiceRate.Error()
 				} else if err := sub.SetMicActive(*cmd.Active); err != nil {
 					ack.Error = err.Error()
@@ -188,6 +195,12 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			default:
+				if (cmd.Action == "control-all" || cmd.Action == "control-member") && !sub.IsHost() {
+					continue
+				}
+				if cmd.Action == "playback-error" && (cmd.Text != "" || cmd.Active != nil || cmd.To != "" || cmd.Kind != "" || cmd.Role != "" || len(cmd.Data) != 0) {
+					continue
+				}
 				command := room.PlaybackCommand{
 					RequestID: cmd.RequestID,
 					Action:    cmd.Action,

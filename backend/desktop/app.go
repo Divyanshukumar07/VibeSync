@@ -62,12 +62,35 @@ func problem(w http.ResponseWriter, status int, message string) {
 }
 func loopback(r *http.Request) bool {
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	host, _, e := net.SplitHostPort(r.Host)
-	return err == nil && e == nil && peer.Addr().IsLoopback() && (host == "localhost" || host == "127.0.0.1")
+	host, port, e := net.SplitHostPort(r.Host)
+	if err != nil || e != nil || !peer.Addr().Unmap().IsLoopback() || (host != "localhost" && host != "127.0.0.1") {
+		return false
+	}
+	if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		if dest, derr := netip.ParseAddrPort(local.String()); derr == nil {
+			return port == strconv.Itoa(int(dest.Port()))
+		}
+	}
+	return true
+}
+func sameOriginRead(r *http.Request) bool {
+	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if len(origins) != 1 || origins[0] != "http://"+r.Host {
+			return false
+		}
+	}
+	if sites := r.Header.Values("Sec-Fetch-Site"); len(sites) > 0 {
+		if len(sites) != 1 || sites[0] != "same-origin" {
+			return false
+		}
+	}
+	return true
 }
 func (d *Desktop) allowed(r *http.Request) bool {
 	c, err := r.Cookie("vs_desktop")
-	return loopback(r) && err == nil && c.Value == d.secret && len(r.Header.Values("Origin")) == 1 && r.Header.Get("Origin") == "http://"+r.Host
+	return loopback(r) && err == nil && room.EqualSecret(c.Value, d.secret) &&
+		len(r.Header.Values("Origin")) == 1 && r.Header.Get("Origin") == "http://"+r.Host &&
+		sameOriginRead(r)
 }
 
 func (d *Desktop) VerifiedDesktop(r *http.Request) bool { return d.allowed(r) }
@@ -76,7 +99,7 @@ func (d *Desktop) web(assets http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/desktop/start/") {
 			d.mu.Lock()
-			ok := r.Method == "GET" && loopback(r) && d.bootstrap != "" && strings.TrimPrefix(r.URL.Path, "/desktop/start/") == d.bootstrap
+			ok := r.Method == "GET" && loopback(r) && room.EqualSecret(strings.TrimPrefix(r.URL.Path, "/desktop/start/"), d.bootstrap)
 			if ok {
 				d.bootstrap = ""
 			}
@@ -191,7 +214,11 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		if e = d.openMovie(c.Value); e != nil {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
-			problem(w, 400, e.Error())
+			status := 400
+			if errors.Is(e, room.ErrDenied) {
+				status = 403
+			}
+			problem(w, status, e.Error())
 			return
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
@@ -304,7 +331,7 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 		Token string
 		Host  bool
 	}
-	if c.ReadJSON(&hello) != nil || hello.Host || hello.Token != token || token == "" {
+	if c.ReadJSON(&hello) != nil || hello.Host || !room.EqualSecret(hello.Token, token) {
 		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_ = c.WriteJSON(map[string]string{"status": "expired"})
 		return

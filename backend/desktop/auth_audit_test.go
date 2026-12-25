@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,13 +100,9 @@ func TestDesktopHostOnlyRoutesRejectMissingOrGuestCredentials(t *testing.T) {
 				}
 				io.Copy(io.Discard, r.Body)
 				r.Body.Close()
-				want := tc.want
-				if route == "open" && (tc.name == "desktop-plus-guest-token" || tc.name == "desktop-plus-bad-owner") {
-					// desktop/app.go:190 maps openMovie ErrDenied to 400 (vs 403 in open-logs/open-cache); documented LOW finding.
-					want = 400
-				}
-				if r.StatusCode != want {
-					t.Fatalf("expected %d, got %d", want, r.StatusCode)
+				// L-2 fixed: openMovie ErrDenied now returns 403 consistently with open-logs and open-cache.
+				if r.StatusCode != tc.want {
+					t.Fatalf("expected %d, got %d", tc.want, r.StatusCode)
 				}
 			})
 		}
@@ -240,5 +237,45 @@ func TestDesktopMovieProxyCrossPortAndTraversal(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != 403 {
 		t.Fatalf("missing vs_desktop returned %d", res.StatusCode)
+	}
+
+	// L-1: Cross-origin / same-site Sec-Fetch-Site must be 403 even WITH valid vs_desktop cookie.
+	for _, tc := range []struct{ origin, site string }{
+		{"http://localhost:9999", ""},
+		{"https://evil.example", ""},
+		{"", "same-site"},
+		{"", "cross-site"},
+		{"", "none"},
+	} {
+		creq, _ := http.NewRequest("GET", local.URL+"/api/desktop/movie/0123456789abcdef", nil)
+		if tc.origin != "" {
+			creq.Header.Set("Origin", tc.origin)
+		}
+		if tc.site != "" {
+			creq.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		creq.AddCookie(&http.Cookie{Name: "vs_desktop", Value: d.secret})
+		cres, err := local.Client().Do(creq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cres.Body.Close()
+		if cres.StatusCode != 403 {
+			t.Fatalf("desktop movie accepted origin=%q site=%q: %d", tc.origin, tc.site, cres.StatusCode)
+		}
+	}
+
+	// L-7: IPv4-mapped loopback matches when port matches and fails on mismatched port.
+	mappedOK := httptest.NewRequest("GET", "http://127.0.0.1:8787/api/desktop/movie/0123456789abcdef", nil)
+	mappedOK.RemoteAddr = "[::ffff:127.0.0.1]:54321"
+	mappedOK = mappedOK.WithContext(context.WithValue(mappedOK.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787}))
+	if !loopback(mappedOK) {
+		t.Fatal("IPv4-mapped loopback with matching port rejected")
+	}
+	mappedBadPort := httptest.NewRequest("GET", "http://127.0.0.1:9999/api/desktop/movie/0123456789abcdef", nil)
+	mappedBadPort.RemoteAddr = "[::ffff:127.0.0.1]:54321"
+	mappedBadPort = mappedBadPort.WithContext(context.WithValue(mappedBadPort.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787}))
+	if loopback(mappedBadPort) {
+		t.Fatal("loopback accepted mismatched port")
 	}
 }

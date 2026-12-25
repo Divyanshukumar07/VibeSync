@@ -96,7 +96,8 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if !localRequest(r) || (r.Method == "POST" && !sameOrigin(r)) ||
-			((r.URL.Path == "/api/live" || r.URL.Path == "/api/probe") && !sameOrigin(r)) {
+			((r.URL.Path == "/api/live" || r.URL.Path == "/api/probe") && (!sameOrigin(r) || !sameOriginRead(r))) ||
+			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
 			fail(w, 403, room.ErrDenied)
 			return
 		}
@@ -153,6 +154,23 @@ func localRequest(r *http.Request) bool {
 func sameOrigin(r *http.Request) bool {
 	origins := r.Header.Values("Origin")
 	return len(origins) == 1 && origins[0] == "http://"+r.Host
+}
+
+// sameOriginRead rejects any present cross-origin Origin or non-same-origin
+// Sec-Fetch-Site (blocking same-site cross-port localhost pages under RFC 6265bis),
+// while preserving plain-HTTP LAN browsers and Go clients that omit both headers.
+func sameOriginRead(r *http.Request) bool {
+	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if len(origins) != 1 || origins[0] != "http://"+r.Host {
+			return false
+		}
+	}
+	if sites := r.Header.Values("Sec-Fetch-Site"); len(sites) > 0 {
+		if len(sites) != 1 || sites[0] != "same-origin" {
+			return false
+		}
+	}
+	return true
 }
 
 func isLocalHost(r *http.Request) bool {

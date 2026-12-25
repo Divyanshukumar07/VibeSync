@@ -170,7 +170,7 @@ func (s *Store) OpenSubtitle(ctx context.Context, token, id string, idx int) ([]
 }
 func (s *Store) mediaAllowed(token string) bool {
 	for _, p := range s.people {
-		if p.token == token && p.status == "admitted" && p.connections > 0 {
+		if EqualSecret(p.token, token) && p.status == "admitted" && p.connections > 0 {
 			return true
 		}
 	}
@@ -189,7 +189,7 @@ func (s *Store) MediaIdentity(token string) string {
 		return ""
 	}
 	for _, p := range s.people {
-		if p.token == token {
+		if EqualSecret(p.token, token) {
 			return p.ID
 		}
 	}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"vibesync/internal/compat"
+	"vibesync/internal/logs"
 	"vibesync/internal/room"
 )
 
@@ -316,9 +317,59 @@ func TestLoopbackDNSRebindingAndCrossOriginMatrix(t *testing.T) {
 		{"cross-port-localhost-post", "POST", "localhost:8787", "http://localhost:9999", nil, "127.0.0.1", "127.0.0.1", "/api/admin", 403},
 		{"lan-spoof-loopback-host", "POST", "127.0.0.1:8787", "http://127.0.0.1:8787", nil, "192.168.1.2", "192.168.1.3", "/api/host", 403},
 		{"public-remote-ip", "GET", "192.168.1.2:8787", "http://192.168.1.2:8787", nil, "192.168.1.2", "8.8.8.8", "/api/health", 403},
-		// Document LOW finding: GET /api/cache checks cookie + loopback, not Origin / Sec-Fetch-Site.
-		// SameSite=Strict stops cross-site origins, while another localhost port is same-site under RFC 6265bis.
-		{"get-cache-cross-port-no-cors", "GET", "localhost:8787", "http://localhost:9999", nil, "127.0.0.1", "127.0.0.1", "/api/cache", 200},
+		// L-1 hardened: credentialed GET routes reject foreign Origin and non-same-origin Sec-Fetch-Site
+		// (including same-site cross-port localhost pages under RFC 6265bis).
+		{"get-cache-cross-port-origin", "GET", "localhost:8787", "http://localhost:9999", nil, "127.0.0.1", "127.0.0.1", "/api/cache", 403},
+		{"get-cache-foreign-origin", "GET", "localhost:8787", "https://evil.example", nil, "127.0.0.1", "127.0.0.1", "/api/cache", 403},
+		{"get-cache-same-origin", "GET", "localhost:8787", "http://localhost:8787", nil, "127.0.0.1", "127.0.0.1", "/api/cache", 200},
+		{"get-cache-missing-origin-and-fetch-meta", "GET", "localhost:8787", "", nil, "127.0.0.1", "127.0.0.1", "/api/cache", 200},
+	}
+
+	for _, tc := range []struct {
+		name, path, site string
+		sites            []string
+		want             int
+	}{
+		{"cache-sfs-same-site", "/api/cache", "same-site", nil, 403},
+		{"cache-sfs-cross-site", "/api/cache", "cross-site", nil, 403},
+		{"cache-sfs-none", "/api/cache", "none", nil, 403},
+		{"cache-sfs-dup", "/api/cache", "", []string{"same-origin", "cross-site"}, 403},
+		{"cache-sfs-same-origin", "/api/cache", "same-origin", nil, 200},
+		{"movie-sfs-same-site", "/api/movie/0123456789abcdef", "same-site", nil, 403},
+		{"movie-sfs-cross-site", "/api/movie/0123456789abcdef", "cross-site", nil, 403},
+		{"compat-sfs-same-site", "/api/movie/0123456789abcdef/compat/g1/index.m3u8", "same-site", nil, 403},
+		{"compat-seg-sfs-cross-site", "/api/movie/0123456789abcdef/compat/g1/seg-00000.m4s", "cross-site", nil, 403},
+		{"subtitle-sfs-same-site", "/api/movie/0123456789abcdef/subtitle/0.vtt", "same-site", nil, 403},
+		{"desktop-movie-sfs-same-site", "/api/desktop/movie/0123456789abcdef", "same-site", nil, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "http://localhost:8787"+tc.path, nil)
+			req.Host = "localhost:8787"
+			req.RemoteAddr = "127.0.0.1:44444"
+			if tc.site != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.site)
+			}
+			for _, sf := range tc.sites {
+				req.Header.Add("Sec-Fetch-Site", sf)
+			}
+			req.AddCookie(&http.Cookie{Name: cookieName, Value: owner})
+			req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8787}))
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			if res.Code != tc.want {
+				t.Fatalf("%s: expected %d, got %d body=%s", tc.name, tc.want, res.Code, res.Body.String())
+			}
+		})
+	}
+	// Legitimate plain-HTTP LAN GET (omits Origin & Sec-Fetch-Site) must pass sameOriginRead (and fail only at room auth if no movie).
+	lanReq := httptest.NewRequest("GET", "http://192.168.1.2:8787/api/movie/0123456789abcdef", nil)
+	lanReq.Host = "192.168.1.2:8787"
+	lanReq.RemoteAddr = "192.168.1.3:44444"
+	lanReq = lanReq.WithContext(context.WithValue(lanReq.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("192.168.1.2"), Port: 8787}))
+	lanRes := httptest.NewRecorder()
+	handler.ServeHTTP(lanRes, lanReq)
+	if lanRes.Code != 403 || !strings.Contains(lanRes.Body.String(), "Movie unavailable") {
+		t.Fatalf("plain-HTTP LAN movie request should reach room auth (not origin block): code=%d body=%s", lanRes.Code, lanRes.Body.String())
 	}
 
 	for _, tc := range cases {
@@ -613,37 +664,243 @@ func TestMediaSessionAndSubtitleAuthorizationNegatives(t *testing.T) {
 	_ = json.Valid(nil)
 }
 
-func TestPerIPGuestPermSpamDoesNotCrashAndIsIgnored(t *testing.T) {
-	// Documents LOW finding: guest chat-perm/voice-perm attempts on the same IP as host
-	// consume the shared per-IP "chat-perm" bucket before p.Host is checked.
-	// Over LAN, guests have distinct IPs so host loopback is unaffected.
+func TestPerIPGuestPermSpamDoesNotStarveHost(t *testing.T) {
+	// L-3 regression: guest permission spoofs on the SAME IP as the host must be
+	// rejected before charging host chat-perm / voice-perm / playback buckets.
 	s := &room.Store{}
+	owner, _ := s.Create("Owner", false)
+	srv := httptest.NewServer(New(s, http.NotFoundHandler(), nil))
+	defer srv.Close()
+
+	dial := func(hello map[string]any, cookies string) *websocket.Conn {
+		t.Helper()
+		h := http.Header{"Origin": {srv.URL}}
+		if cookies != "" {
+			h.Set("Cookie", cookies)
+		}
+		c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/live", h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if err := c.WriteJSON(hello); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	hostConn := dial(map[string]any{"host": true}, cookieName+"="+owner)
+	var hv room.View
+	if err := hostConn.ReadJSON(&hv); err != nil || hv.Status != "admitted" {
+		t.Fatal(err, hv)
+	}
+	guestTok, _ := s.Join(hv.Code, "Spammer")
+	c := dial(map[string]any{"token": guestTok}, "")
+	var gv room.View
+	if err := c.ReadJSON(&gv); err != nil || gv.Status != "admitted" {
+		t.Fatal(err, gv)
+	}
+	// Spam >120 spoofed host commands + 65 voice-state flips on the same loopback IP.
+	for i := 0; i < 150; i++ {
+		_ = c.WriteJSON(map[string]any{"action": "chat-all", "allowed": false})
+		_ = c.WriteJSON(map[string]any{"action": "voice-all", "allowed": false})
+		_ = c.WriteJSON(map[string]any{"action": "control-all", "allowed": true})
+	}
+	for i := 0; i < 65; i++ {
+		_ = c.WriteJSON(map[string]any{"action": "voice-state", "active": i%2 == 0})
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	// Host's own permission toggles MUST still succeed immediately (quotas unstarved).
+	if err := hostConn.WriteJSON(map[string]any{"action": "chat-all", "allowed": false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostConn.WriteJSON(map[string]any{"action": "voice-all", "allowed": false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostConn.WriteJSON(map[string]any{"action": "control-all", "allowed": true}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var env room.View
+		if err := hostConn.ReadJSON(&env); err != nil {
+			continue
+		}
+		if env.Chat != nil && env.Voice != nil && env.Control != nil &&
+			!env.Chat.Enabled && !env.Voice.Enabled && env.Control.Everyone {
+			return
+		}
+	}
+	t.Fatal("host permission toggles were starved by same-IP guest spam")
+}
+
+func TestPlaybackErrorHardeningAndCooldown(t *testing.T) {
+	// L-5 regression: isolate log directory, verify redaction + unexpected field rejection + 10s cooldown.
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	t.Setenv("XDG_CACHE_HOME", tmp)
+	logger, err := logs.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &room.Store{Logger: logger}
 	owner, _ := s.Create("Owner", false)
 	host, _ := s.Subscribe(owner, true)
 	defer host.Close()
 	hv, _ := host.Snapshot()
-	guestTok, _ := s.Join(hv.Code, "Spammer")
-	srv := httptest.NewServer(New(s, http.NotFoundHandler(), nil))
-	defer srv.Close()
+	guestTok, _ := s.Join(hv.Code, "ViewerSecretName")
+	guestSub, _ := s.Subscribe(guestTok, false)
+	defer guestSub.Close()
 
-	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/live", http.Header{"Origin": {srv.URL}})
-	if err != nil {
-		t.Fatal(err)
+	// Unexpected control fields must fail with ErrAction and write nothing.
+	if err := guestSub.ApplyPlayback(room.PlaybackCommand{Action: "playback-error", MovieID: "evil"}); err == nil {
+		t.Fatal("expected playback-error with movieId to be rejected")
 	}
-	defer c.Close()
-	_ = c.WriteJSON(map[string]any{"token": guestTok})
-	var v room.View
-	if err := c.ReadJSON(&v); err != nil || v.Status != "admitted" {
-		t.Fatal(err, v)
+	pos := 12.0
+	if err := guestSub.ApplyPlayback(room.PlaybackCommand{Action: "playback-error", Position: &pos}); err == nil {
+		t.Fatal("expected playback-error with position to be rejected")
 	}
-	for i := 0; i < 125; i++ {
-		if err := c.WriteJSON(map[string]any{"action": "chat-all", "allowed": false}); err != nil {
+	// Rapid valid calls must log at most once per 10s per participant.
+	for i := 0; i < 10; i++ {
+		if err := guestSub.ApplyPlayback(room.PlaybackCommand{Action: "playback-error"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	time.Sleep(100 * time.Millisecond)
-	after, _ := host.Snapshot()
-	if !after.Chat.Enabled {
-		t.Fatal("guest spam disabled chat")
+	raw, err := os.ReadFile(logger.Path())
+	if err != nil {
+		t.Fatal(err)
 	}
+	text := string(raw)
+	if count := strings.Count(text, "playback-error"); count != 1 {
+		t.Fatalf("expected exactly 1 throttled playback-error line, got %d:\n%s", count, text)
+	}
+	if strings.Contains(text, "ViewerSecretName") || strings.Contains(text, guestTok) || strings.Contains(text, owner) {
+		t.Fatalf("sensitive identity/token leaked into log: %s", text)
+	}
+}
+
+func TestEqualSecretConstantTime(t *testing.T) {
+	// L-6 regression: verify empty, mismatched length, prefix, and cross-room rejections.
+	a := strings.Repeat("a", 43)
+	b := strings.Repeat("b", 43)
+	if !room.EqualSecret(a, a) {
+		t.Fatal("identical secrets rejected")
+	}
+	for _, tc := range [][2]string{{"", ""}, {"", a}, {a, ""}, {a, a[:42]}, {a, a + "x"}, {a, b}} {
+		if room.EqualSecret(tc[0], tc[1]) {
+			t.Fatalf("expected false for %q vs %q", tc[0], tc[1])
+		}
+	}
+}
+
+func TestCompatSegmentAndDirectRangeMidStreamRevocation(t *testing.T) {
+	// L-4 controlled measurement: compare mid-transfer revocation on direct Range vs compat HLS segment.
+	fixtures := os.Getenv("VIBESYNC_FIXTURES")
+	if fixtures == "" {
+		t.Skip("VIBESYNC_FIXTURES not set")
+	}
+	mp4Path := filepath.Join(fixtures, "movie.mp4")
+	mkvPath := filepath.Join(fixtures, "eac3-long.mkv")
+	if _, err := os.Stat(mp4Path); err != nil {
+		t.Skip("movie.mp4 missing")
+	}
+
+	// 1. Direct Range path: movieReader.Read checks mediaAllowed every 32 KiB.
+	s1 := &room.Store{}
+	owner1, _ := s1.Create("Owner", false)
+	host1, _ := s1.Subscribe(owner1, true)
+	defer host1.Close()
+	if err := s1.SelectMovie(owner1, mp4Path); err != nil {
+		t.Fatal(err)
+	}
+	hv1, _ := host1.Snapshot()
+	g1, _ := s1.Join(hv1.Code, "DirectGuest")
+	gs1, _ := s1.Subscribe(g1, false)
+	defer gs1.Close()
+	srv1 := httptest.NewServer(New(s1, http.NotFoundHandler(), nil))
+	defer srv1.Close()
+
+	dreq, _ := http.NewRequest("GET", srv1.URL+"/api/movie/"+hv1.Movie.ID, nil)
+	dreq.Header.Set("Authorization", "Bearer "+g1)
+	dreq.Header.Set("Range", "bytes=0-")
+	dres, err := srv1.Client().Do(dreq)
+	if err != nil || (dres.StatusCode != 200 && dres.StatusCode != 206) {
+		t.Fatalf("direct start failed: %v %v", err, dres)
+	}
+	buf := make([]byte, 32768)
+	_, _ = io.ReadFull(dres.Body, buf)
+	t0 := time.Now()
+	_ = s1.Leave(g1)
+	extraDirect, readErr := io.Copy(io.Discard, dres.Body)
+	dres.Body.Close()
+	t.Logf("[L-4 MEASURE] Direct Range after revoke: extraBytes=%d totalSize=%d elapsed=%s err=%v", extraDirect, hv1.Movie.Size, time.Since(t0), readErr)
+	if extraDirect >= hv1.Movie.Size-65536 {
+		t.Fatalf("direct Range transferred full movie after revocation: %d/%d", extraDirect, hv1.Movie.Size)
+	}
+	// Subsequent request must be 403.
+	dreq2, _ := http.NewRequest("GET", srv1.URL+"/api/movie/"+hv1.Movie.ID, nil)
+	dreq2.Header.Set("Authorization", "Bearer "+g1)
+	dres2, _ := srv1.Client().Do(dreq2)
+	dres2.Body.Close()
+	if dres2.StatusCode != 403 {
+		t.Fatalf("direct follow-up after revoke expected 403, got %d", dres2.StatusCode)
+	}
+
+	// 2. Compat HLS segment path (requires FFmpeg).
+	eng := compat.Open()
+	if eng == nil {
+		t.Skip("FFmpeg unavailable")
+	}
+	defer eng.Close()
+	if _, err := os.Stat(mkvPath); err != nil {
+		t.Skip("eac3-long.mkv missing")
+	}
+	s2 := &room.Store{Compat: eng}
+	owner2, _ := s2.Create("Owner", false)
+	host2, _ := s2.Subscribe(owner2, true)
+	defer host2.Close()
+	if err := s2.SelectMovie(owner2, mkvPath); err != nil {
+		t.Fatal(err)
+	}
+	hv2, _ := host2.Snapshot()
+	g2, _ := s2.Join(hv2.Code, "CompatGuest")
+	gs2, _ := s2.Subscribe(g2, false)
+	defer gs2.Close()
+	srv2 := httptest.NewServer(New(s2, http.NotFoundHandler(), nil))
+	defer srv2.Close()
+
+	gen := "g1"
+	mreq, _ := http.NewRequest("GET", srv2.URL+"/api/movie/"+hv2.Movie.ID+"/compat/"+gen+"/index.m3u8", nil)
+	mreq.Header.Set("Authorization", "Bearer "+g2)
+	mres, err := srv2.Client().Do(mreq)
+	if err != nil || mres.StatusCode != 200 {
+		t.Fatalf("compat manifest failed: %v %v", err, mres)
+	}
+	mres.Body.Close()
+
+	sreq, _ := http.NewRequest("GET", srv2.URL+"/api/movie/"+hv2.Movie.ID+"/compat/"+gen+"/seg-00000.m4s", nil)
+	sreq.Header.Set("Authorization", "Bearer "+g2)
+	sres, err := srv2.Client().Do(sreq)
+	if err != nil || sres.StatusCode != 200 {
+		t.Fatalf("compat segment failed: %v %v", err, sres)
+	}
+	t1 := time.Now()
+	_ = s2.Leave(g2)
+	segAfter, _ := io.Copy(io.Discard, sres.Body)
+	sres.Body.Close()
+	t.Logf("[L-4 MEASURE] Compat HLS single segment after revoke: inFlightBytes=%d elapsed=%s", segAfter, time.Since(t1))
+
+	// Subsequent segment and manifest requests MUST immediately return 403.
+	for _, asset := range []string{"index.m3u8", "seg-00001.m4s"} {
+		areq, _ := http.NewRequest("GET", srv2.URL+"/api/movie/"+hv2.Movie.ID+"/compat/"+gen+"/"+asset, nil)
+		areq.Header.Set("Authorization", "Bearer "+g2)
+		ares, _ := srv2.Client().Do(areq)
+		ares.Body.Close()
+		if ares.StatusCode != 403 {
+			t.Fatalf("compat %s after revoke expected 403, got %d", asset, ares.StatusCode)
+		}
+	}
+	s2.CloseForShutdown()
 }

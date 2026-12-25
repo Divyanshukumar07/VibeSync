@@ -4,6 +4,7 @@ package room
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"slices"
@@ -69,6 +70,7 @@ type participant struct {
 	micReceive      *bool
 	micActive       bool
 	voiceTimes      []time.Time
+	lastPlayErrAt   time.Time
 	Member
 	token       string
 	status      string
@@ -212,8 +214,17 @@ func (s *Store) expireLater(p *participant) {
 	p.expiry = timer
 }
 
+// EqualSecret compares opaque credentials in constant time when lengths match.
+// Empty secrets never match.
+func EqualSecret(a, b string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
 func (s *Store) isOwner(token string) bool {
-	return len(s.people) > 0 && s.people[0].token == token
+	return len(s.people) > 0 && EqualSecret(s.people[0].token, token)
 }
 
 func (s *Store) IsOwner(token string) bool {
@@ -355,7 +366,7 @@ func (s *Store) Leave(token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, p := range s.people {
-		if !p.Host && p.token == token {
+		if !p.Host && EqualSecret(p.token, token) {
 			s.remove(p, "ended")
 			return nil
 		}
@@ -373,11 +384,19 @@ type Subscription struct {
 	once            sync.Once
 }
 
+// IsHost reports whether this active subscription belongs to the admitted room host.
+func (sub *Subscription) IsHost() bool {
+	s, p := sub.store, sub.person
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !sub.closed && p.status == "admitted" && p.Host
+}
+
 func (s *Store) Subscribe(token string, host bool, devices ...Device) (*Subscription, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, p := range s.people {
-		if p.Host == host && p.token == token {
+		if p.Host == host && EqualSecret(p.token, token) {
 			// Enforce the deadline even if a busy scheduler delays the timer.
 			if !p.Host && p.connections == 0 && !time.Now().Before(p.expiresAt) {
 				s.remove(p, "ended")
