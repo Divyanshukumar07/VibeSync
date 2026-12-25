@@ -184,3 +184,100 @@ func TestSlidingPlaylistRfc8216Rendering(t *testing.T) {
 		t.Fatalf("sliding playlist should not advertise EVENT or ENDLIST while incomplete:\n%s", body)
 	}
 }
+
+func TestHysteresisAndRetentionConsistency(t *testing.T) {
+	for _, mib := range []int{16, 256, 512, 1024} {
+		lim := int64(mib) * 1024 * 1024
+		for _, mbps := range []float64{8, 22, 45, 70, 75, 120} {
+			for _, td := range []int{2, 6, 8} {
+				b := ComputeBufferBudget(lim, mbps*1_000_000, td, 0)
+				wantHardMin := float64(3 * td)
+				if b.MinRetentionSec != wantHardMin {
+					t.Fatalf("mib=%d mbps=%.0f td=%d: MinRetentionSec=%v want %v", mib, mbps, td, b.MinRetentionSec, wantHardMin)
+				}
+				if b.RetentionSec < b.MinRetentionSec {
+					t.Fatalf("mib=%d mbps=%.0f td=%d: RetentionSec=%v < MinRetentionSec=%v", mib, mbps, td, b.RetentionSec, b.MinRetentionSec)
+				}
+				if !b.Infeasible {
+					r := b.ResumeLeadSeconds()
+					if r >= b.AheadSeconds || b.AheadSeconds-r < b.AheadSeconds*0.44 {
+						t.Fatalf("inverted or tight hysteresis mib=%d mbps=%.0f td=%d: ahead=%.2f resume=%.2f", mib, mbps, td, b.AheadSeconds, r)
+					}
+				}
+			}
+		}
+	}
+	// Tiny cap must report Infeasible (no phantom 8 MiB upward clamp).
+	tiny := ComputeBufferBudget(8*1024*1024, 20_000_000, 2, 0)
+	if !tiny.Infeasible {
+		t.Fatalf("expected tiny cap to be Infeasible, got %+v", tiny)
+	}
+	// 256 MiB @ 75 Mbps (2s segs): constrained but feasible, hard floor = 6s.
+	c := ComputeBufferBudget(256*1024*1024, 75_000_000, 2, 0)
+	if c.Infeasible || !c.RetentionDegraded || c.RetentionSec < 6.0 || c.ResumeLeadSeconds() >= c.AheadSeconds {
+		t.Fatalf("unexpected 256 MiB @ 75 Mbps budget: %+v resume=%.2f", c, c.ResumeLeadSeconds())
+	}
+}
+
+func TestActiveBatchUntrackedAccounting(t *testing.T) {
+	eng := openPathsWithConfig("ffmpeg", "ffprobe", t.TempDir(), "")
+	if eng == nil {
+		t.Fatal("engine open failed")
+	}
+	defer eng.Close()
+	sess, err := eng.StartSession("accttest00000001", t.TempDir(), ProbeInfo{Duration: 60, BitrateBps: 20_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchDir := filepath.Join(sess.rootDir, "g1", "b0")
+	if err := os.MkdirAll(batchDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	g := &generation{
+		id:             1,
+		dir:            filepath.Join(sess.rootDir, "g1"),
+		segs:           make(map[uint64]*storedSegment),
+		inits:          make(map[uint64]*storedInit),
+		seenSegNames:   make(map[uint64]map[string]bool),
+		batchUntracked: make(map[uint64]int64),
+		workerID:       1,
+		readyCh:        make(chan struct{}),
+	}
+	sess.mu.Lock()
+	sess.gens[1] = g
+	sess.active = g
+	sess.mu.Unlock()
+	tok := WorkerToken{SessionEpoch: sess.epoch, GenID: 1, WorkerID: 1}
+
+	// Write in-flight .tmp, early init.mp4, and batch.m3u8 (before any segment listed).
+	_ = os.WriteFile(filepath.Join(batchDir, "seg-00000.m4s.tmp"), make([]byte, 8192), 0600)
+	_ = os.WriteFile(filepath.Join(batchDir, "init.mp4"), make([]byte, 4096), 0600)
+	_ = os.WriteFile(filepath.Join(batchDir, "batch.m3u8"), []byte("#EXTM3U\n"), 0600)
+	sess.scanAndIngestBatch(g, tok, batchDir, 0, 0, false)
+	disk1 := dirSizeRecursive(batchDir)
+	if got := g.totalDiskLocked(); got != disk1 {
+		t.Fatalf("pre-ingest accounting mismatch: got=%d disk=%d", got, disk1)
+	}
+
+	// Finalize seg-00000.m4s and publish in batch.m3u8 -> total must still equal disk (no double-count!).
+	_ = os.Rename(filepath.Join(batchDir, "seg-00000.m4s.tmp"), filepath.Join(batchDir, "seg-00000.m4s"))
+	_ = os.WriteFile(filepath.Join(batchDir, "batch.m3u8"), []byte("#EXTM3U\n#EXTINF:2.0,\nseg-00000.m4s\n"), 0600)
+	sess.scanAndIngestBatch(g, tok, batchDir, 0, 0, false)
+	disk2 := dirSizeRecursive(batchDir)
+	if got := g.totalDiskLocked(); got != disk2 || g.segBytes != 8192 || g.initBytes != 4096 {
+		t.Fatalf("post-ingest accounting mismatch: got=%d disk=%d seg=%d init=%d untracked=%d", got, disk2, g.segBytes, g.initBytes, g.untrackedBytes)
+	}
+}
+
+func TestWorkerFailureBackoff(t *testing.T) {
+	sess := &Session{}
+	g := &generation{lastStartAt: time.Now()}
+	sess.recordWorkerFailureLocked(g, "disk-full", true)
+	if g.state != WorkerFailed || !g.pressurePaused || g.crashCount != 1 || !g.nextRetryAt.After(time.Now()) {
+		t.Fatalf("unexpected disk-full backoff state: %+v", g)
+	}
+	sess.recordWorkerFailureLocked(g, "start-error", false)
+	if g.crashCount != 2 || time.Until(g.nextRetryAt) < 1500*time.Millisecond {
+		t.Fatalf("expected exponential backoff >= 1.5s on second failure, got count=%d rem=%v", g.crashCount, time.Until(g.nextRetryAt))
+	}
+}

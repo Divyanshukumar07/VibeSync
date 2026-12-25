@@ -6,7 +6,7 @@ import {
   isNearBottom,
   mergeChatMessages,
   MAX_CHAT_HISTORY,
-} from './chatUtils.ts'
+} from '../../frontend/src/chatUtils.ts'
 
 const msg = (id, senderId = 'bob', text = `m${id}`) => ({
   id,

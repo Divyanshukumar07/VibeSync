@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { inspectSupport, movieInfo, movieError, movieTime, newStopLock, stopAction } from './movie.ts'
+import { inspectSupport, movieInfo, movieError, movieTime, newStopLock, stopAction } from '../../frontend/src/movie.ts'
 
 test('MP4 labels reflect sample entries and never guess AAC for opaque mp4a', () => {
   assert.equal(movieInfo('video/mp4', ['V_avc1.640028','A_ec-3','S_wvtt']).summary, 'MP4 · H.264 · E-AC-3')

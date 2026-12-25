@@ -12,7 +12,7 @@ import {
   touchDistance,
   touchMidpoint,
   videoTransformCss,
-} from './zoom.ts'
+} from '../../frontend/src/zoom.ts'
 
 test('drawnVideoSize preserves aspect ratio for both Fit and Fill', () => {
   // 16:9 movie inside 915x412 landscape phone screen

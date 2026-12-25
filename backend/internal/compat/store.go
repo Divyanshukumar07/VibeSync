@@ -62,17 +62,52 @@ type storedInit struct {
 }
 
 // BufferBudget defines the adaptive sliding-window parameters computed from
-// measured bitrate, effective disk limit, and room playback state.
+// measured bitrate, effective disk limit, actual segment target duration, and viewer lag.
 type BufferBudget struct {
-	BackSeconds    float64
-	AheadSeconds   float64
-	RetentionSec   float64 // RFC 8216 availability after leaving playlist
-	TargetDuration int
-	BitrateBps     float64
+	BackSeconds       float64
+	AheadSeconds      float64
+	RetentionSec      float64 // Effective post-removal availability (within [MinRetentionSec, 18s+])
+	MinRetentionSec   float64 // Hard RFC 8216 floor: 3 * TargetDuration
+	TargetDuration    int
+	BitrateBps        float64
+	InFlightReserve   int64
+	MinRequiredBytes  int64
+	PreferredMinBytes int64
+	RetentionDegraded bool
+	Infeasible        bool
 }
 
-// ComputeBufferBudget adapts back-history and ahead-horizon dynamically to bitrate
-// and effective storage cap while honoring RFC 8216 retention minimums.
+// ResumeLeadSeconds guarantees strict hysteresis below AheadSeconds across all
+// positive budgets (0.50*a <= resumeLead <= 0.55*a < a, gap >= 0.45*a), avoiding
+// FFmpeg ahead-cap restart thrashing even at tight storage caps or long GOPs.
+func (b BufferBudget) ResumeLeadSeconds() float64 {
+	a := b.AheadSeconds
+	if a <= 0 || math.IsNaN(a) || math.IsInf(a, 0) {
+		return 0
+	}
+	td := float64(max(b.TargetDuration, 1))
+	gap := math.Max(a*0.45, math.Min(a*0.50, 2.0*td))
+	return math.Max(0, a-gap)
+}
+
+func computeInFlightReserve(measuredBps float64, targetDur int) int64 {
+	if targetDur < 1 {
+		targetDur = segmentSeconds
+	}
+	if measuredBps <= 0 {
+		return OverheadReserve
+	}
+	avgSegBytes := (measuredBps / 8.0) * float64(targetDur)
+	reserve := int64(math.Ceil(avgSegBytes * 1.25))
+	if reserve < OverheadReserve {
+		return OverheadReserve
+	}
+	return reserve
+}
+
+// ComputeBufferBudget adapts back-history, ahead-horizon, and post-removal retention
+// from a single source of truth without inventing phantom disk space or violating
+// the hard RFC 8216 floor (3 * targetDur).
 func ComputeBufferBudget(effectiveLimitBytes int64, measuredBps float64, targetDur int, lagSeconds float64) BufferBudget {
 	if targetDur < 1 {
 		targetDur = segmentSeconds
@@ -80,18 +115,31 @@ func ComputeBufferBudget(effectiveLimitBytes int64, measuredBps float64, targetD
 	if measuredBps <= 0 {
 		measuredBps = 5_000_000 // conservative 5 Mbps initial estimate until first segments land
 	}
-	// Reserve 16 MiB overhead + leave ~30% headroom for overlapping seek generations / pins.
-	usable := float64(effectiveLimitBytes - OverheadReserve)
-	if usable < 8*1024*1024 {
-		usable = 8 * 1024 * 1024
-	}
-	usable *= 0.70
+	reserve := computeInFlightReserve(measuredBps, targetDur)
 	bytesPerSec := measuredBps / 8.0
 	if bytesPerSec < 64*1024 {
 		bytesPerSec = 64 * 1024
 	}
+	td := float64(targetDur)
+	hardMinRet := 3.0 * td
+	targetRet := math.Max(hardMinRet, 18.0)
+	minBack := 2.0 * td
+	minAhead := 2.0 * td
+	minRequiredSec := minBack + minAhead + hardMinRet
+	preferredSec := minBack + minAhead + targetRet
+
+	minRequiredBytes := int64(math.Ceil(minRequiredSec*bytesPerSec/0.70)) + reserve
+	preferredMinBytes := int64(math.Ceil(preferredSec*bytesPerSec/0.70)) + reserve
+
+	rawUsable := float64(effectiveLimitBytes - reserve)
+	if rawUsable < 0 {
+		rawUsable = 0
+	}
+	usable := rawUsable * 0.70
 	maxTotalSec := usable / bytesPerSec
-	minRetention := math.Max(float64(3*targetDur), 18.0)
+
+	infeasible := usable <= 0 || maxTotalSec < minRequiredSec
+	retentionDegraded := !infeasible && maxTotalSec < preferredSec
 
 	// Starting targets from Stage 6 spec: 15-30s back, 30-60s ahead.
 	back := 25.0
@@ -99,24 +147,49 @@ func ComputeBufferBudget(effectiveLimitBytes int64, measuredBps float64, targetD
 		back = math.Min(lagSeconds+8.0, 60.0)
 	}
 	ahead := 45.0
+	retention := targetRet
 
-	// Reserve retention budget alongside active playlist window.
-	if back+ahead+minRetention > maxTotalSec {
-		// At high bitrate + tight cap (e.g. 20 Mbps on 256 MiB), shrink ahead & back first.
-		availWindow := math.Max(float64(3*targetDur), maxTotalSec-minRetention)
-		back = math.Max(float64(2*targetDur), math.Min(back, availWindow*0.30))
-		ahead = math.Max(float64(2*targetDur), availWindow-back)
-		if back+ahead+minRetention > maxTotalSec {
-			// Extreme pressure: keep RFC 8216 minimum 3*targetDuration retention.
-			minRetention = math.Max(float64(3*targetDur), maxTotalSec*0.35)
+	if infeasible {
+		return BufferBudget{
+			BackSeconds:       minBack,
+			AheadSeconds:      minAhead,
+			RetentionSec:      hardMinRet,
+			MinRetentionSec:   hardMinRet,
+			TargetDuration:    targetDur,
+			BitrateBps:        measuredBps,
+			InFlightReserve:   reserve,
+			MinRequiredBytes:  minRequiredBytes,
+			PreferredMinBytes: preferredMinBytes,
+			RetentionDegraded: true,
+			Infeasible:        true,
 		}
 	}
+
+	if back+ahead+retention > maxTotalSec {
+		availWithTargetRet := maxTotalSec - targetRet
+		if availWithTargetRet >= minBack+minAhead {
+			back = math.Max(minBack, math.Min(back, availWithTargetRet*0.30))
+			ahead = math.Max(minAhead, availWithTargetRet-back)
+		} else {
+			// Retain hard RFC 8216 floor first, then shrink window cleanly to minBack/minAhead.
+			back = minBack
+			ahead = minAhead
+			retention = math.Max(hardMinRet, math.Min(targetRet, maxTotalSec-(back+ahead)))
+		}
+	}
+
 	return BufferBudget{
-		BackSeconds:    back,
-		AheadSeconds:   ahead,
-		RetentionSec:   minRetention,
-		TargetDuration: targetDur,
-		BitrateBps:     measuredBps,
+		BackSeconds:       back,
+		AheadSeconds:      ahead,
+		RetentionSec:      retention,
+		MinRetentionSec:   hardMinRet,
+		TargetDuration:    targetDur,
+		BitrateBps:        measuredBps,
+		InFlightReserve:   reserve,
+		MinRequiredBytes:  minRequiredBytes,
+		PreferredMinBytes: preferredMinBytes,
+		RetentionDegraded: retentionDegraded,
+		Infeasible:        false,
 	}
 }
 

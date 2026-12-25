@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { clampTileRect, isCameraTileVisible, resolveEffectiveVoiceVolume } from './mediaSlots.ts'
+import { clampTileRect, isCameraTileVisible, resolveEffectiveVoiceVolume } from '../../frontend/src/mediaSlots.ts'
 
 test('resolveEffectiveVoiceVolume preserves saved volumes across deafen and selective modes', () => {
   const base = {

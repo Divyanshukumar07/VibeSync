@@ -180,15 +180,21 @@ func saveConfig(path string, cfg Config) error {
 
 // CacheStats reports current disk cache state for host Settings UI.
 type CacheStats struct {
-	UsedBytes            int64  `json:"usedBytes"`
-	ConfiguredLimitBytes int64  `json:"configuredLimitBytes"`
-	EffectiveLimitBytes  int64  `json:"effectiveLimitBytes"`
-	CacheLimitMiB        int    `json:"cacheLimitMiB"`
-	Location             string `json:"location"`
-	LowDisk              bool   `json:"lowDisk,omitempty"`
-	ActiveMovie          bool   `json:"activeMovie"`
-	WorkerState          string `json:"workerState,omitempty"`
-	Turnovers            uint64 `json:"turnovers,omitempty"`
+	UsedBytes             int64   `json:"usedBytes"`
+	ConfiguredLimitBytes  int64   `json:"configuredLimitBytes"`
+	EffectiveLimitBytes   int64   `json:"effectiveLimitBytes"`
+	CacheLimitMiB         int     `json:"cacheLimitMiB"`
+	Location              string  `json:"location"`
+	LowDisk               bool    `json:"lowDisk,omitempty"`
+	ActiveMovie           bool    `json:"activeMovie"`
+	WorkerState           string  `json:"workerState,omitempty"`
+	Turnovers             uint64  `json:"turnovers,omitempty"`
+	Constrained           bool    `json:"constrained,omitempty"`
+	Infeasible            bool    `json:"infeasible,omitempty"`
+	MinRequiredBytes      int64   `json:"minRequiredBytes,omitempty"`
+	EffectiveRetentionSec float64 `json:"effectiveRetentionSec,omitempty"`
+	EffectiveAheadSec     float64 `json:"effectiveAheadSec,omitempty"`
+	BackpressureReason    string  `json:"backpressureReason,omitempty"`
 }
 
 // ClearResult reports actual verified reclaimed disk storage.

@@ -7,7 +7,7 @@ import {
   isValidSdpInit,
   toggleSelectiveSpeaker,
   voiceErrorMessage,
-} from './voiceUtils.ts'
+} from '../../frontend/src/voiceUtils.ts'
 
 test('toggleSelectiveSpeaker adds and removes exceptions immutably', () => {
   const initial = ['alice']

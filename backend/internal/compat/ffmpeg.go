@@ -75,12 +75,14 @@ type Engine struct {
 	rootCancel context.CancelFunc
 	closeOnce  sync.Once
 
-	mu           sync.Mutex
-	closed       bool
-	limitMiB     int
-	sessionEpoch uint64
-	active       *Session
-	drainingDirs []string // session dirs awaiting final deletion after locked-file retry
+	mu                sync.Mutex
+	closed            bool
+	limitMiB          int
+	sessionEpoch      uint64
+	active            *Session
+	drainingDirs      []string // session dirs awaiting final deletion after locked-file retry
+	drainingBytes     int64    // cached recursive size of drainingDirs (no disk scan on Stats)
+	rootOverheadBytes int64    // cached size of owner.lock / stray root entries
 }
 
 func exeName(base string) string {
@@ -159,7 +161,7 @@ func openPathsWithConfig(ffmpeg, ffprobe, cacheRoot, configPath string) *Engine 
 	sweepOrphanCaches(cacheRoot, cacheDir, 2*time.Second)
 	cfg := loadConfig(configPath)
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{
+	e := &Engine{
 		ffmpeg:     filepath.Clean(ffmpeg),
 		ffprobe:    filepath.Clean(ffprobe),
 		cacheRoot:  cacheRoot,
@@ -171,6 +173,8 @@ func openPathsWithConfig(ffmpeg, ffprobe, cacheRoot, configPath string) *Engine 
 		rootCancel: cancel,
 		limitMiB:   cfg.CacheLimitMiB,
 	}
+	e.refreshRootOverheadLocked()
+	return e
 }
 
 func hasReparseChild(dir string) bool {
@@ -284,21 +288,18 @@ func (e *Engine) effectiveLimitInfo(usedBytes int64) (configured, effective int6
 	return configured, effective, lowDisk
 }
 
-func (e *Engine) totalTrackedBytesLocked() int64 {
+func (e *Engine) refreshRootOverheadLocked() {
+	if e.cacheDir == "" {
+		e.rootOverheadBytes = 0
+		return
+	}
 	var total int64
+	activeName := ""
 	if e.active != nil {
-		total += e.active.cacheBytes()
+		activeName = filepath.Base(e.active.rootDir)
 	}
-	for _, d := range e.drainingDirs {
-		total += dirSizeRecursive(d)
-	}
-	// Include owner.lock or stray root files without double-counting active session dir.
 	entries, err := os.ReadDir(e.cacheDir)
 	if err == nil {
-		activeName := ""
-		if e.active != nil {
-			activeName = filepath.Base(e.active.rootDir)
-		}
 		for _, ent := range entries {
 			name := ent.Name()
 			if name == activeName {
@@ -322,6 +323,24 @@ func (e *Engine) totalTrackedBytesLocked() int64 {
 			}
 		}
 	}
+	e.rootOverheadBytes = total
+}
+
+func (e *Engine) engineOverheadBytes() int64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.drainingBytes + e.rootOverheadBytes
+}
+
+func (e *Engine) totalTrackedBytesLocked() int64 {
+	var total int64
+	if e.active != nil {
+		total += e.active.cacheBytes()
+	}
+	total += e.drainingBytes + e.rootOverheadBytes
 	return total
 }
 
@@ -334,7 +353,7 @@ func (e *Engine) TotalTrackedBytes() int64 {
 	return e.totalTrackedBytesLocked()
 }
 
-// CacheStats returns current cache usage, configured/effective limits, location, and worker status.
+// CacheStats returns current cache usage, configured/effective limits, budget constraints, and worker status.
 func (e *Engine) Stats() CacheStats {
 	if e == nil {
 		return CacheStats{
@@ -362,6 +381,20 @@ func (e *Engine) Stats() CacheStats {
 	}
 	if sess != nil {
 		st.WorkerState, st.Turnovers = sess.StatusSummary()
+		bps, td, reason := sess.BudgetInputs()
+		b := ComputeBufferBudget(effective, bps, td, 0)
+		st.Constrained = b.RetentionDegraded
+		st.Infeasible = b.Infeasible
+		st.MinRequiredBytes = b.MinRequiredBytes
+		st.EffectiveRetentionSec = b.RetentionSec
+		st.EffectiveAheadSec = b.AheadSeconds
+		if reason != "" {
+			st.BackpressureReason = reason
+		} else if b.Infeasible {
+			st.BackpressureReason = "cap-too-small"
+		} else if b.RetentionDegraded {
+			st.BackpressureReason = "retention-degraded"
+		}
 	}
 	return st
 }
@@ -408,16 +441,23 @@ func (e *Engine) ClearUnusedCache() ClearResult {
 	e.mu.Unlock()
 
 	var remainingDraining []string
+	var remainingDrainingBytes int64
 	for _, d := range draining {
 		r, s := removeDirSafe(d)
 		reclaimed += r
 		skipped += s
 		if s > 0 {
 			remainingDraining = append(remainingDraining, d)
+			remainingDrainingBytes += dirSizeRecursive(d)
 		}
 	}
 	e.mu.Lock()
 	e.drainingDirs = append(e.drainingDirs, remainingDraining...)
+	e.drainingBytes += remainingDrainingBytes
+	if len(draining) > 0 && len(remainingDraining) == 0 && len(e.drainingDirs) == 0 {
+		e.drainingBytes = 0
+	}
+	e.refreshRootOverheadLocked()
 	e.mu.Unlock()
 
 	if sess != nil {
@@ -459,7 +499,10 @@ func (e *Engine) ClearUnusedCache() ClearResult {
 	// Safely sweep abandoned sibling caches owned by crashed VibeSync instances.
 	sweepOrphanCaches(e.cacheRoot, e.cacheDir, 2*time.Second)
 
-	remaining := e.TotalTrackedBytes()
+	e.mu.Lock()
+	e.refreshRootOverheadLocked()
+	remaining := e.totalTrackedBytesLocked()
+	e.mu.Unlock()
 	return ClearResult{
 		ReclaimedBytes:       reclaimed,
 		RemainingUsedBytes:   remaining,
@@ -720,44 +763,56 @@ func (e *Engine) findNextKeyframe(ctx context.Context, sourcePath string, target
 	}
 	mergedCtx, mergedCancel := mergeCancel(ctx, e.rootCtx)
 	defer mergedCancel()
-	start := math.Max(0, targetSec-0.25)
-	end := targetSec + 30.0
-	pctx, cancel := context.WithTimeout(mergedCtx, probeTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(pctx, e.ffprobe,
-		"-v", "error",
-		"-protocol_whitelist", "file",
-		"-read_intervals", fmt.Sprintf("%.3f%%%.3f", start, end),
-		"-select_streams", "v:0",
-		"-show_entries", "packet=pts_time,flags",
-		"-of", "csv=p=0",
-		sourcePath,
-	)
-	hideWindow(cmd)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		return 0, false
-	}
-	e.job.attach(cmd)
-	if err := cmd.Wait(); err != nil {
-		return 0, false
-	}
-	found := false
-	best := 0.0
-	for _, line := range strings.Split(out.String(), "\n") {
-		parts := strings.Split(strings.TrimSpace(line), ",")
-		if len(parts) < 2 || !strings.Contains(parts[1], "K") || parts[0] == "N/A" {
+	for _, lookahead := range []float64{30.0, 90.0} {
+		if mergedCtx.Err() != nil {
+			return 0, false
+		}
+		start := math.Max(0, targetSec-0.25)
+		end := targetSec + lookahead
+		pctx, cancel := context.WithTimeout(mergedCtx, probeTimeout)
+		cmd := exec.CommandContext(pctx, e.ffprobe,
+			"-v", "error",
+			"-protocol_whitelist", "file",
+			"-read_intervals", fmt.Sprintf("%.3f%%%.3f", start, end),
+			"-select_streams", "v:0",
+			"-show_entries", "packet=pts_time,flags",
+			"-of", "csv=p=0",
+			sourcePath,
+		)
+		hideWindow(cmd)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = io.Discard
+		err := cmd.Start()
+		if err == nil {
+			e.job.attach(cmd)
+			err = cmd.Wait()
+		}
+		cancel()
+		if err != nil {
+			if mergedCtx.Err() != nil {
+				return 0, false
+			}
 			continue
 		}
-		t, perr := strconv.ParseFloat(parts[0], 64)
-		if perr == nil && !math.IsNaN(t) && t >= targetSec-0.05 && (!found || t < best) {
-			best = t
-			found = true
+		found := false
+		best := 0.0
+		for _, line := range strings.Split(out.String(), "\n") {
+			parts := strings.Split(strings.TrimSpace(line), ",")
+			if len(parts) < 2 || !strings.Contains(parts[1], "K") || parts[0] == "N/A" {
+				continue
+			}
+			t, perr := strconv.ParseFloat(parts[0], 64)
+			if perr == nil && !math.IsNaN(t) && t >= targetSec-0.05 && (!found || t < best) {
+				best = t
+				found = true
+			}
+		}
+		if found {
+			return best, true
 		}
 	}
-	return best, found
+	return 0, false
 }
 
 type generation struct {
@@ -773,29 +828,35 @@ type generation struct {
 	workerCancel   context.CancelFunc
 	workerDone     chan struct{}
 	workerRunning  bool
-	workerReason   string // "seek", "paused", "ahead-cap", "pressure", "eof", "error", "shutdown"
+	workerReason   string // "seek", "paused", "ahead-cap", "pressure", "cap-too-small", "eof", "error", "shutdown"
 	batchID        uint64
 	nextSeq        uint64
 	crashCount     int
 	nextRetryAt    time.Time
 	lastStartAt    time.Time
+	lastStopAt     time.Time
 	eof            bool
 	superseded     bool
 	pressurePaused bool
+	maxSegDur      float64
 
 	segs                   map[uint64]*storedSegment
 	published              []*storedSegment
 	inits                  map[uint64]*storedInit
 	evictedDiscontinuities uint64
 	turnovers              uint64
-	seenSegNames           map[string]map[string]bool // batchDir -> segName -> seen
+	seenSegNames           map[uint64]map[string]bool // batchID -> segName -> seen
+	segBytes               int64
+	initBytes              int64
+	untrackedBytes         int64
+	batchUntracked         map[uint64]int64
 
 	refs      int
 	retiredAt time.Time
 	lastRead  time.Time
 	readyCh   chan struct{} // closed and replaced whenever playlist becomes ready / state turns terminal
 	deleted   bool
-	extraDisk int64 // residual bytes awaiting deletion
+	extraDisk int64 // residual bytes awaiting deletion (also used by synthetic fault tests)
 }
 
 func (g *generation) signalReadyLocked() {
@@ -805,20 +866,22 @@ func (g *generation) signalReadyLocked() {
 	}
 }
 
+func (g *generation) effTargetDurLocked() int {
+	td := int(math.Ceil(g.maxSegDur))
+	if td < segmentSeconds {
+		return segmentSeconds
+	}
+	return td
+}
+
 func (g *generation) totalDiskLocked() int64 {
 	if g.deleted {
 		return 0
 	}
-	var total int64
-	for _, s := range g.segs {
-		total += s.diskSize
+	total := g.segBytes + g.initBytes + g.untrackedBytes + g.extraDisk
+	if total < 0 {
+		return 0
 	}
-	for _, in := range g.inits {
-		if !in.deleted {
-			total += in.diskSize
-		}
-	}
-	total += g.extraDisk
 	return total
 }
 
@@ -1014,6 +1077,19 @@ func (s *Session) StatusSummary() (state string, turnovers uint64) {
 	return string(s.active.state), s.active.turnovers
 }
 
+func (s *Session) BudgetInputs() (bps float64, targetDur int, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	td := segmentSeconds
+	if s.active != nil {
+		td = s.active.effTargetDurLocked()
+		if s.active.workerReason == "cap-too-small" || s.active.workerReason == "pressure" || s.active.workerReason == "disk-full" {
+			reason = s.active.workerReason
+		}
+	}
+	return s.avgBps, td, reason
+}
+
 func (s *Session) avgBitrateBps() float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1103,8 +1179,8 @@ func (s *Session) syncPlayback(ctx context.Context, position float64, force bool
 			return cur.id, cur.offset, nil
 		}
 	}
-	// Check low disk before spawning a new generation.
-	used := s.totalBytesLocked()
+	// Check low disk before spawning a new generation (accounting for engine draining/root bytes).
+	used := s.totalBytesLocked() + s.engine.engineOverheadBytes()
 	_, effLimit, lowDisk := s.engine.effectiveLimitInfo(used)
 	if lowDisk && effLimit < minResumeHeadroom {
 		return 0, 0, ErrLowDisk
@@ -1129,28 +1205,47 @@ func (s *Session) syncPlayback(ctx context.Context, position float64, force bool
 		return 0, 0, errors.New("Could not prepare media cache.")
 	}
 	g := &generation{
-		id:           id,
-		dir:          dir,
-		offset:       kf,
-		windowStart:  kf,
-		windowEnd:    kf,
-		state:        WorkerStarting,
-		segs:         make(map[uint64]*storedSegment),
-		inits:        make(map[uint64]*storedInit),
-		seenSegNames: make(map[string]map[string]bool),
-		lastRead:     time.Now(),
-		readyCh:      make(chan struct{}),
+		id:             id,
+		dir:            dir,
+		offset:         kf,
+		windowStart:    kf,
+		windowEnd:      kf,
+		state:          WorkerStarting,
+		segs:           make(map[uint64]*storedSegment),
+		inits:          make(map[uint64]*storedInit),
+		seenSegNames:   make(map[uint64]map[string]bool),
+		batchUntracked: make(map[uint64]int64),
+		lastRead:       time.Now(),
+		readyCh:        make(chan struct{}),
 	}
 	s.gens[id] = g
 	s.active = g
 	s.playheadPos = position
 	s.playheadUpdatedAt = time.Now()
-	s.startBatchLocked(g, kf, 0)
+	s.startBatchLocked(g, kf, 0, 1.5, 10.0)
 	s.evictLocked(false)
 	return g.id, g.offset, nil
 }
 
-func (s *Session) startBatchLocked(g *generation, startOffset float64, batchID uint64) {
+func (s *Session) recordWorkerFailureLocked(g *generation, reason string, pressure bool) {
+	g.state = WorkerFailed
+	g.workerReason = reason
+	g.lastStopAt = time.Now()
+	if pressure {
+		g.pressurePaused = true
+	}
+	if time.Since(g.lastStartAt) >= 10*time.Second {
+		g.crashCount = 0
+	}
+	g.crashCount++
+	backoff := time.Duration(1000*(1<<min(g.crashCount-1, 2))) * time.Millisecond
+	if backoff > 4*time.Second {
+		backoff = 4 * time.Second
+	}
+	g.nextRetryAt = time.Now().Add(backoff)
+}
+
+func (s *Session) startBatchLocked(g *generation, startOffset float64, batchID uint64, readRate float64, burstSec float64) {
 	if s.closed || g.superseded || g.eof || g.workerRunning {
 		return
 	}
@@ -1162,8 +1257,7 @@ func (s *Session) startBatchLocked(g *generation, startOffset float64, batchID u
 	}
 	batchDir := filepath.Join(g.dir, fmt.Sprintf("b%d", batchID))
 	if err := os.MkdirAll(batchDir, 0700); err != nil {
-		g.state = WorkerFailed
-		g.workerReason = "mkdir-error"
+		s.recordWorkerFailureLocked(g, "mkdir-error", false)
 		g.signalReadyLocked()
 		return
 	}
@@ -1180,7 +1274,7 @@ func (s *Session) startBatchLocked(g *generation, startOffset float64, batchID u
 		g.state = WorkerStarting
 	}
 	startSeq := g.nextSeq
-	go s.runBatch(ctx, g, tok, batchDir, batchID, startOffset, startSeq)
+	go s.runBatch(ctx, g, tok, batchDir, batchID, startOffset, startSeq, readRate, burstSec)
 }
 
 func (s *Session) runBatch(
@@ -1191,11 +1285,14 @@ func (s *Session) runBatch(
 	batchID uint64,
 	startOffset float64,
 	startSeq uint64,
+	readRate float64,
+	burstSec float64,
 ) {
 	defer func() {
 		s.mu.Lock()
 		if g.workerID == tok.WorkerID {
 			g.workerRunning = false
+			g.lastStopAt = time.Now()
 			if g.workerDone != nil {
 				close(g.workerDone)
 				g.workerDone = nil
@@ -1215,10 +1312,14 @@ func (s *Session) runBatch(
 		// FFmpeg trims audio to -ss while dropping video back to the prior keyframe.
 		args = append(args, "-noaccurate_seek", "-ss", fmt.Sprintf("%.6f", startOffset))
 	}
-	// Adaptive steady-state readrate (1.5x + 10s initial burst) avoids runaway CPU/cache
-	// fill while keeping generous headroom ahead of real-time playback.
+	if readRate < 1.05 {
+		readRate = 1.5
+	}
+	args = append(args, "-readrate", fmt.Sprintf("%.2f", readRate))
+	if burstSec > 0.1 {
+		args = append(args, "-readrate_initial_burst", fmt.Sprintf("%.1f", burstSec))
+	}
 	args = append(args,
-		"-readrate", "1.5", "-readrate_initial_burst", "10",
 		"-i", s.sourcePath,
 		"-map", "0:v:0",
 		"-map", fmt.Sprintf("0:a:%d", s.info.AudioIndex),
@@ -1244,20 +1345,20 @@ func (s *Session) runBatch(
 	if err := cmd.Start(); err != nil {
 		s.mu.Lock()
 		if g.workerID == tok.WorkerID {
-			g.state = WorkerFailed
-			g.workerReason = "start-error"
+			s.recordWorkerFailureLocked(g, "start-error", false)
 		}
 		s.mu.Unlock()
 		return
 	}
 	s.engine.job.attach(cmd)
 
-	// Poll FFmpeg's atomically-written batch.m3u8 for newly completed segments.
+	// Poll the single active batchDir every 100ms (flat non-recursive read) so
+	// both newly finalized segments and in-flight .tmp writes stay accurately tracked.
 	stopPoll := make(chan struct{})
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
-		ticker := time.NewTicker(200 * time.Millisecond)
+		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -1266,7 +1367,7 @@ func (s *Session) runBatch(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.ingestBatchPlaylist(g, tok, batchDir, batchID, startOffset)
+				s.scanAndIngestBatch(g, tok, batchDir, batchID, startOffset, false)
 			}
 		}
 	}()
@@ -1274,8 +1375,8 @@ func (s *Session) runBatch(
 	err := cmd.Wait()
 	close(stopPoll)
 	<-pollDone
-	// Final ingest captures any segment flushed right as FFmpeg exited.
-	batchEnded := s.ingestBatchPlaylist(g, tok, batchDir, batchID, startOffset)
+	// Final ingest captures segments flushed right as FFmpeg exited, then sweeps leftovers.
+	batchEnded := s.scanAndIngestBatch(g, tok, batchDir, batchID, startOffset, true)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1286,139 +1387,265 @@ func (s *Session) runBatch(
 	switch {
 	case g.superseded || s.closed:
 		g.state = WorkerSuperseded
-	case reason == "pressure":
+	case reason == "pressure" || reason == "cap-too-small":
 		g.state = WorkerPressureStopped
 		g.pressurePaused = true
+		g.lastStopAt = time.Now()
+		g.nextRetryAt = time.Now().Add(1 * time.Second)
 	case reason == "paused" || reason == "ahead-cap":
 		// Intentional pause/ahead throttle: NOT EOF and NOT a failure.
 		g.state = WorkerProducing
+		g.lastStopAt = time.Now()
 	case err == nil && (batchEnded || ctx.Err() == nil):
 		g.eof = true
 		g.state = WorkerCompleted
 		g.workerReason = "eof"
 	case ctx.Err() != nil:
-		if reason == "pressure" {
+		if reason == "pressure" || reason == "cap-too-small" {
 			g.state = WorkerPressureStopped
 			g.pressurePaused = true
+			g.lastStopAt = time.Now()
+			g.nextRetryAt = time.Now().Add(1 * time.Second)
 		} else {
 			g.state = WorkerSuperseded
 		}
 	default:
-		// Unexpected non-zero exit without cancellation.
-		g.state = WorkerFailed
+		// Unexpected non-zero exit without cancellation (disk-full also gets backoff).
 		if isDiskFullErr(err) {
-			g.workerReason = "disk-full"
-			g.pressurePaused = true
+			s.recordWorkerFailureLocked(g, "disk-full", true)
 		} else {
-			g.workerReason = "ffmpeg-exit"
-		}
-		if time.Since(g.lastStartAt) >= 10*time.Second {
-			g.crashCount = 0
-		}
-		g.crashCount++
-		if g.crashCount <= maxCrashRetries && !g.pressurePaused {
-			backoff := time.Duration(500*(1<<(g.crashCount-1))) * time.Millisecond
-			if backoff > 4*time.Second {
-				backoff = 4 * time.Second
-			}
-			g.nextRetryAt = time.Now().Add(backoff)
+			s.recordWorkerFailureLocked(g, "ffmpeg-exit", false)
 		}
 	}
 }
 
-func (s *Session) ingestBatchPlaylist(g *generation, tok WorkerToken, batchDir string, batchID uint64, batchStartOffset float64) bool {
-	playlistPath := filepath.Join(batchDir, "batch.m3u8")
-	segs, ended := parseBatchPlaylist(playlistPath)
-	if len(segs) == 0 {
-		return ended
+func (g *generation) setBatchUntrackedLocked(batchID uint64, size int64) {
+	if size < 0 {
+		size = 0
 	}
-	initPath := filepath.Join(batchDir, "init.mp4")
-	initInfo, initErr := os.Lstat(initPath)
-	if initErr != nil || !initInfo.Mode().IsRegular() || isReparsePoint(initPath) {
-		return ended
+	if g.batchUntracked == nil {
+		g.batchUntracked = make(map[uint64]int64)
 	}
-	initName := fmt.Sprintf("init-%d.mp4", batchID)
+	prev := g.batchUntracked[batchID]
+	if size == 0 {
+		delete(g.batchUntracked, batchID)
+	} else {
+		g.batchUntracked[batchID] = size
+	}
+	g.untrackedBytes += size - prev
+	if g.untrackedBytes < 0 {
+		g.untrackedBytes = 0
+	}
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || g.workerID != tok.WorkerID || g.superseded {
-		return ended
-	}
-	if _, exists := g.inits[batchID]; !exists {
-		g.inits[batchID] = &storedInit{
-			batch:    batchID,
-			name:     initName,
-			path:     initPath,
-			diskSize: alignToBlock(initInfo.Size()),
+func (g *generation) cleanupBatchLeftoversLocked(batchDir string, batchID uint64, removeDirIfEmpty bool) {
+	entries, err := os.ReadDir(batchDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			g.setBatchUntrackedLocked(batchID, 0)
+			delete(g.seenSegNames, batchID)
 		}
+		return
 	}
-	seen := g.seenSegNames[batchDir]
-	if seen == nil {
-		seen = make(map[string]bool)
-		g.seenSegNames[batchDir] = seen
-	}
-	// Compute cumulative source time strictly from finalized segments in this batch.
-	cumDur := 0.0
-	added := false
-	for i, ps := range segs {
-		segStart := batchStartOffset + cumDur
-		cumDur += ps.duration
-		if seen[ps.name] {
+	in := g.inits[batchID]
+	seen := g.seenSegNames[batchID]
+	var residual int64
+	for _, ent := range entries {
+		name := ent.Name()
+		p := filepath.Join(batchDir, name)
+		if ent.Type()&os.ModeSymlink != 0 || isReparsePoint(p) {
 			continue
 		}
-		segPath := filepath.Join(batchDir, ps.name)
-		st, serr := os.Lstat(segPath)
-		if serr != nil || !st.Mode().IsRegular() || isReparsePoint(segPath) {
+		if ent.IsDir() {
+			residual += dirSizeRecursive(p)
 			continue
 		}
-		seen[ps.name] = true
-		seq := parseSegNumber(ps.name, g.nextSeq)
-		if seq >= g.nextSeq {
-			g.nextSeq = seq + 1
+		// Keep tracked init.mp4 and live ingested segments; delete temp/m3u8/un-ingested junk.
+		if name == "init.mp4" && in != nil && !in.deleted {
+			continue
 		}
-		meta := SegmentMeta{
-			Key: AssetKey{
-				MovieID:    s.movieID,
-				Generation: g.id,
-				Kind:       AssetSegment,
-				Seq:        seq,
-				Batch:      batchID,
-			},
-			SourceStart:   segStart,
-			Duration:      ps.duration,
-			Discontinuity: batchID > 0 && i == 0,
-			Size:          st.Size(),
-		}
-		ss := &storedSegment{
-			meta:      meta,
-			path:      segPath,
-			batch:     batchID,
-			initName:  initName,
-			diskSize:  alignToBlock(st.Size()),
-			published: true,
-		}
-		g.segs[seq] = ss
-		g.published = append(g.published, ss)
-		if len(g.published) == 1 {
-			g.windowStart = ss.meta.SourceStart
-		}
-		segEnd := ss.meta.SourceStart + ss.meta.Duration
-		if segEnd > g.windowEnd {
-			g.windowEnd = segEnd
-		}
-		if rel := g.windowEnd - g.offset; rel > g.maxDuration {
-			g.maxDuration = rel
-		}
-		// Update rolling bitrate estimate from real finalized segment bytes.
-		if ps.duration > 0.2 {
-			bps := float64(st.Size()) * 8.0 / ps.duration
-			if s.avgBps <= 0 {
-				s.avgBps = bps
-			} else {
-				s.avgBps = s.avgBps*0.7 + bps*0.3
+		if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".m4s") {
+			seq := parseSegNumber(name, math.MaxUint64)
+			if seg := g.segs[seq]; seg != nil && seg.batch == batchID {
+				continue
+			}
+			if seen != nil && seen[name] {
+				// Already evicted; skip here so only un-ingested junk is cleaned.
+				continue
 			}
 		}
-		added = true
+		if ok, _ := removeWithRetry(p); !ok {
+			if info, serr := os.Lstat(p); serr == nil && info.Mode().IsRegular() {
+				residual += alignToBlock(info.Size())
+			}
+		}
+	}
+	g.setBatchUntrackedLocked(batchID, residual)
+	if removeDirIfEmpty && residual == 0 && (in == nil || in.deleted) {
+		hasLiveSeg := false
+		for _, seg := range g.segs {
+			if seg.batch == batchID {
+				hasLiveSeg = true
+				break
+			}
+		}
+		if !hasLiveSeg {
+			if err := os.Remove(batchDir); err == nil || os.IsNotExist(err) {
+				delete(g.seenSegNames, batchID)
+			}
+		}
+	}
+}
+
+func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir string, batchID uint64, batchStartOffset float64, cleanupLeftovers bool) bool {
+	// Step 1 (outside s.mu): parse batch.m3u8 first, then read flat directory entries.
+	playlistPath := filepath.Join(batchDir, "batch.m3u8")
+	segs, ended := parseBatchPlaylist(playlistPath)
+	entries, dirErr := os.ReadDir(batchDir)
+	fileSizes := make(map[string]int64, len(entries))
+	if dirErr == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			name := ent.Name()
+			p := filepath.Join(batchDir, name)
+			if isReparsePoint(p) {
+				continue
+			}
+			// Call Lstat on .tmp files to reduce NTFS WIN32_FIND_DATA size lag on open handles.
+			if strings.HasSuffix(name, ".tmp") {
+				if st, serr := os.Lstat(p); serr == nil && st.Mode().IsRegular() {
+					fileSizes[name] = alignToBlock(st.Size())
+				} else if os.IsNotExist(serr) {
+					finalName := strings.TrimSuffix(name, ".tmp")
+					if st2, serr2 := os.Lstat(filepath.Join(batchDir, finalName)); serr2 == nil && st2.Mode().IsRegular() {
+						fileSizes[finalName] = alignToBlock(st2.Size())
+					}
+				}
+				continue
+			}
+			if info, ierr := ent.Info(); ierr == nil && info.Mode().IsRegular() {
+				fileSizes[name] = alignToBlock(info.Size())
+			}
+		}
+	}
+	initName := fmt.Sprintf("init-%d.mp4", batchID)
+	initPath := filepath.Join(batchDir, "init.mp4")
+
+	s.mu.Lock()
+	if s.closed || g.workerID != tok.WorkerID || g.superseded || g.deleted {
+		s.mu.Unlock()
+		return ended
+	}
+	seen := g.seenSegNames[batchID]
+	if seen == nil {
+		seen = make(map[string]bool)
+		g.seenSegNames[batchID] = seen
+	}
+	added := false
+	// Step 2: ingest init.mp4 and newly published segments using Step-1 sizes (no syscalls under s.mu).
+	if len(segs) > 0 {
+		if initSz, ok := fileSizes["init.mp4"]; ok {
+			if _, exists := g.inits[batchID]; !exists {
+				g.inits[batchID] = &storedInit{
+					batch:    batchID,
+					name:     initName,
+					path:     initPath,
+					diskSize: initSz,
+				}
+				g.initBytes += initSz
+			}
+		}
+		cumDur := 0.0
+		for i, ps := range segs {
+			segStart := batchStartOffset + cumDur
+			cumDur += ps.duration
+			if seen[ps.name] {
+				continue
+			}
+			diskSz, ok := fileSizes[ps.name]
+			if !ok {
+				continue
+			}
+			seen[ps.name] = true
+			seq := parseSegNumber(ps.name, g.nextSeq)
+			if seq >= g.nextSeq {
+				g.nextSeq = seq + 1
+			}
+			meta := SegmentMeta{
+				Key: AssetKey{
+					MovieID:    s.movieID,
+					Generation: g.id,
+					Kind:       AssetSegment,
+					Seq:        seq,
+					Batch:      batchID,
+				},
+				SourceStart:   segStart,
+				Duration:      ps.duration,
+				Discontinuity: batchID > 0 && i == 0,
+				Size:          diskSz,
+			}
+			ss := &storedSegment{
+				meta:      meta,
+				path:      filepath.Join(batchDir, ps.name),
+				batch:     batchID,
+				initName:  initName,
+				diskSize:  diskSz,
+				published: true,
+			}
+			g.segs[seq] = ss
+			g.segBytes += diskSz
+			g.published = append(g.published, ss)
+			if ps.duration > g.maxSegDur {
+				g.maxSegDur = ps.duration
+			}
+			if len(g.published) == 1 {
+				g.windowStart = ss.meta.SourceStart
+			}
+			segEnd := ss.meta.SourceStart + ss.meta.Duration
+			if segEnd > g.windowEnd {
+				g.windowEnd = segEnd
+			}
+			if rel := g.windowEnd - g.offset; rel > g.maxDuration {
+				g.maxDuration = rel
+			}
+			// Update rolling bitrate estimate from real finalized segment bytes.
+			if ps.duration > 0.2 {
+				bps := float64(diskSz) * 8.0 / ps.duration
+				if s.avgBps <= 0 {
+					s.avgBps = bps
+				} else {
+					s.avgBps = s.avgBps*0.7 + bps*0.3
+				}
+			}
+			added = true
+		}
+	}
+
+	// Step 3 (same lock hold): account for every non-ingested file (.tmp, batch.m3u8,
+	// un-ingested seg-*.m4s, early init.mp4) without double-counting tracked or evicted files.
+	in := g.inits[batchID]
+	var untracked int64
+	for name, sz := range fileSizes {
+		if name == "init.mp4" && in != nil {
+			continue
+		}
+		if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".m4s") {
+			seq := parseSegNumber(name, math.MaxUint64)
+			if seg := g.segs[seq]; seg != nil && seg.batch == batchID {
+				continue
+			}
+			if seen[name] {
+				continue
+			}
+		}
+		untracked += sz
+	}
+	g.setBatchUntrackedLocked(batchID, untracked)
+
+	if cleanupLeftovers {
+		g.cleanupBatchLeftoversLocked(batchDir, batchID, false)
 	}
 	if added {
 		if g.state == WorkerStarting {
@@ -1428,6 +1655,14 @@ func (s *Session) ingestBatchPlaylist(g *generation, tok WorkerToken, batchDir s
 			g.crashCount = 0
 		}
 		g.signalReadyLocked()
+	}
+	used := s.totalBytesLocked() + s.engine.engineOverheadBytes()
+	_, effLimit, _ := s.engine.effectiveLimitInfo(used)
+	reserve := computeInFlightReserve(s.avgBps, g.effTargetDurLocked())
+	wake := added || used >= effLimit-reserve
+	s.mu.Unlock()
+	if wake {
+		s.TriggerMaintenance()
 	}
 	return ended
 }
@@ -1469,18 +1704,33 @@ func (s *Session) runMaintenance() {
 	overCap, effLimit, lowDisk := s.evictLocked(false)
 	cur := s.active
 	playing := s.playing
-	pos := s.currentPosLocked(time.Now())
-	pausedLong := !playing && !s.pausedSince.IsZero() && time.Since(s.pausedSince) >= pauseStopGrace
+	now := time.Now()
+	pos := s.currentPosLocked(now)
+	pausedLong := !playing && !s.pausedSince.IsZero() && now.Sub(s.pausedSince) >= pauseStopGrace
 	lag := 0.0
 	if s.minViewerPos > 0 && s.minViewerPos < pos {
 		lag = pos - s.minViewerPos
 	}
-	budget := ComputeBufferBudget(effLimit, s.avgBps, segmentSeconds, lag)
+	effTD := segmentSeconds
+	if cur != nil {
+		effTD = cur.effTargetDurLocked()
+	}
+	budget := ComputeBufferBudget(effLimit, s.avgBps, effTD, lag)
+	resumeLead := budget.ResumeLeadSeconds()
+	overhead := s.engine.engineOverheadBytes()
+	usedNow := s.totalBytesLocked() + overhead
+	avgSegBytes := (budget.BitrateBps / 8.0) * float64(budget.TargetDuration)
+	resumeHeadroom := max(int64(minResumeHeadroom), int64(math.Ceil(avgSegBytes*1.5)))
 
-	// Decide whether active FFmpeg worker should stop (ahead-cap, pause, or post-eviction pressure).
+	// Decide whether active FFmpeg worker should stop (infeasible cap, pressure, pause, or ahead-cap).
 	if cur != nil && cur.workerRunning && cur.workerCancel != nil {
 		ahead := cur.windowEnd - pos
 		switch {
+		case budget.Infeasible:
+			cur.workerReason = "cap-too-small"
+			cur.workerCancel()
+			s.mu.Unlock()
+			return
 		case overCap || lowDisk:
 			cur.workerReason = "pressure"
 			cur.workerCancel()
@@ -1499,26 +1749,36 @@ func (s *Session) runMaintenance() {
 		}
 	}
 
-	// Decide whether to start a continuation batch (after ahead-cap, pause-resume,
-	// post-eviction pressure relief, or bounded crash retry).
+	// Decide whether to start a continuation batch (after ahead-cap dwell, pause-resume,
+	// post-eviction pressure relief, or bounded crash retry). Never thrash an infeasible cap.
 	needContinue := false
 	resumeFrom := 0.0
+	contRate := 1.5
+	contBurst := 0.0
 	if cur != nil && !cur.workerRunning && !cur.superseded && !cur.eof {
 		ahead := cur.windowEnd - pos
-		resumeLead := math.Max(14.0, budget.AheadSeconds*0.55)
-		freeBudget := effLimit - s.totalBytesLocked()
-		canRetry := cur.state != WorkerFailed || (cur.crashCount <= maxCrashRetries && time.Now().After(cur.nextRetryAt))
-		if playing && !lowDisk && freeBudget >= minResumeHeadroom && canRetry {
+		freeBudget := effLimit - usedNow
+		canRetry := cur.state != WorkerFailed || (cur.crashCount <= maxCrashRetries && now.After(cur.nextRetryAt))
+		minStopDwell := time.Duration(math.Max(1.0, float64(effTD)*0.5) * float64(time.Second))
+		starving := ahead <= math.Min(resumeLead, float64(effTD))
+		dwellOK := cur.lastStopAt.IsZero() || now.Sub(cur.lastStopAt) >= minStopDwell || starving
+		retryOK := cur.nextRetryAt.IsZero() || now.After(cur.nextRetryAt)
+		if playing && !lowDisk && !budget.Infeasible && canRetry && retryOK && freeBudget >= resumeHeadroom {
 			if cur.pressurePaused {
-				// Only resume from PressureStopped once headroom returned AND viewer approaches end.
 				if ahead <= resumeLead {
 					needContinue = true
 					resumeFrom = cur.windowEnd
 				}
-			} else if ahead <= resumeLead {
+			} else if ahead <= resumeLead && dwellOK {
 				needContinue = true
 				resumeFrom = cur.windowEnd
 			}
+		}
+		if needContinue {
+			// Keep 1.5x readrate and at least one segment (2s) initial burst so tight
+			// 256 MiB high-bitrate windows finish their first continuation segment before starving.
+			contRate = 1.5
+			contBurst = math.Min(4.0, math.Max(2.0, budget.AheadSeconds-ahead))
 		}
 	}
 	srcPath := s.sourcePath
@@ -1528,22 +1788,39 @@ func (s *Session) runMaintenance() {
 		ctx, cancel := context.WithTimeout(s.engine.rootCtx, probeTimeout)
 		kf, ok := s.engine.findNextKeyframe(ctx, srcPath, resumeFrom)
 		cancel()
-		if !ok {
-			kf = resumeFrom
-		}
 		s.mu.Lock()
 		if !s.closed && s.active == cur && cur != nil && !cur.workerRunning && !cur.superseded && !cur.eof {
+			now2 := time.Now()
+			if !ok {
+				if s.info.Duration > 0 && s.info.Duration-resumeFrom <= 30.0 {
+					cur.eof = true
+					cur.state = WorkerCompleted
+					cur.workerReason = "eof"
+					cur.signalReadyLocked()
+					s.mu.Unlock()
+					return
+				}
+				s.recordWorkerFailureLocked(cur, "keyframe-missing", false)
+				s.mu.Unlock()
+				return
+			}
 			if s.info.Duration > 0 && kf >= s.info.Duration-0.25 {
 				cur.eof = true
 				cur.state = WorkerCompleted
 				cur.workerReason = "eof"
 				cur.signalReadyLocked()
-			} else {
-				// Re-check effective limit after keyframe lookup before starting worker.
-				_, eff2, low2 := s.engine.effectiveLimitInfo(s.totalBytesLocked())
-				if !low2 && eff2-s.totalBytesLocked() >= minResumeHeadroom {
-					s.startBatchLocked(cur, kf, cur.batchID+1)
-				}
+				s.mu.Unlock()
+				return
+			}
+			// Re-validate playback state, hysteresis, retry backoff, feasibility, and fresh headroom post-probe.
+			pos2 := s.currentPosLocked(now2)
+			ahead2 := cur.windowEnd - pos2
+			used2 := s.totalBytesLocked() + s.engine.engineOverheadBytes()
+			_, eff2, low2 := s.engine.effectiveLimitInfo(used2)
+			b2 := ComputeBufferBudget(eff2, s.avgBps, cur.effTargetDurLocked(), lag)
+			canRetry2 := cur.state != WorkerFailed || (cur.crashCount <= maxCrashRetries && now2.After(cur.nextRetryAt))
+			if s.playing && !low2 && !b2.Infeasible && canRetry2 && ahead2 <= b2.ResumeLeadSeconds() && eff2-used2 >= resumeHeadroom {
+				s.startBatchLocked(cur, kf, cur.batchID+1, contRate, contBurst)
 			}
 		}
 		s.mu.Unlock()
@@ -1628,42 +1905,63 @@ func (s *Session) evictLocked(waiveGrace bool) (overCap bool, effLimit int64, lo
 			g.segs = nil
 			g.published = nil
 			g.inits = nil
+			g.segBytes = 0
+			g.initBytes = 0
+			g.untrackedBytes = 0
+			g.batchUntracked = nil
 			g.extraDisk = 0
 		} else {
 			g.segs = nil
 			g.published = nil
 			g.inits = nil
+			g.segBytes = 0
+			g.initBytes = 0
+			g.untrackedBytes = 0
+			g.batchUntracked = nil
 			g.extraDisk = dirSizeRecursive(g.dir)
 			s.pendingDelete = append(s.pendingDelete, g)
 		}
-		used = s.totalBytesLocked()
+		used = s.totalBytesLocked() + s.engine.engineOverheadBytes()
 	}
 
-	// Phase D: slide active generation's published window and remove RFC 8216-expired segments.
+	// Phase D: slide active generation's published window and remove retention-expired segments.
 	if cur := s.active; cur != nil && len(cur.published) > 0 {
 		livePos := s.currentPosLocked(now)
 		lag := 0.0
 		if s.minViewerPos > 0 && s.minViewerPos < livePos {
 			lag = livePos - s.minViewerPos
 		}
-		budget := ComputeBufferBudget(effLimit, s.avgBps, segmentSeconds, lag)
+		effTD := cur.effTargetDurLocked()
+		budget := ComputeBufferBudget(effLimit, s.avgBps, effTD, lag)
 		floor := livePos
 		if s.minViewerPos > 0 && s.minViewerPos < floor {
 			floor = s.minViewerPos
 		}
-		// Never evict the segment currently at or just behind the playhead while paused or playing.
-		safeFloor := math.Max(0, floor-8.0)
+		safeBack := 8.0
+		if budget.RetentionDegraded || budget.Infeasible || used > effLimit {
+			safeBack = math.Min(8.0, budget.BackSeconds)
+		}
+		safeFloor := math.Max(0, floor-safeBack)
 		keepBack := budget.BackSeconds
 		if used > effLimit {
-			keepBack = math.Max(float64(minPublishedSegs*segmentSeconds), keepBack*0.5)
+			keepBack = math.Max(float64(2*effTD), keepBack*0.5)
 		}
+		publishedDur := 0.0
+		for _, ps := range cur.published {
+			publishedDur += ps.meta.Duration
+		}
+		minPublishedDur := float64(3 * effTD)
 		for len(cur.published) > minPublishedSegs {
 			first := cur.published[0]
+			if !budget.Infeasible && used <= effLimit && publishedDur-first.meta.Duration < minPublishedDur {
+				break
+			}
 			segEnd := first.meta.SourceStart + first.meta.Duration
 			behindBy := cur.windowEnd - segEnd
 			if behindBy < keepBack || segEnd >= safeFloor {
 				break
 			}
+			publishedDur -= first.meta.Duration
 			first.published = false
 			first.retiredAt = now
 			if first.meta.Discontinuity {
@@ -1673,12 +1971,13 @@ func (s *Session) evictLocked(waiveGrace bool) (overCap bool, effLimit int64, lo
 			cur.windowStart = cur.published[0].meta.SourceStart
 			cur.turnovers++
 		}
-		// Delete retired segments only after RFC 8216 retention >= max(3*targetDur, 18s) AND refs == 0.
+		// Consistent retention contract: keep retired segments for budget.RetentionSec,
+		// relaxing under waiveGrace/pressure ONLY down to hardMinRet = 3 * effTD (never below).
 		minRet := time.Duration(budget.RetentionSec * float64(time.Second))
 		if waiveGrace || used > effLimit {
-			rfcFloor := time.Duration(max(3*segmentSeconds, 18)) * time.Second
-			if minRet > rfcFloor {
-				minRet = rfcFloor
+			hardFloor := time.Duration(budget.MinRetentionSec * float64(time.Second))
+			if minRet > hardFloor {
+				minRet = hardFloor
 			}
 		}
 		for seq, seg := range cur.segs {
@@ -1689,28 +1988,42 @@ func (s *Session) evictLocked(waiveGrace bool) (overCap bool, effLimit int64, lo
 				continue
 			}
 			if ok, _ := removeWithRetry(seg.path); ok {
+				cur.segBytes -= seg.diskSize
+				if cur.segBytes < 0 {
+					cur.segBytes = 0
+				}
 				delete(cur.segs, seq)
 			}
 		}
-		// Delete old init files once no remaining segment in cur.segs references that batch and refs == 0.
+		// Delete old init files and empty/leftover batch dirs once no segment references that batch.
+		activeBatches := make(map[uint64]bool)
+		for _, seg := range cur.segs {
+			activeBatches[seg.batch] = true
+		}
 		for batchID, in := range cur.inits {
 			if in.deleted || in.refs > 0 || (cur.workerRunning && cur.batchID == batchID) {
 				continue
 			}
-			inUse := false
-			for _, seg := range cur.segs {
-				if seg.batch == batchID {
-					inUse = true
-					break
-				}
-			}
-			if !inUse {
+			if !activeBatches[batchID] {
 				if ok, _ := removeWithRetry(in.path); ok {
 					in.deleted = true
+					cur.initBytes -= in.diskSize
+					if cur.initBytes < 0 {
+						cur.initBytes = 0
+					}
 				}
 			}
 		}
-		used = s.totalBytesLocked()
+		for batchID := range cur.batchUntracked {
+			if (cur.workerRunning && cur.batchID == batchID) || activeBatches[batchID] {
+				continue
+			}
+			if in := cur.inits[batchID]; in != nil && !in.deleted && in.refs > 0 {
+				continue
+			}
+			cur.cleanupBatchLeftoversLocked(filepath.Join(cur.dir, fmt.Sprintf("b%d", batchID)), batchID, true)
+		}
+		used = s.totalBytesLocked() + s.engine.engineOverheadBytes()
 	}
 
 	// Recalculate effective limit and overCap strictly AFTER eviction (N3 fix).
@@ -1976,8 +2289,10 @@ func (s *Session) closeWithDeadline(waitBudget time.Duration) {
 	if dir != "" {
 		_, skipped := removeDirSafe(dir)
 		if skipped > 0 && s.engine != nil {
+			remBytes := dirSizeRecursive(dir)
 			s.engine.mu.Lock()
 			s.engine.drainingDirs = append(s.engine.drainingDirs, dir)
+			s.engine.drainingBytes += remBytes
 			s.engine.mu.Unlock()
 		}
 	}

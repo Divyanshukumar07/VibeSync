@@ -8,7 +8,7 @@ import {
   saveDisplayName,
   stripInviteFromLocation,
   validateDisplayName,
-} from './invite.ts'
+} from '../../frontend/src/invite.ts'
 
 function memoryStorage() {
   const map = new Map()

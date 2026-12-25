@@ -25,8 +25,12 @@ logs/
 *.mkv
 *.avi
 *.mov
+# Generated test outputs
+tests/reports/shots/
+tests/fixtures/generated/
 # Editor and OS files
-.vscode/
+.vscode/*
+!.vscode/settings.json
 .idea/
 .DS_Store
 Thumbs.db

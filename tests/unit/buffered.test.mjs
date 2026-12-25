@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { computeBufferedRanges, serializeBufferedRanges } from './buffered.ts'
+import { computeBufferedRanges, serializeBufferedRanges } from '../../frontend/src/buffered.ts'
 
 function fakeRanges(pairs) {
   return {

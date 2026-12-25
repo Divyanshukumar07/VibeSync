@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { correction, newerSnapshot, targetPosition, playbackClock } from './Sync.ts'
+import { correction, newerSnapshot, targetPosition, playbackClock } from '../../frontend/src/Sync.ts'
 
 test('midpoint clock prefers low RTT and retains calibration across delayed replies', () => {
   const sample = playbackClock()

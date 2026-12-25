@@ -8,7 +8,7 @@ import {
   resolveIndicatorPosition,
   saveIndicatorPrefs,
   toIndicatorRatios,
-} from './indicator.ts'
+} from '../../frontend/src/indicator.ts'
 
 function memoryStorage() {
   const map = new Map()

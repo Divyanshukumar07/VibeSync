@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { chooseHlsEngine, compatPlaylistUrl, PROGRAM_DATE_EPOCH_MS, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from './compat.ts'
+import { chooseHlsEngine, compatPlaylistUrl, PROGRAM_DATE_EPOCH_MS, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from '../../frontend/src/compat.ts'
 
 test('sourceBaseFromFragment derives source origin and falls back cleanly without PDT', () => {
   assert.equal(sourceBaseFromFragment(8, PROGRAM_DATE_EPOCH_MS + 8000, 99), 0)

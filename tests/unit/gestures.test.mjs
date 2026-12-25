@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createTapArbitrator } from './gestures.ts'
+import { createTapArbitrator } from '../../frontend/src/gestures.ts'
 
 function makeFakeClock() {
   let nextId = 1

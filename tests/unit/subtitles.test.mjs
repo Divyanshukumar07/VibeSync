@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeSubtitleLines, parseSubtitles, sanitizeCueText, subtitleTrackUrl } from './subtitles.ts'
+import { activeSubtitleLines, parseSubtitles, sanitizeCueText, subtitleTrackUrl } from '../../frontend/src/subtitles.ts'
 
 test('subtitleTrackUrl targets host or desktop proxy with optional non-secret viewer', () => {
   assert.equal(subtitleTrackUrl('abc123', 0), '/api/movie/abc123/subtitle/0.vtt')

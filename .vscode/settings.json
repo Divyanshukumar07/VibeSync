@@ -1,0 +1,11 @@
+{
+  "explorer.fileNesting.enabled": true,
+  "explorer.fileNesting.expand": false,
+  "explorer.fileNesting.patterns": {
+    "*.go": "${capture}_test.go",
+    "store.go": "store_test.go, cache_test.go",
+    "ffmpeg.go": "compat_test.go, stress_stage6_test.go",
+    "http.go": "http_test.go, compat_test.go, security_test.go, stress_multiviewer_test.go",
+    "live.go": "chat_test.go, sync_test.go, voice_test.go"
+  }
+}
