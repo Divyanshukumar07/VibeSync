@@ -37,6 +37,19 @@ export type InstallResultPayload = {
   timestamp?: string
 }
 
+export type LANPeerSummary = {
+  address: string
+  peerName?: string
+  appVersion?: string
+  policySequence: number
+  packageId?: string
+  cachedVersion?: string
+  packageSizeBytes?: number
+  verified: boolean
+  available: boolean
+  error?: string
+}
+
 export type UpdateStatusPayload = {
   state: UpdateState
   installed: {
@@ -81,11 +94,17 @@ export type UpdateStatusPayload = {
   activeMovie?: boolean
   installAfterMovie?: boolean
   lastInstallResult?: InstallResultPayload
+  cachedPackageCount?: number
+  cachedPackageBytes?: number
+  packageCacheLimitBytes?: number
+  cachedPackageVersion?: string
+  lanPeers?: LANPeerSummary[]
+  versionMismatch?: string
 }
 
 export function shouldShowUpdateBanner(status: UpdateStatusPayload | undefined, dismissedVersion: string): boolean {
   if (!status) return false
-  if (status.state === 'revoked') return true
+  if (status.state === 'revoked' || Boolean(status.versionMismatch)) return true
   if (status.state === 'update-available' && status.targetVersion && status.targetVersion !== dismissedVersion) {
     return true
   }
@@ -107,6 +126,14 @@ export function formatStageProgress(downloadedBytes?: number, totalBytes?: numbe
   const dlLabel = formatUpdateSize(downloaded) || '0 MiB'
   const totalLabel = formatUpdateSize(total)
   return { percent, label: `${dlLabel} / ${totalLabel} (${percent}%)` }
+}
+
+export function formatSourceLabel(status: Pick<UpdateStatusPayload, 'source' | 'sourceLabel'>): string {
+  if (status.sourceLabel) return status.sourceLabel
+  if (status.source === 'lan') return 'LAN peer'
+  if (status.source === 'github') return 'GitHub Releases'
+  if (status.source === 'cache') return 'Cached verified policy'
+  return 'Not checked'
 }
 
 export function describeUpdateActions(status: UpdateStatusPayload | undefined): {

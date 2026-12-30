@@ -110,7 +110,23 @@ type Store struct {
 func (s *Store) MatchesCode(code string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.code != "" && s.code == code
+	return s.code != "" && s.code == strings.ToUpper(strings.TrimSpace(code))
+}
+
+// IsAdmittedMember reports whether token belongs to an active admitted participant (host or guest).
+// Pending, rejected, expired, and cross-room tokens always return false.
+func (s *Store) IsAdmittedMember(token string) bool {
+	if token == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.people {
+		if p.status == "admitted" && EqualSecret(p.token, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func secret() string {

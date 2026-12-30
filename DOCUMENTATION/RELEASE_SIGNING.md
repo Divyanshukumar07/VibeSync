@@ -108,7 +108,31 @@ Implemented in Phase U2 (`FR-227..229`, `FR-232..233`, `NFR-068`, `AC-136..137`)
   - Never runs on ordinary branch pushes; requires `workflow_dispatch` with `confirm_release=PUBLISH_DRAFT` or a `v*.*.*` tag.
   - Fails closed if `VIBESYNC_ED25519_KEY_B64`, `VIBESYNC_ED25519_KEY_ID`, or `VIBESYNC_PUBKEYS_JSON` secrets are missing.
   - Always uploads `draft: true` releases for human review before publication. Optional Authenticode secrets: `VIBESYNC_SIGN_PFX_B64`, `VIBESYNC_SIGN_PFX_PASSWORD`.
-- **Mandatory same-version room blocking**: remains disabled (`MandatoryBlockEnabled = false`) until Phase U3 LAN transfer & convergence verification passes.
+- **Mandatory same-version room blocking**: remains disabled (`MandatoryBlockEnabled = false`) until production signing keys and two-machine physical LAN tests pass.
+
+## Phase U3 — Offline LAN Update Mesh & Version Convergence
+
+Implemented in Phase U3 (`FR-224..226`, `FR-228..230`, `FR-234`, `AC-129..131`, `AC-135`, `AC-138`):
+
+- **U2 Audit Fix — Mandatory System A Consent (`scripts/windows/VibeSync.iss`)**:
+  - SRS v2.7.3 requires a mandatory one-time System A automatic-movie-helper agreement before Windows installation proceeds.
+  - Replaced the optional `[Tasks]` checkbox with a mandatory `CreateInputOptionPage` defaulting to **Decline**; declining cancels installation and reminds the user that browser viewing remains available.
+  - Silent upgrades proceed only when prior consent exists (`HKCU\Software\VibeSync\SystemAConsent=1`) or explicit `/ACCEPTSYSTEMA=1` is passed for automated test installs. Unconsented clean silent installs are rejected.
+- **Separate bounded package cache (`backend/internal/updater/packages.go`)**:
+  - Stored at `<updateDir>\packages\` (default `256 MiB` limit), strictly isolated from the `512 MiB` movie compatibility cache.
+  - Verified installers acquired from GitHub or LAN peers are retained after installation (`RetainStaged = true`) for offline peer sharing.
+  - Known revoked versions are purged automatically when newer signed policies arrive (`purgeRevoked`) and are never advertised or served.
+- **Authenticated LAN transfer (`backend/internal/updater/lan.go`, `backend/internal/server/update.go`, `backend/internal/discovery/discovery.go`)**:
+  - `POST /api/update/peer/session`: issues a short-lived (15 min), bounded (max 64 in RAM), update-only bearer token to eligible Windows LAN peers presenting either a matching active room code or an active admitted room member token. This token grants zero room, movie, chat, voice, or host access.
+  - `GET /api/update/peer/advert`: returns signed policy envelope + non-revoked cached package metadata (app version, policy sequence, package ID, platform, arch, SHA-256, size).
+  - `GET /api/update/peer/package/{pkgId}`: serves verified installer chunks via HTTP `Range` (`206 Partial Content`, `ETag`, `If-Range`), capped at 2 concurrent downloads and `4 MiB/s` (`~32 Mbps`) so movie HLS and WebRTC traffic never starve.
+  - Receivers perform resumable `1 MiB` chunk transfers with retries, cancellation, and independent Ed25519 + anti-rollback + non-revocation + platform/arch + exact size/SHA-256 + optional Authenticode verification before promoting to `packages\`.
+  - UDP discovery adds a non-secret `update-probe` / `update-reply` exchange (instance ID and port only — zero room codes or tokens).
+- **Version convergence & test-only enforcement gate**:
+  - `POST /api/join` evaluates `JoinClientInfo` only when `client == "desktop"`; browser and mobile guests are always exempt (`AC-138`).
+  - Host never downgrades and never accepts unapproved higher versions absent from signed policy.
+  - Offline devices sharing the same last-known approved version continue playing normally.
+  - Mandatory blocking (`HTTP 426 Upgrade Required` with optional LAN `updateOffer`) remains **OFF by default** in production and is gated behind the test-only `-enforce-update-version` flag (only active when `testMode == "true"`) until production signing keys and physical two-PC tests complete.
 
 ## Remaining Phases Roadmap (SRS v2.7.3 Section 11.5)
 

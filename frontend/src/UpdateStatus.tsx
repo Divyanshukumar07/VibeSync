@@ -3,10 +3,12 @@ import { desktop } from './client'
 import {
   describeUpdateActions,
   describeUpdateState,
+  formatSourceLabel,
   formatStageProgress,
   formatUpdateSize,
   shouldRenderDesktopUpdateUI,
   shouldShowUpdateBanner,
+  type LANPeerSummary,
   type UpdateStatusPayload,
 } from './updateUtils'
 
@@ -24,6 +26,8 @@ export function useDesktopUpdates() {
   const enabled = shouldRenderDesktopUpdateUI(desktop)
   const [status, setStatus] = useState<UpdateStatusPayload>()
   const [checking, setChecking] = useState(false)
+  const [scanningLan, setScanningLan] = useState(false)
+  const [lanPeers, setLanPeers] = useState<LANPeerSummary[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [dismissed, setDismissed] = useState('')
@@ -93,6 +97,49 @@ export function useDesktopUpdates() {
     }
   }, [enabled])
 
+  const discoverLan = useCallback(async () => {
+    if (!enabled) return
+    setScanningLan(true)
+    setError('')
+    try {
+      const res = await fetch('/api/desktop/update/discover-lan', { method: 'POST' })
+      if (!res.ok) {
+        setError('Could not scan the local network for VibeSync peers.')
+        return
+      }
+      const data = await res.json() as { peers?: LANPeerSummary[] }
+      setLanPeers(data.peers || [])
+    } catch {
+      setError('Could not scan the local network right now.')
+    } finally {
+      setScanningLan(false)
+    }
+  }, [enabled])
+
+  const stageFromLan = useCallback(async (address: string, code: string, peerName?: string) => {
+    if (!enabled) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await fetch('/api/desktop/update/stage-lan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address, code, peerName }),
+      })
+      const body = await res.json().catch(() => ({})) as UpdateStatusPayload & { error?: string; status?: UpdateStatusPayload }
+      if (!res.ok) {
+        if (body.status) setStatus(body.status)
+        setError(body.error || 'Could not download the verified update from that LAN peer.')
+        return
+      }
+      setStatus(body)
+    } catch {
+      setError('Could not download the update from the LAN peer right now.')
+    } finally {
+      setBusy(false)
+    }
+  }, [enabled])
+
   const installUpdate = useCallback(async (confirmShutdown: boolean) => {
     if (!enabled) return
     setBusy(true)
@@ -138,12 +185,16 @@ export function useDesktopUpdates() {
     enabled,
     status,
     checking,
+    scanningLan,
+    lanPeers,
     busy,
     error,
     showBanner: enabled && shouldShowUpdateBanner(status, dismissed),
     dismissBanner: () => { if (status?.targetVersion) setDismissed(status.targetVersion) },
     checkNow,
+    discoverLan,
     stageUpdate,
+    stageFromLan,
     cancelStage,
     installUpdate,
     refresh: load,
@@ -191,8 +242,19 @@ export function UpdateSettingsSection({ state }: { state: ReturnType<typeof useD
         <p className={'update-state-' + summary!.tone}><strong>{summary!.headline}</strong><br />{summary!.detail}</p>
         {status.targetVersion && status.targetVersion !== status.installed.appVersion && <>
           <small>Approved target</small>
-          <p>v{status.targetVersion}{status.sourceLabel ? ` · ${status.sourceLabel}` : ''}{sizeLabel ? ` · ${sizeLabel}` : ''}</p>
+          <p>v{status.targetVersion} · {formatSourceLabel(status)}{sizeLabel ? ` · ${sizeLabel}` : ''}</p>
           {status.releaseNotes && <p className="settings-note">{status.releaseNotes}</p>}
+        </>}
+        {status.versionMismatch && <p className="error" role="alert">{status.versionMismatch}</p>}
+        <small>Offline LAN package cache</small>
+        <p className="settings-note">
+          {status.cachedPackageVersion
+            ? `v${status.cachedPackageVersion} retained for offline LAN sharing (${formatUpdateSize(status.cachedPackageBytes) || '0 MiB'} / ${formatUpdateSize(status.packageCacheLimitBytes) || '256 MiB'}).`
+            : `Empty (0 MiB / ${formatUpdateSize(status.packageCacheLimitBytes) || '256 MiB'}). Separate from the 512 MiB movie cache.`}
+        </p>
+        {state.lanPeers.length > 0 && <>
+          <small>Discovered LAN desktop peers</small>
+          <p className="settings-note">{state.lanPeers.map((p) => p.address).join(', ')}</p>
         </>}
         {(status.stageState === 'downloading' || status.stageState === 'verifying') && <>
           <small>{status.stageState === 'verifying' ? 'Verifying signature and digest' : 'Download progress'}</small>
@@ -222,6 +284,9 @@ export function UpdateSettingsSection({ state }: { state: ReturnType<typeof useD
       <div className="actions">
         <button type="button" disabled={state.checking || state.busy} onClick={() => void state.checkNow()}>
           {state.checking ? 'Checking…' : 'Check for Updates'}
+        </button>
+        <button type="button" disabled={state.scanningLan || state.busy} onClick={() => void state.discoverLan()}>
+          {state.scanningLan ? 'Scanning LAN…' : 'Find LAN Peers'}
         </button>
         {actions.canStage && (
           <button type="button" disabled={state.busy} onClick={() => void state.stageUpdate()}>

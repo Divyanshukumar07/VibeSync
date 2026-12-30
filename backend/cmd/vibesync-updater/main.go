@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"vibesync/internal/updater"
@@ -60,8 +61,19 @@ func run(handoffPath string, forceNoRestart bool) error {
 		return writeFail(err.Error()+"; existing installation was left untouched.", 1, false)
 	}
 
+	scopeFlag := "/CURRENTUSER"
+	for _, envKey := range []string{"ProgramFiles", "ProgramW6432"} {
+		pf := strings.TrimSpace(os.Getenv(envKey))
+		if pf != "" {
+			if rel, rerr := filepath.Rel(strings.ToLower(filepath.Clean(pf)), strings.ToLower(filepath.Clean(spec.InstallDir))); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				scopeFlag = "/ALLUSERS"
+				break
+			}
+		}
+	}
 	args := []string{
 		"/SILENT",
+		scopeFlag,
 		"/NORESTART",
 		"/CLOSEAPPLICATIONS",
 		"/RESTARTAPPLICATIONS=no",

@@ -2,6 +2,8 @@ package updater
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +22,7 @@ import (
 const (
 	defaultCheckInterval = 6 * time.Hour
 	defaultCooldown      = 10 * time.Second
-	roomGatePhase2Note   = "Mandatory same-version room blocking remains disabled until Phase U3 LAN convergence tests pass."
+	roomGatePhase3Note   = "Mandatory same-version room blocking is OFF by default until production signing keys and two-machine physical LAN tests pass."
 )
 
 // Config configures the update service.
@@ -35,6 +37,10 @@ type Config struct {
 	HelperPath            string
 	InstallDir            string
 	AppExeName            string
+	PeerName              string
+	MaxPackageCacheBytes  int64
+	LANRateBytesPerSec    int64
+	AllowLANTestLoopback  bool
 	RequireAuthenticode   bool
 	ActiveRoomFn          func() (activeRoom, activeMovie bool)
 	RequestShutdownFn     func()
@@ -43,32 +49,39 @@ type Config struct {
 	NoRestart             bool
 	CheckInterval         time.Duration
 	Cooldown              time.Duration
-	MandatoryBlockEnabled bool // Kept false until Phase U3 verification finishes.
+	MandatoryBlockEnabled bool // Kept false by default; test-only flag until production readiness.
 	Now                   func() time.Time
 }
 
 // Service coordinates nonblocking GitHub release checks, signed policy caching,
-// verified installer staging, active-movie deferral, and external updater handoff.
+// bounded verified installer retention, LAN update mesh transfer, active-movie
+// deferral, and external updater handoff.
 type Service struct {
-	installed           version.Metadata
-	trust               TrustStore
-	store               *metadataStore
-	github              *GitHubClient
-	downloadClient      *http.Client
-	installer           InstallerHandoff
-	helperPath          string
-	installDir          string
-	appExeName          string
-	requireAuthenticode bool
-	activeRoomFn        func() (bool, bool)
-	requestShutdownFn   func()
-	diskFreeFn          func(string) (uint64, error)
-	skipShortcuts       bool
-	noRestart           bool
-	checkInterval       time.Duration
-	cooldown            time.Duration
-	mandatoryBlock      bool
-	now                 func() time.Time
+	installed            version.Metadata
+	trust                TrustStore
+	store                *metadataStore
+	packages             *packageCache
+	github               *GitHubClient
+	downloadClient       *http.Client
+	installer            InstallerHandoff
+	helperPath           string
+	installDir           string
+	appExeName           string
+	peerID               string
+	peerName             string
+	lanRateBytes         int64
+	allowLANTestLoopback bool
+	lanSlots             chan struct{}
+	requireAuthenticode  bool
+	activeRoomFn         func() (bool, bool)
+	requestShutdownFn    func()
+	diskFreeFn           func(string) (uint64, error)
+	skipShortcuts        bool
+	noRestart            bool
+	checkInterval        time.Duration
+	cooldown             time.Duration
+	mandatoryBlock       bool
+	now                  func() time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -78,6 +91,7 @@ type Service struct {
 	state       LocalState
 	cached      *VerifiedPolicy
 	status      UpdateStatus
+	peerTokens  []peerTokenEntry
 	stagedEntry *ReleaseEntry
 	stagedPath  string
 	stageCancel context.CancelFunc
@@ -130,50 +144,76 @@ func Open(cfg Config) *Service {
 		dir = DefaultUpdateDir()
 	}
 	var store *metadataStore
+	var pkgCache *packageCache
 	if ValidateSeparateDir(dir, cfg.MovieCacheDir) == nil {
 		store = newMetadataStore(dir)
+		pkgCache = newPackageCache(dir, cfg.MaxPackageCacheBytes)
 		cleanupOldHelpers(dir)
+	}
+	var idBytes [8]byte
+	_, _ = rand.Read(idBytes[:])
+	peerName := cfg.PeerName
+	if peerName == "" {
+		if hn, err := os.Hostname(); err == nil && hn != "" {
+			peerName = hn
+		} else {
+			peerName = "VibeSync PC"
+		}
+	}
+	lanRate := cfg.LANRateBytesPerSec
+	if lanRate <= 0 {
+		lanRate = DefaultLANRateBytes
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	helperAvailable := cfg.HelperPath != "" || cfg.Installer.Enabled()
 	s := &Service{
-		installed:           cfg.Installed,
-		trust:               cfg.TrustStore,
-		store:               store,
-		github:              cfg.GitHub,
-		downloadClient:      cfg.DownloadClient,
-		installer:           cfg.Installer,
-		helperPath:          cfg.HelperPath,
-		installDir:          cfg.InstallDir,
-		appExeName:          cfg.AppExeName,
-		requireAuthenticode: cfg.RequireAuthenticode,
-		activeRoomFn:        cfg.ActiveRoomFn,
-		requestShutdownFn:   cfg.RequestShutdownFn,
-		diskFreeFn:          cfg.DiskFreeFn,
-		skipShortcuts:       cfg.SkipShortcuts,
-		noRestart:           cfg.NoRestart,
-		checkInterval:       cfg.CheckInterval,
-		cooldown:            cfg.Cooldown,
-		mandatoryBlock:      cfg.MandatoryBlockEnabled,
-		now:                 cfg.Now,
-		ctx:                 ctx,
-		cancel:              cancel,
+		installed:            cfg.Installed,
+		trust:                cfg.TrustStore,
+		store:                store,
+		packages:             pkgCache,
+		github:               cfg.GitHub,
+		downloadClient:       cfg.DownloadClient,
+		installer:            cfg.Installer,
+		helperPath:           cfg.HelperPath,
+		installDir:           cfg.InstallDir,
+		appExeName:           cfg.AppExeName,
+		peerID:               hex.EncodeToString(idBytes[:]),
+		peerName:             peerName,
+		lanRateBytes:         lanRate,
+		allowLANTestLoopback: cfg.AllowLANTestLoopback,
+		lanSlots:             make(chan struct{}, maxPeerDownloads),
+		requireAuthenticode:  cfg.RequireAuthenticode,
+		activeRoomFn:         cfg.ActiveRoomFn,
+		requestShutdownFn:    cfg.RequestShutdownFn,
+		diskFreeFn:           cfg.DiskFreeFn,
+		skipShortcuts:        cfg.SkipShortcuts,
+		noRestart:            cfg.NoRestart,
+		checkInterval:        cfg.CheckInterval,
+		cooldown:             cfg.Cooldown,
+		mandatoryBlock:       cfg.MandatoryBlockEnabled,
+		now:                  cfg.Now,
+		ctx:                  ctx,
+		cancel:               cancel,
 	}
 	if store != nil {
 		s.state = store.loadState()
 	}
 	s.status = UpdateStatus{
-		State:                 StateIdle,
-		Installed:             s.installed,
-		Source:                SourceNone,
-		LastCheckedAt:         s.state.LastCheckedAt,
-		InstallerEnabled:      helperAvailable && s.trust.Configured(),
-		RequireAuthenticode:   s.requireAuthenticode,
-		StageState:            StageNone,
-		LastInstallResult:     loadInstallResult(dir),
-		MandatoryBlockEnabled: s.mandatoryBlock,
-		RoomGateNote:          roomGatePhase2Note,
-		CacheLocation:         dir,
+		State:                  StateIdle,
+		Installed:              s.installed,
+		Source:                 SourceNone,
+		LastCheckedAt:          s.state.LastCheckedAt,
+		InstallerEnabled:       helperAvailable && s.trust.Configured(),
+		RequireAuthenticode:    s.requireAuthenticode,
+		StageState:             StageNone,
+		LastInstallResult:      loadInstallResult(dir),
+		MandatoryBlockEnabled:  s.mandatoryBlock,
+		RoomGateNote:           roomGatePhase3Note,
+		CacheLocation:          dir,
+		PackageCacheLimitBytes: DefaultPackageCacheMaxBytes,
+	}
+	if s.packages != nil {
+		s.refreshCacheStatsLocked()
 	}
 	s.refreshRoomLocked()
 	if !s.trust.Configured() {
@@ -185,6 +225,8 @@ func Open(cfg Config) *Service {
 		if env, err := s.store.loadPolicy(); err == nil {
 			if vp, verr := s.trust.VerifyEnvelope(*env, s.state, s.now(), true); verr == nil {
 				s.cached = vp
+				s.packages.purgeRevoked(vp.Policy.Revocations)
+				s.refreshCacheStatsLocked()
 				applyPolicy(&s.status, vp, s.installed, SourceCache, false)
 				if s.status.State == StateIdle || s.status.State == StateUpToDate {
 					s.status.State = StateOffline
@@ -193,6 +235,29 @@ func Open(cfg Config) *Service {
 		}
 	}
 	return s
+}
+
+func (s *Service) refreshCacheStatsLocked() {
+	if s.packages == nil {
+		s.status.CachedPackageCount = 0
+		s.status.CachedPackageBytes = 0
+		s.status.PackageCacheLimitBytes = DefaultPackageCacheMaxBytes
+		s.status.CachedPackageVersion = ""
+		return
+	}
+	count, total, limit := s.packages.stats()
+	s.status.CachedPackageCount = count
+	s.status.CachedPackageBytes = total
+	s.status.PackageCacheLimitBytes = limit
+	var revMap map[string]Revocation
+	if s.cached != nil {
+		revMap = revocationMap(s.cached.Policy.Revocations)
+	}
+	if pkg, _, ok := s.packages.latestMatching(s.installed.Channel, s.installed.Platform, s.installed.Arch, revMap); ok {
+		s.status.CachedPackageVersion = pkg.Version
+	} else {
+		s.status.CachedPackageVersion = ""
+	}
 }
 
 func (s *Service) refreshRoomLocked() {
@@ -317,6 +382,13 @@ func (s *Service) StageUpdate(ctx context.Context) (UpdateStatus, error) {
 		s.refreshRoomLocked()
 		return s.status, err
 	}
+	// Also retain the verified GitHub installer in the bounded offline package cache (SRS FR-228).
+	if s.packages != nil && s.cached != nil {
+		if _, cachedPath, perr := s.packages.storeVerified(dlCtx, stagedPath, targetCopy, s.cached.Policy.Sequence, s.installed.AppVersion, s.requireAuthenticode, s.now()); perr == nil {
+			_ = os.Remove(stagedPath)
+			stagedPath = cachedPath
+		}
+	}
 	s.stagedEntry = &targetCopy
 	s.stagedPath = stagedPath
 	s.status.StageState = StageStaged
@@ -326,6 +398,8 @@ func (s *Service) StageUpdate(ctx context.Context) (UpdateStatus, error) {
 	s.status.TotalBytes = targetCopy.Asset.SizeBytes
 	s.status.Authenticode = &auth
 	s.status.StageError = ""
+	s.status.VersionMismatch = ""
+	s.refreshCacheStatsLocked()
 	s.refreshRoomLocked()
 	return s.status, nil
 }
@@ -412,6 +486,18 @@ func (s *Service) PrepareAndLaunchInstall(ctx context.Context, confirmShutdown b
 	if err := copyFile(helperPath, copiedHelper); err != nil {
 		return s.Status(), err
 	}
+	// Preserve verified installers in packages\ so this device can share them offline (SRS FR-228).
+	retainStaged := false
+	if s.packages != nil && s.store != nil {
+		rel, rerr := filepath.Rel(PackagesDir(updateDir), stagedPath)
+		if rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			retainStaged = true
+		}
+	}
+	stagedDir := StagedDir(updateDir)
+	if retainStaged {
+		stagedDir = PackagesDir(updateDir)
+	}
 	spec := HandoffSpec{
 		ParentPID:           os.Getpid(),
 		InstallerPath:       stagedPath,
@@ -424,10 +510,10 @@ func (s *Service) PrepareAndLaunchInstall(ctx context.Context, confirmShutdown b
 		ResultPath:          ResultPath(updateDir),
 		LogPath:             filepath.Join(updateDir, installLogFileName),
 		RequireAuthenticode: requireAuth,
-		RetainStaged:        false,
+		RetainStaged:        retainStaged,
 		NoRestart:           noRestart,
 		SkipShortcuts:       skipShortcuts,
-		StagedDir:           StagedDir(updateDir),
+		StagedDir:           stagedDir,
 	}
 	specBytes, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
@@ -540,6 +626,8 @@ func (s *Service) CheckNow(ctx context.Context) UpdateStatus {
 	s.state.LastPayloadHash = vp.PayloadHash
 	s.state.LastError = ""
 	s.status.Error = ""
+	s.packages.purgeRevoked(vp.Policy.Revocations)
+	s.refreshCacheStatsLocked()
 	if s.store != nil {
 		_ = s.store.savePolicy(*env)
 		_ = s.store.saveState(s.state)

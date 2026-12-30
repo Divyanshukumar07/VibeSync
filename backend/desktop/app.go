@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,6 +82,40 @@ func (d *Desktop) InstallUpdate(ctx context.Context, confirmShutdown bool) (upda
 		return d.UpdateStatus(), updater.ErrInstallDisabled
 	}
 	return d.updater.PrepareAndLaunchInstall(ctx, confirmShutdown)
+}
+
+func (d *Desktop) IssuePeerSession() string {
+	if d.updater == nil {
+		return ""
+	}
+	return d.updater.IssuePeerSession()
+}
+func (d *Desktop) ValidPeerToken(token string) bool {
+	return d.updater != nil && d.updater.ValidPeerToken(token)
+}
+func (d *Desktop) PeerAdvertisement() updater.PeerAdvertisement {
+	if d.updater == nil {
+		return updater.PeerAdvertisement{}
+	}
+	return d.updater.PeerAdvertisement()
+}
+func (d *Desktop) OpenPackageForPeer(packageID string) (*os.File, updater.CachedPackage, func(), error) {
+	if d.updater == nil {
+		return nil, updater.CachedPackage{}, nil, updater.ErrPackageNotFound
+	}
+	return d.updater.OpenPackageForPeer(packageID)
+}
+func (d *Desktop) LANRateLimit() int64 {
+	if d.updater == nil {
+		return updater.DefaultLANRateBytes
+	}
+	return d.updater.LANRateLimit()
+}
+func (d *Desktop) EvaluateJoinCompatibility(req updater.JoinClientInfo) (updater.RoomCompatibility, *updater.UpdateOffer) {
+	if d.updater == nil {
+		return updater.RoomCompatibility{Compatible: true, RequiredVersion: version.Current().AppVersion}, nil
+	}
+	return d.updater.EvaluateJoinCompatibility(req)
 }
 
 func randomSecret() string {
@@ -270,6 +305,53 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, st)
 		return
 	}
+	if route == "update/discover-lan" && r.Method == "POST" {
+		addrs := discovery.FindUpdatePeers(r.Context())
+		out := make([]updater.LANPeerSummary, 0, len(addrs))
+		for _, addr := range addrs {
+			out = append(out, updater.LANPeerSummary{Address: addr, Available: false})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"peers": out})
+		return
+	}
+	if route == "update/stage-lan" && r.Method == "POST" {
+		if d.updater == nil {
+			problem(w, http.StatusNotImplemented, updater.ErrNoTrustAnchor.Error())
+			return
+		}
+		var body struct {
+			Address   string `json:"address"`
+			Code      string `json:"code"`
+			PeerToken string `json:"peerToken"`
+			PeerName  string `json:"peerName"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			problem(w, http.StatusBadRequest, "Invalid request.")
+			return
+		}
+		peerBase, err := updater.ValidateLANAddress(body.Address, false)
+		if err != nil {
+			problem(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		tok := strings.TrimSpace(body.PeerToken)
+		if tok == "" {
+			tok, err = d.updater.RequestPeerSession(r.Context(), peerBase, body.Code)
+			if err != nil {
+				problem(w, http.StatusForbidden, err.Error())
+				return
+			}
+		}
+		st, err := d.updater.StageFromLANPeer(r.Context(), peerBase, tok, body.PeerName)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "status": st})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+		return
+	}
 	if route == "open-logs" && r.Method == "POST" {
 		c, e := r.Cookie("vs_owner")
 		if e != nil || d.openLogs == nil {
@@ -377,9 +459,31 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			problem(w, 400, err.Error())
 			return
 		}
-		status, data, err := d.remote(r.Context(), target, "join", map[string]string{"name": body.Name, "code": body.Code})
+		meta := version.Current()
+		joinPayload := map[string]any{
+			"name":       body.Name,
+			"code":       body.Code,
+			"client":     "desktop",
+			"appVersion": meta.AppVersion,
+			"channel":    meta.Channel,
+			"platform":   meta.Platform,
+			"arch":       meta.Arch,
+		}
+		if d.updater != nil {
+			if env := d.updater.CachedPolicyEnvelope(); env != nil {
+				joinPayload["policy"] = env
+			}
+		}
+		status, data, err := d.remote(r.Context(), target, "join", joinPayload)
 		if err != nil {
 			problem(w, 502, err.Error())
+			return
+		}
+		if status == http.StatusUpgradeRequired {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusUpgradeRequired)
+			_, _ = w.Write(data)
 			return
 		}
 		if status != 201 {

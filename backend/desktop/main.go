@@ -37,6 +37,7 @@ func main() {
 	port := flag.Int("port", 8787, "Preferred LAN port, with an automatic free-port fallback")
 	debug := flag.Int("debug-port", 0, "WebView2 inspection port in test builds only")
 	versionJSON := flag.Bool("version-json", false, "Print version metadata JSON and exit (post-install health probe)")
+	enforceUpdate := flag.Bool("enforce-update-version", false, "Test-only flag: block mismatched NEW native desktop joins with HTTP 426")
 	flag.Parse()
 	if *versionJSON {
 		_ = json.NewEncoder(os.Stdout).Encode(version.Current())
@@ -80,11 +81,12 @@ func main() {
 	rooms := &room.Store{Logger: logger, Compat: compatEngine}
 	var app *application.App
 	updaterSvc := updater.Open(updater.Config{
-		Installed:     version.Current(),
-		TrustStore:    updater.DefaultTrustStore(),
-		UpdateDir:     updater.DefaultUpdateDir(),
-		MovieCacheDir: compatEngine.Stats().Location,
-		ActiveRoomFn:  rooms.ActiveState,
+		Installed:             version.Current(),
+		TrustStore:            updater.DefaultTrustStore(),
+		UpdateDir:             updater.DefaultUpdateDir(),
+		MovieCacheDir:         compatEngine.Stats().Location,
+		ActiveRoomFn:          rooms.ActiveState,
+		MandatoryBlockEnabled: *enforceUpdate && testMode == "true",
 		RequestShutdownFn: func() {
 			if app != nil {
 				app.Quit()

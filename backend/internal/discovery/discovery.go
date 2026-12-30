@@ -25,6 +25,7 @@ var group = &net.UDPAddr{IP: net.IPv4(239, 255, 87, 87), Port: Port}
 var ErrNotFound = errors.New("Room discovery failed. Check the code, Wi-Fi and firewall, or enter the host's LAN address below.")
 
 type packet struct {
+	Kind     string `json:"kind,omitempty"`
 	Protocol string `json:"protocol"`
 	Code     string `json:"code,omitempty"`
 	Nonce    string `json:"nonce"`
@@ -106,11 +107,20 @@ func Start(port int, match func(string) bool) (func(), error) {
 				}
 				count++
 				var query packet
-				if json.Unmarshal(buffer[:n], &query) != nil || query.Protocol != protocol ||
-					!validCode(query.Code) || len(query.Nonce) != 32 || query.Port != 0 || !match(query.Code) {
+				if json.Unmarshal(buffer[:n], &query) != nil || query.Protocol != protocol || len(query.Nonce) != 32 || query.Port != 0 {
 					continue
 				}
 				if _, err := hex.DecodeString(query.Nonce); err != nil {
+					continue
+				}
+				if query.Kind == "update-probe" {
+					// Respond with non-secret instance/port only so peers can query authenticated update metadata over HTTP.
+					reply, _ := json.Marshal(packet{Kind: "update-reply", Protocol: protocol, Nonce: query.Nonce, Port: port, Instance: instance})
+					c.SetWriteDeadline(time.Now().Add(time.Second))
+					_, _ = c.WriteToUDP(reply, peer)
+					continue
+				}
+				if query.Kind != "" || !validCode(query.Code) || !match(query.Code) {
 					continue
 				}
 				reply, _ := json.Marshal(packet{Protocol: protocol, Nonce: query.Nonce, Port: port, Instance: instance})
@@ -220,4 +230,69 @@ func Find(ctx context.Context, code string) (string, error) {
 		return address, nil
 	}
 	return "", ErrNotFound
+}
+
+// FindUpdatePeers discovers other VibeSync desktop instances on the private IPv4 LAN
+// without leaking room codes, tokens, or movie metadata (SRS FR-224).
+func FindUpdatePeers(ctx context.Context) []string {
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	request := packet{Kind: "update-probe", Protocol: protocol, Nonce: hex.EncodeToString(nonce[:])}
+	data, _ := json.Marshal(request)
+	ctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	found := make(map[string]string)
+	for index, ip := range interfaces() {
+		iface, err := net.InterfaceByIndex(index)
+		if err != nil {
+			continue
+		}
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+		if err != nil {
+			continue
+		}
+		p := ipv4.NewPacketConn(c)
+		if p.SetMulticastInterface(iface) != nil || p.SetMulticastTTL(1) != nil || p.SetMulticastLoopback(true) != nil {
+			c.Close()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer c.Close()
+			stop := context.AfterFunc(ctx, func() { c.Close() })
+			defer stop()
+			_, _ = c.WriteToUDP(data, group)
+			buf := make([]byte, 513)
+			for {
+				n, peer, err := c.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				if n > 512 {
+					continue
+				}
+				var reply packet
+				if json.Unmarshal(buf[:n], &reply) != nil || reply.Kind != "update-reply" {
+					continue
+				}
+				addr := replyAddress(buf[:n], peer, request.Nonce)
+				if addr != "" {
+					mu.Lock()
+					if len(found) < 16 {
+						found[reply.Instance] = addr
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	out := make([]string, 0, len(found))
+	for _, addr := range found {
+		out = append(out, addr)
+	}
+	return out
 }

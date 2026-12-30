@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vibesync/internal/room"
+	"vibesync/internal/updater"
 )
 
 const cookieName = "vs_owner"
@@ -91,6 +92,10 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 	mux.HandleFunc("POST /api/update/stage", a.updateStage)
 	mux.HandleFunc("POST /api/update/cancel", a.updateCancel)
 	mux.HandleFunc("POST /api/update/install", a.updateInstall)
+	mux.HandleFunc("POST /api/update/peer/session", a.updatePeerSession)
+	mux.HandleFunc("GET /api/update/peer/advert", a.updatePeerAdvert)
+	mux.HandleFunc("GET /api/update/peer/package/{pkgId}", a.updatePeerPackage)
+	mux.HandleFunc("HEAD /api/update/peer/package/{pkgId}", a.updatePeerPackage)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"service": "VibeSync", "status": "ok"})
 	})
@@ -116,6 +121,8 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 				category = "host-admin"
 			} else if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
 				category, maximum = "entry", 20
+			} else if strings.HasPrefix(r.URL.Path, "/api/update/peer/package/") {
+				category, maximum = "peer-update", 180
 			} else if strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/") {
 				// Separate media segment/playlist quota sized from measured 10-viewer shared-IP
 				// HLS load (~690 req/min incl. join/seek bursts) with headroom for extra seeks
@@ -262,10 +269,56 @@ func (a api) create(w http.ResponseWriter, r *http.Request) {
 	respond(w, 201, map[string]any{"addresses": a.addresses})
 }
 
+func decodeWithLimit(w http.ResponseWriter, r *http.Request, v any, maxBytes int64) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
+	d.DisallowUnknownFields()
+	if r.Header.Get("Content-Type") != "application/json" || d.Decode(v) != nil || d.Decode(new(any)) != io.EOF {
+		fail(w, 400, errors.New("Invalid request."))
+		return false
+	}
+	return true
+}
+
 func (a api) join(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Code, Name string }
-	if !decode(w, r, &body) {
+	var body struct {
+		Code           string                        `json:"code"`
+		Name           string                        `json:"name"`
+		Client         string                        `json:"client,omitempty"`
+		AppVersion     string                        `json:"appVersion,omitempty"`
+		Channel        string                        `json:"channel,omitempty"`
+		Platform       string                        `json:"platform,omitempty"`
+		Arch           string                        `json:"arch,omitempty"`
+		PolicySequence uint64                        `json:"policySequence,omitempty"`
+		Policy         *updater.SignedPolicyEnvelope `json:"policy,omitempty"`
+	}
+	// Larger limit accommodates an optional signed policy envelope from desktop peers while staying bounded.
+	if !decodeWithLimit(w, r, &body, updater.MaxPolicyBytes+4096) {
 		return
+	}
+	// Browser and mobile guests are never blocked by Windows desktop installer versions (SRS AC-138).
+	if strings.EqualFold(strings.TrimSpace(body.Client), "desktop") {
+		if mesh, ok := a.updater.(updaterMesh); ok && a.rooms.MatchesCode(body.Code) {
+			compat, offer := mesh.EvaluateJoinCompatibility(updater.JoinClientInfo{
+				Client:         body.Client,
+				AppVersion:     body.AppVersion,
+				Channel:        body.Channel,
+				Platform:       body.Platform,
+				Arch:           body.Arch,
+				PolicySequence: body.PolicySequence,
+				Policy:         body.Policy,
+			})
+			if compat.Blocked {
+				if offer != nil && offer.Available {
+					offer.PeerToken = mesh.IssuePeerSession()
+				}
+				respond(w, http.StatusUpgradeRequired, map[string]any{
+					"error":         compat.Reason,
+					"compatibility": compat,
+					"updateOffer":   offer,
+				})
+				return
+			}
+		}
 	}
 	token, err := a.rooms.Join(body.Code, body.Name)
 	if err != nil {

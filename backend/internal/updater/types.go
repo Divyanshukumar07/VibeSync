@@ -178,17 +178,59 @@ type KeyRotation struct {
 	Signature    string `json:"signature"` // Signed by previous trusted key over "rotate:<newKeyId>:<newPublicKey>:<effectiveAt>:<expiresAt>"
 }
 
-// PeerAdvertisement represents what an authenticated LAN Windows peer advertises in Phase 3.
+// PeerAdvertisement represents what an authenticated LAN Windows peer advertises in Phase U3 (SRS FR-224).
+// Advertisements are NEVER trusted on their own: receivers independently verify Policy and package SHA-256.
 type PeerAdvertisement struct {
-	PeerID          string                `json:"peerId"`
-	PeerName        string                `json:"peerName"`
-	AppVersion      string                `json:"appVersion"`
-	ProtocolVersion string                `json:"protocolVersion"`
-	Platform        string                `json:"platform"`
-	Arch            string                `json:"arch"`
-	HasCachedAsset  bool                  `json:"hasCachedAsset"`
-	CachedVersion   string                `json:"cachedVersion,omitempty"`
-	Policy          *SignedPolicyEnvelope `json:"policy,omitempty"`
+	PeerID           string                `json:"peerId"`
+	PeerName         string                `json:"peerName"`
+	AppVersion       string                `json:"appVersion"`
+	ProtocolVersion  string                `json:"protocolVersion"`
+	Platform         string                `json:"platform"`
+	Arch             string                `json:"arch"`
+	PolicySequence   uint64                `json:"policySequence"`
+	PackageID        string                `json:"packageId,omitempty"`
+	PackageSHA256    string                `json:"packageSha256,omitempty"`
+	PackageSizeBytes int64                 `json:"packageSizeBytes,omitempty"`
+	HasCachedAsset   bool                  `json:"hasCachedAsset"`
+	CachedVersion    string                `json:"cachedVersion,omitempty"`
+	Policy           *SignedPolicyEnvelope `json:"policy,omitempty"`
+}
+
+// JoinClientInfo carries optional native desktop version evidence on POST /api/join.
+// Browser and mobile guests omit this (or set Client="browser") and are never blocked.
+type JoinClientInfo struct {
+	Client         string                `json:"client,omitempty"` // "desktop" or "" / "browser"
+	AppVersion     string                `json:"appVersion,omitempty"`
+	Channel        string                `json:"channel,omitempty"`
+	Platform       string                `json:"platform,omitempty"`
+	Arch           string                `json:"arch,omitempty"`
+	PolicySequence uint64                `json:"policySequence,omitempty"`
+	Policy         *SignedPolicyEnvelope `json:"policy,omitempty"`
+}
+
+// UpdateOffer describes an authorized update source exposed to a mismatched native desktop peer.
+type UpdateOffer struct {
+	Available     bool   `json:"available"`
+	Source        string `json:"source,omitempty"` // "github" or "lan"
+	PackageID     string `json:"packageId,omitempty"`
+	TargetVersion string `json:"targetVersion,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	SizeBytes     int64  `json:"sizeBytes,omitempty"`
+	PeerToken     string `json:"peerToken,omitempty"`
+}
+
+// LANPeerSummary describes a discovered or queried LAN desktop update source for UI display.
+type LANPeerSummary struct {
+	Address          string `json:"address"`
+	PeerName         string `json:"peerName,omitempty"`
+	AppVersion       string `json:"appVersion,omitempty"`
+	PolicySequence   uint64 `json:"policySequence"`
+	PackageID        string `json:"packageId,omitempty"`
+	CachedVersion    string `json:"cachedVersion,omitempty"`
+	PackageSizeBytes int64  `json:"packageSizeBytes,omitempty"`
+	Verified         bool   `json:"verified"`
+	Available        bool   `json:"available"`
+	Error            string `json:"error,omitempty"`
 }
 
 // RoomCompatibility reports advisory (Phase 1) or blocking (Phase 3) version compatibility.
@@ -235,10 +277,16 @@ type UpdateStatus struct {
 	StageError            string            `json:"stageError,omitempty"`
 	Authenticode          *AuthenticodeInfo `json:"authenticode,omitempty"`
 	RequireAuthenticode   bool              `json:"requireAuthenticode"`
-	ActiveRoom            bool              `json:"activeRoom"`
-	ActiveMovie           bool              `json:"activeMovie"`
-	InstallAfterMovie     bool              `json:"installAfterMovie"`
-	LastInstallResult     *InstallResult    `json:"lastInstallResult,omitempty"`
+	ActiveRoom             bool              `json:"activeRoom"`
+	ActiveMovie            bool              `json:"activeMovie"`
+	InstallAfterMovie      bool              `json:"installAfterMovie"`
+	LastInstallResult      *InstallResult    `json:"lastInstallResult,omitempty"`
+	CachedPackageCount     int               `json:"cachedPackageCount"`
+	CachedPackageBytes     int64             `json:"cachedPackageBytes"`
+	PackageCacheLimitBytes int64             `json:"packageCacheLimitBytes"`
+	CachedPackageVersion   string            `json:"cachedPackageVersion,omitempty"`
+	LANPeers               []LANPeerSummary  `json:"lanPeers,omitempty"`
+	VersionMismatch        string            `json:"versionMismatch,omitempty"`
 }
 
 // LocalState persists minimal anti-rollback and freshness evidence in the separate update cache dir.

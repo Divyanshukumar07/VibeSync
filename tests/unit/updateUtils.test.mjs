@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   describeUpdateActions,
   describeUpdateState,
+  formatSourceLabel,
   formatStageProgress,
   formatUpdateSize,
   shouldRenderDesktopUpdateUI,
@@ -91,4 +92,11 @@ test('formatUpdateSize and formatStageProgress handle missing and MiB values', (
   assert.equal(formatUpdateSize(42 * 1024 * 1024), '42 MiB')
   assert.deepEqual(formatStageProgress(5 * 1024 * 1024, 10 * 1024 * 1024), { percent: 50, label: '5.0 MiB / 10 MiB (50%)' })
   assert.deepEqual(formatStageProgress(20 * 1024 * 1024, 10 * 1024 * 1024), { percent: 100, label: '20 MiB / 10 MiB (100%)' })
+})
+
+test('formatSourceLabel and versionMismatch banner handle LAN update states', () => {
+  assert.equal(formatSourceLabel({ source: 'lan' }), 'LAN peer')
+  assert.equal(formatSourceLabel({ source: 'lan', sourceLabel: 'LAN peer (Host PC)' }), 'LAN peer (Host PC)')
+  assert.equal(formatSourceLabel({ source: 'github' }), 'GitHub Releases')
+  assert.equal(shouldShowUpdateBanner({ ...base, state: 'offline', versionMismatch: 'Update required to v1.4.0' }, ''), true)
 })
