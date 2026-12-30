@@ -48,3 +48,51 @@ export function createTapArbitrator(options: TapArbitratorOptions) {
 
   return { tap, cancel }
 }
+
+export type SurfacePointerOutcome = 'tap' | 'wake-only' | 'ignore'
+
+export type SurfacePointerDown = {
+  pointerId: number
+  pointerType: string
+  isFullscreen: boolean
+  controlsHidden: boolean
+  blocked?: boolean
+}
+
+/**
+ * Snapshots control visibility on pointerdown so React re-renders between
+ * pointerdown (which reveals controls) and pointerup cannot turn a fullscreen
+ * wake-up touch into a play/pause tap. Also suppresses multi-touch gestures.
+ */
+export function createSurfacePointerTracker() {
+  const active = new Map<number, { wakeOnly: boolean }>()
+  let multiTouch = false
+
+  function pointerDown(input: SurfacePointerDown) {
+    if (input.blocked) return
+    const wakeOnly = input.controlsHidden && input.isFullscreen && input.pointerType === 'touch'
+    active.set(input.pointerId, { wakeOnly })
+    if (active.size > 1) multiTouch = true
+  }
+
+  function pointerUp(pointerId: number): SurfacePointerOutcome {
+    const entry = active.get(pointerId)
+    active.delete(pointerId)
+    const wasMultiTouch = multiTouch
+    if (active.size === 0) multiTouch = false
+    if (!entry || wasMultiTouch) return 'ignore'
+    return entry.wakeOnly ? 'wake-only' : 'tap'
+  }
+
+  function pointerCancel(pointerId: number) {
+    active.delete(pointerId)
+    if (active.size === 0) multiTouch = false
+  }
+
+  function reset() {
+    active.clear()
+    multiTouch = false
+  }
+
+  return { pointerDown, pointerUp, pointerCancel, reset }
+}

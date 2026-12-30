@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { post, type Session, type View, type PlaybackCommand, type SeekAck } from './client'
 import { correction, targetPosition, type Playback } from './Sync'
 import { toggleFullscreen } from './fullscreen'
-import { createTapArbitrator } from './gestures'
+import { createSurfacePointerTracker, createTapArbitrator } from './gestures'
 import { inspectSupport, movieError, movieInfo, movieTime, recommendation, type PlaybackCheck } from './movie'
 import { canPlayNativeHls, chooseHlsEngine, compatPlaylistUrl, loadHlsConstructor, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from './compat'
 import { computeBufferedRanges, serializeBufferedRanges, type BufferedRange } from './buffered'
@@ -135,6 +135,10 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   const [status, setStatus] = useState('Checking compatibility…')
   const [playing, setPlaying] = useState(false)
   const [hidden, hide] = useState(false)
+  const hiddenRef = useRef(false)
+  hiddenRef.current = hidden
+  const surfacePointerRef = useRef<ReturnType<typeof createSurfacePointerTracker> | null>(null)
+  if (!surfacePointerRef.current) surfacePointerRef.current = createSurfacePointerTracker()
   const [time, setTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [volume, setVolume] = useState(1)
@@ -588,18 +592,29 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     }
   }, [playback, clockOffset, movie.id, session.host, send, seekAck, error, mediaFailed, compatActive, compatDuration, compatGen])
   const activity = useCallback(() => {
+    hiddenRef.current = false
     hide(false)
     window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => hide(true), 3000)
+    timer.current = window.setTimeout(() => {
+      hiddenRef.current = true
+      hide(true)
+    }, 3000)
   }, [])
   // Restart the ~3s inactivity timer whenever playback starts or fullscreen changes.
   useEffect(() => {
     if (playing) activity()
   }, [playing, activity])
   useEffect(() => {
-    const onFsChange = () => activity()
+    const onFsChange = () => {
+      surfacePointerRef.current?.reset()
+      tapArbitrator.current?.cancel()
+      activity()
+    }
     document.addEventListener('fullscreenchange', onFsChange)
-    return () => document.removeEventListener('fullscreenchange', onFsChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange)
+      surfacePointerRef.current?.reset()
+    }
   }, [activity])
   function togglePlayback() {
     if (!allowed || !displayDuration) return
@@ -955,14 +970,33 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         <h2>Movie unavailable</h2>
         <p>{error}</p>
         {!session.host && <p>You’re still in the room. The host can choose another movie.</p>}
-      </div> : <div ref={surfaceRef} className={'movie-surface' + (zoomScaled ? ' zoomed' : '')} onPointerUp={event => {
+      </div> : <div ref={surfaceRef} className={'movie-surface' + (zoomScaled ? ' zoomed' : '')} onPointerDown={event => {
+        const target = event.target
+        const blockedTarget = target instanceof HTMLElement && Boolean(target.closest('.movie-controls, .notifications, .notification-panel, .chat-widget, .chat-panel, .settings-panel, .camera-layer, .quiet-indicators, .zoom-reset-btn, button, input, select'))
+        const isFullscreen = Boolean(document.fullscreenElement || document.documentElement.classList.contains('native-fullscreen'))
+        const controlsHidden = hiddenRef.current && !blocked && preview === undefined && Boolean(screenRef.current?.classList.contains('playing'))
+        surfacePointerRef.current?.pointerDown({
+          pointerId: event.pointerId,
+          pointerType: event.pointerType,
+          isFullscreen,
+          controlsHidden,
+          blocked: blockedTarget || Boolean(dotDragRef.current),
+        })
+      }} onPointerCancel={event => {
+        surfacePointerRef.current?.pointerCancel(event.pointerId)
+        tapArbitrator.current?.cancel()
+      }} onPointerUp={event => {
+        const outcome = surfacePointerRef.current?.pointerUp(event.pointerId) ?? 'ignore'
         if (dotDragRef.current || pinchRef.current.active || performance.now() < pinchRef.current.suppressUntil || panRef.current?.moved) {
           tapArbitrator.current?.cancel()
           return
         }
-        const isFullscreen = Boolean(document.fullscreenElement || document.documentElement.classList.contains('native-fullscreen'))
-        if (hidden && isFullscreen && event.pointerType === 'touch') {
+        if (outcome === 'wake-only') {
           activity()
+          return
+        }
+        if (outcome !== 'tap') {
+          tapArbitrator.current?.cancel()
           return
         }
         activity()
