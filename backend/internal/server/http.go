@@ -88,6 +88,8 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 	mux.HandleFunc("GET /api/live", a.live)
 	mux.HandleFunc("GET /api/update/status", a.updateStatus)
 	mux.HandleFunc("POST /api/update/check", a.updateCheck)
+	mux.HandleFunc("POST /api/update/stage", a.updateStage)
+	mux.HandleFunc("POST /api/update/cancel", a.updateCancel)
 	mux.HandleFunc("POST /api/update/install", a.updateInstall)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"service": "VibeSync", "status": "ok"})

@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  describeUpdateActions,
   describeUpdateState,
+  formatStageProgress,
   formatUpdateSize,
   shouldRenderDesktopUpdateUI,
   shouldShowUpdateBanner,
@@ -24,7 +26,7 @@ const base = {
   installedRevoked: false,
   installerEnabled: false,
   mandatoryBlockEnabled: false,
-  roomGateNote: 'Phase 1',
+  roomGateNote: 'Phase 2',
 }
 
 test('browser-only guests never render desktop Windows update UI', () => {
@@ -43,19 +45,50 @@ test('banner shows only for update-available (undismissed) or revoked builds', (
   assert.equal(shouldShowUpdateBanner({ ...base, state: 'revoked', targetVersion: '1.4.0' }, '1.4.0'), true)
 })
 
-test('describeUpdateState reports honest status messages and tones', () => {
+test('describeUpdateState reports honest status messages and active-movie deferral', () => {
   assert.equal(describeUpdateState({ ...base, state: 'up-to-date', fresh: true }).tone, 'ok')
-  assert.equal(describeUpdateState({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, sourceLabel: 'GitHub Releases' }).tone, 'info')
+  assert.equal(describeUpdateState({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, sourceLabel: 'GitHub Releases', installerEnabled: true }).tone, 'info')
+  assert.equal(describeUpdateState({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, activeRoom: true }).headline, 'Update available — Install After Movie')
   assert.equal(describeUpdateState({ ...base, state: 'revoked', targetVersion: '1.4.0', revocationReason: 'Bug' }).tone, 'error')
+  assert.match(describeUpdateState({ ...base, state: 'revoked', targetVersion: '1.4.0', activeMovie: true }).headline, /Install After Movie/)
   assert.equal(describeUpdateState({ ...base, state: 'invalid-policy', error: 'bad sig' }).tone, 'error')
   assert.match(describeUpdateState({ ...base, state: 'offline' }).headline, /Offline/)
   assert.match(describeUpdateState({ ...base, state: 'no-releases' }).headline, /No published releases/)
   assert.match(describeUpdateState({ ...base, state: 'unconfigured' }).headline, /not configured/)
 })
 
-test('formatUpdateSize handles missing and MiB values', () => {
+test('describeUpdateActions enforces download, cancel, retry, and active-movie deferral', () => {
+  assert.deepEqual(
+    describeUpdateActions({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, installerEnabled: true, stageState: 'none' }),
+    { canStage: true, canCancel: false, canInstallNow: false, deferForActiveRoom: false, primaryLabel: 'Update Now' },
+  )
+  assert.equal(
+    describeUpdateActions({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, installerEnabled: true, stageState: 'downloading' }).canCancel,
+    true,
+  )
+  assert.equal(
+    describeUpdateActions({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, installerEnabled: true, stageState: 'failed' }).primaryLabel,
+    'Retry Download',
+  )
+  assert.deepEqual(
+    describeUpdateActions({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, installerEnabled: true, stageState: 'staged', activeRoom: false }),
+    { canStage: false, canCancel: false, canInstallNow: true, deferForActiveRoom: false, primaryLabel: 'Install & Restart' },
+  )
+  assert.deepEqual(
+    describeUpdateActions({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: true, installerEnabled: true, stageState: 'staged', activeRoom: true }),
+    { canStage: false, canCancel: false, canInstallNow: false, deferForActiveRoom: true, primaryLabel: 'Install After Movie' },
+  )
+  assert.equal(
+    describeUpdateActions({ ...base, state: 'update-available', targetVersion: '1.4.0', fresh: false, installerEnabled: true, stageState: 'none' }).canStage,
+    false,
+  )
+})
+
+test('formatUpdateSize and formatStageProgress handle missing and MiB values', () => {
   assert.equal(formatUpdateSize(undefined), '')
   assert.equal(formatUpdateSize(0), '')
   assert.equal(formatUpdateSize(5 * 1024 * 1024), '5.0 MiB')
   assert.equal(formatUpdateSize(42 * 1024 * 1024), '42 MiB')
+  assert.deepEqual(formatStageProgress(5 * 1024 * 1024, 10 * 1024 * 1024), { percent: 50, label: '5.0 MiB / 10 MiB (50%)' })
+  assert.deepEqual(formatStageProgress(20 * 1024 * 1024, 10 * 1024 * 1024), { percent: 100, label: '20 MiB / 10 MiB (100%)' })
 })

@@ -10,6 +10,33 @@ export type UpdateState =
   | 'invalid-policy'
   | 'unconfigured'
 
+export type StageState =
+  | 'none'
+  | 'downloading'
+  | 'verifying'
+  | 'staged'
+  | 'installing'
+  | 'failed'
+  | 'cancelled'
+
+export type AuthenticodeInfo = {
+  checked: boolean
+  valid: boolean
+  status: string
+  subject?: string
+}
+
+export type InstallResultPayload = {
+  ok: boolean
+  expectedVersion?: string
+  installedVersion?: string
+  verifiedHealth?: boolean
+  cancelled?: boolean
+  exitCode?: number
+  error?: string
+  timestamp?: string
+}
+
 export type UpdateStatusPayload = {
   state: UpdateState
   installed: {
@@ -43,6 +70,17 @@ export type UpdateStatusPayload = {
   mandatoryBlockEnabled: boolean
   roomGateNote: string
   cacheLocation?: string
+  stageState?: StageState
+  downloadedBytes?: number
+  totalBytes?: number
+  stagedVersion?: string
+  stageError?: string
+  authenticode?: AuthenticodeInfo
+  requireAuthenticode?: boolean
+  activeRoom?: boolean
+  activeMovie?: boolean
+  installAfterMovie?: boolean
+  lastInstallResult?: InstallResultPayload
 }
 
 export function shouldShowUpdateBanner(status: UpdateStatusPayload | undefined, dismissedVersion: string): boolean {
@@ -59,7 +97,57 @@ export function formatUpdateSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MiB`
 }
 
+export function formatStageProgress(downloadedBytes?: number, totalBytes?: number): { percent: number; label: string } {
+  const downloaded = Math.max(0, downloadedBytes ?? 0)
+  const total = Math.max(0, totalBytes ?? 0)
+  if (total <= 0) {
+    return { percent: 0, label: formatUpdateSize(downloaded) || '0 MiB' }
+  }
+  const percent = Math.min(100, Math.round((downloaded / total) * 100))
+  const dlLabel = formatUpdateSize(downloaded) || '0 MiB'
+  const totalLabel = formatUpdateSize(total)
+  return { percent, label: `${dlLabel} / ${totalLabel} (${percent}%)` }
+}
+
+export function describeUpdateActions(status: UpdateStatusPayload | undefined): {
+  canStage: boolean
+  canCancel: boolean
+  canInstallNow: boolean
+  deferForActiveRoom: boolean
+  primaryLabel: string
+} {
+  if (!status) {
+    return { canStage: false, canCancel: false, canInstallNow: false, deferForActiveRoom: false, primaryLabel: '' }
+  }
+  const hasActionable = (status.state === 'update-available' || status.state === 'revoked') && status.fresh
+  const stage = status.stageState ?? 'none'
+  const active = Boolean(status.activeRoom || status.activeMovie || status.installAfterMovie)
+  if (stage === 'downloading' || stage === 'verifying') {
+    return { canStage: false, canCancel: true, canInstallNow: false, deferForActiveRoom: active, primaryLabel: stage === 'verifying' ? 'Verifying…' : 'Downloading…' }
+  }
+  if (stage === 'installing') {
+    return { canStage: false, canCancel: false, canInstallNow: false, deferForActiveRoom: active, primaryLabel: 'Installing…' }
+  }
+  if (stage === 'staged') {
+    return {
+      canStage: false,
+      canCancel: false,
+      canInstallNow: status.installerEnabled && !active,
+      deferForActiveRoom: active,
+      primaryLabel: active ? 'Install After Movie' : 'Install & Restart',
+    }
+  }
+  return {
+    canStage: hasActionable && status.installerEnabled,
+    canCancel: false,
+    canInstallNow: false,
+    deferForActiveRoom: active,
+    primaryLabel: stage === 'failed' ? 'Retry Download' : 'Update Now',
+  }
+}
+
 export function describeUpdateState(status: UpdateStatusPayload): { headline: string; detail: string; tone: 'ok' | 'info' | 'warn' | 'error' } {
+  const active = Boolean(status.activeRoom || status.activeMovie || status.installAfterMovie)
   switch (status.state) {
     case 'up-to-date':
       return {
@@ -68,17 +156,30 @@ export function describeUpdateState(status: UpdateStatusPayload): { headline: st
         tone: 'ok',
       }
     case 'update-available':
+      if (active) {
+        return {
+          headline: 'Update available — Install After Movie',
+          detail: status.stageState === 'staged'
+            ? `v${status.stagedVersion || status.targetVersion} is verified and ready. Playback will not be interrupted.`
+            : `v${status.targetVersion ?? '?'} is ready to download in the background without interrupting playback.`,
+          tone: 'info',
+        }
+      }
       return {
         headline: `Update available: v${status.targetVersion ?? '?'}`,
         detail: status.fresh
-          ? `Approved via ${status.sourceLabel || 'publisher-signed policy'}. Installation is disabled during Phase 1.`
-          : 'Known from cached verified policy (offline/stale).',
+          ? status.installerEnabled
+            ? `Approved via ${status.sourceLabel || 'publisher-signed policy'}. Ready to download, verify, and install.`
+            : `Approved via ${status.sourceLabel || 'publisher-signed policy'}. Updater helper is unavailable in this build.`
+          : 'Known from cached verified policy (offline/stale). Reconnect before downloading.',
         tone: 'info',
       }
     case 'revoked':
       return {
-        headline: `Release v${status.installed.appVersion} revoked`,
-        detail: status.revocationReason || (status.targetVersion ? `Upgrade to approved v${status.targetVersion} when installer support is enabled.` : 'A newer forward-rollback release is required.'),
+        headline: active
+          ? `Release v${status.installed.appVersion} revoked — Install After Movie`
+          : `Release v${status.installed.appVersion} revoked`,
+        detail: status.revocationReason || (status.targetVersion ? `Upgrade to approved v${status.targetVersion}.` : 'A newer forward-rollback release is required.'),
         tone: 'error',
       }
     case 'offline':

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
 import { desktop } from './client'
-import { describeUpdateState, formatUpdateSize, shouldRenderDesktopUpdateUI, shouldShowUpdateBanner, type UpdateStatusPayload } from './updateUtils'
+import {
+  describeUpdateActions,
+  describeUpdateState,
+  formatStageProgress,
+  formatUpdateSize,
+  shouldRenderDesktopUpdateUI,
+  shouldShowUpdateBanner,
+  type UpdateStatusPayload,
+} from './updateUtils'
 
 const checkedTime = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
@@ -16,6 +24,7 @@ export function useDesktopUpdates() {
   const enabled = shouldRenderDesktopUpdateUI(desktop)
   const [status, setStatus] = useState<UpdateStatusPayload>()
   const [checking, setChecking] = useState(false)
+  const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [dismissed, setDismissed] = useState('')
 
@@ -26,7 +35,6 @@ export function useDesktopUpdates() {
       if (!res.ok) return
       const data = await res.json() as UpdateStatusPayload
       setStatus(data)
-      setError('')
     } catch {
       // Never interrupt offline startup or movie playback.
     }
@@ -52,6 +60,63 @@ export function useDesktopUpdates() {
     }
   }, [enabled])
 
+  const stageUpdate = useCallback(async () => {
+    if (!enabled) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await fetch('/api/desktop/update/stage', { method: 'POST' })
+      const body = await res.json().catch(() => ({})) as UpdateStatusPayload & { error?: string; status?: UpdateStatusPayload }
+      if (!res.ok) {
+        if (body.status) setStatus(body.status)
+        setError(body.error || 'Could not download the update installer.')
+        return
+      }
+      setStatus(body)
+    } catch {
+      setError('Could not download the update installer right now.')
+    } finally {
+      setBusy(false)
+    }
+  }, [enabled])
+
+  const cancelStage = useCallback(async () => {
+    if (!enabled) return
+    try {
+      const res = await fetch('/api/desktop/update/cancel', { method: 'POST' })
+      if (res.ok) {
+        const data = await res.json() as UpdateStatusPayload
+        setStatus(data)
+      }
+    } catch {
+      // Best-effort cancellation.
+    }
+  }, [enabled])
+
+  const installUpdate = useCallback(async (confirmShutdown: boolean) => {
+    if (!enabled) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await fetch('/api/desktop/update/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmShutdown }),
+      })
+      const body = await res.json().catch(() => ({})) as UpdateStatusPayload & { error?: string; status?: UpdateStatusPayload }
+      if (!res.ok) {
+        if (body.status) setStatus(body.status)
+        setError(body.error || 'Could not start the update installer.')
+        return
+      }
+      setStatus(body)
+    } catch {
+      setError('Could not start the update installer right now.')
+    } finally {
+      setBusy(false)
+    }
+  }, [enabled])
+
   useEffect(() => {
     if (!enabled) return
     void load()
@@ -60,14 +125,27 @@ export function useDesktopUpdates() {
     return () => window.removeEventListener('online', onOnline)
   }, [enabled, load, checkNow])
 
+  // Poll gently while downloading or verifying so progress stays accurate.
+  useEffect(() => {
+    if (!enabled) return
+    const st = status?.stageState
+    if (st !== 'downloading' && st !== 'verifying') return
+    const id = window.setInterval(() => { void load() }, 1000)
+    return () => window.clearInterval(id)
+  }, [enabled, status?.stageState, load])
+
   return {
     enabled,
     status,
     checking,
+    busy,
     error,
     showBanner: enabled && shouldShowUpdateBanner(status, dismissed),
     dismissBanner: () => { if (status?.targetVersion) setDismissed(status.targetVersion) },
     checkNow,
+    stageUpdate,
+    cancelStage,
+    installUpdate,
     refresh: load,
   }
 }
@@ -85,7 +163,22 @@ export function UpdateSettingsSection({ state }: { state: ReturnType<typeof useD
   if (!state.enabled) return null
   const status = state.status
   const summary = status ? describeUpdateState(status) : undefined
+  const actions = describeUpdateActions(status)
   const sizeLabel = formatUpdateSize(status?.assetSizeBytes)
+  const progress = formatStageProgress(status?.downloadedBytes, status?.totalBytes)
+  const auth = status?.authenticode
+  const lastResult = status?.lastInstallResult
+
+  const onInstallClick = (confirmShutdown: boolean) => {
+    const target = status?.stagedVersion || status?.targetVersion || 'the new version'
+    const prompt = confirmShutdown
+      ? `Stop the active room and install VibeSync v${target} now? Windows may ask for permission if VibeSync was installed for all users.`
+      : `Close VibeSync to install v${target} and restart automatically? Windows may ask for permission if VibeSync was installed for all users.`
+    if (window.confirm(prompt)) {
+      void state.installUpdate(confirmShutdown)
+    }
+  }
+
   return <section className="settings-section" aria-label="App updates" data-testid="update-settings">
     <h3>App updates</h3>
     {status ? <>
@@ -101,16 +194,52 @@ export function UpdateSettingsSection({ state }: { state: ReturnType<typeof useD
           <p>v{status.targetVersion}{status.sourceLabel ? ` · ${status.sourceLabel}` : ''}{sizeLabel ? ` · ${sizeLabel}` : ''}</p>
           {status.releaseNotes && <p className="settings-note">{status.releaseNotes}</p>}
         </>}
+        {(status.stageState === 'downloading' || status.stageState === 'verifying') && <>
+          <small>{status.stageState === 'verifying' ? 'Verifying signature and digest' : 'Download progress'}</small>
+          <progress max={100} value={progress.percent} aria-label="Update download progress" style={{ width: '100%' }} />
+          <p className="settings-note">{progress.label}</p>
+        </>}
+        {status.stageState === 'staged' && <>
+          <small>Staged installer</small>
+          <p>v{status.stagedVersion || status.targetVersion} verified in update cache.{auth?.checked ? ` Authenticode: ${auth.status}.` : ''}</p>
+        </>}
+        {status.stageState === 'installing' && <p className="settings-note">Launching verified updater helper and closing VibeSync cleanly…</p>}
+        {status.stageError && <p className="error" role="alert">{status.stageError}</p>}
+        {lastResult && <>
+          <small>Last install attempt</small>
+          <p className="settings-note">
+            {lastResult.ok
+              ? `Installed v${lastResult.installedVersion} (${lastResult.verifiedHealth ? 'health check passed' : 'unverified'}).`
+              : lastResult.cancelled
+                ? 'Last update was cancelled; previous version preserved.'
+                : `Last update failed: ${lastResult.error || 'unknown error'}`}
+          </p>
+        </>}
         <small>Policy freshness</small>
         <p>{status.fresh ? 'Fresh signed policy' : 'Not freshly confirmed'}{status.lastCheckedAt ? ` · Last checked ${checkedTime.format(new Date(status.lastCheckedAt))} IST` : ' · Not checked yet'}</p>
         <p className="settings-note">{status.roomGateNote}</p>
       </div>
       <div className="actions">
-        <button type="button" disabled={state.checking} onClick={() => void state.checkNow()}>
+        <button type="button" disabled={state.checking || state.busy} onClick={() => void state.checkNow()}>
           {state.checking ? 'Checking…' : 'Check for Updates'}
         </button>
-        {(status.state === 'update-available' || status.state === 'revoked') && (
-          <button type="button" disabled title="Installer bootstrapper arrives in Phase 2">Update Now (Phase 2)</button>
+        {actions.canStage && (
+          <button type="button" disabled={state.busy} onClick={() => void state.stageUpdate()}>
+            {actions.primaryLabel}
+          </button>
+        )}
+        {actions.canCancel && (
+          <button type="button" onClick={() => void state.cancelStage()}>Cancel</button>
+        )}
+        {actions.canInstallNow && (
+          <button type="button" disabled={state.busy} onClick={() => onInstallClick(false)}>
+            Install &amp; Restart
+          </button>
+        )}
+        {status.stageState === 'staged' && actions.deferForActiveRoom && status.installerEnabled && (
+          <button type="button" disabled={state.busy} onClick={() => onInstallClick(true)}>
+            Stop Room &amp; Install Now
+          </button>
         )}
       </div>
     </> : <p className="settings-note">Loading update status…</p>}

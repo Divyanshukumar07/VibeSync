@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -35,7 +36,12 @@ var testMode = "false"
 func main() {
 	port := flag.Int("port", 8787, "Preferred LAN port, with an automatic free-port fallback")
 	debug := flag.Int("debug-port", 0, "WebView2 inspection port in test builds only")
+	versionJSON := flag.Bool("version-json", false, "Print version metadata JSON and exit (post-install health probe)")
 	flag.Parse()
+	if *versionJSON {
+		_ = json.NewEncoder(os.Stdout).Encode(version.Current())
+		return
+	}
 	logger, logErr := logs.Open()
 	if logErr != nil {
 		logger = nil
@@ -71,14 +77,21 @@ func main() {
 	}
 	defer cleanupProfile()
 	compatEngine := compat.Open()
+	rooms := &room.Store{Logger: logger, Compat: compatEngine}
+	var app *application.App
 	updaterSvc := updater.Open(updater.Config{
 		Installed:     version.Current(),
 		TrustStore:    updater.DefaultTrustStore(),
 		UpdateDir:     updater.DefaultUpdateDir(),
 		MovieCacheDir: compatEngine.Stats().Location,
+		ActiveRoomFn:  rooms.ActiveState,
+		RequestShutdownFn: func() {
+			if app != nil {
+				app.Quit()
+			}
+		},
 	})
 	updaterSvc.StartAsync()
-	rooms := &room.Store{Logger: logger, Compat: compatEngine}
 	desktop := newDesktop()
 	desktop.updater = updaterSvc
 	web, _ := fs.Sub(assets, "web")
@@ -118,7 +131,7 @@ func main() {
 	if *debug != 0 {
 		options.AdditionalBrowserArgs = []string{fmt.Sprintf("--remote-debugging-port=%d", *debug), "--remote-debugging-address=127.0.0.1"}
 	}
-	app := application.New(application.Options{
+	app = application.New(application.Options{
 		Name: "VibeSync", Description: "Local rooms with your people", Windows: options,
 		OnShutdown:   shutdown,
 		PostShutdown: cleanupProfile,

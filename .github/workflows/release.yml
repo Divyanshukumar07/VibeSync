@@ -1,0 +1,151 @@
+name: Release Windows Installer (Draft Only)
+
+# Protected release workflow (SRS v2.7.3 Phase U2):
+# - NEVER runs on ordinary pushes to codex/mkv-phase-1 or main.
+# - Requires explicit manual dispatch with confirm_release=PUBLISH_DRAFT or a v*.*.* tag.
+# - Fails closed if Ed25519 signing secrets are missing.
+# - Always creates a DRAFT release for explicit human approval before publication.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer release version (e.g. 0.2.0)"
+        required: true
+      policy_sequence:
+        description: "Monotonic publisher release-policy sequence integer"
+        required: true
+      confirm_release:
+        description: "Type PUBLISH_DRAFT to build and upload a draft release"
+        required: true
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-draft:
+    if: github.event_name == 'push' || github.event.inputs.confirm_release == 'PUBLISH_DRAFT'
+    runs-on: windows-latest
+    environment: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Verify signing secrets exist (fail closed)
+        shell: pwsh
+        env:
+          KEY_B64: ${{ secrets.VIBESYNC_ED25519_KEY_B64 }}
+          KEY_ID: ${{ secrets.VIBESYNC_ED25519_KEY_ID }}
+          PUBKEYS: ${{ secrets.VIBESYNC_PUBKEYS_JSON }}
+        run: |
+          if (-not $env:KEY_B64 -or -not $env:KEY_ID -or -not $env:PUBKEYS) {
+            throw 'Missing required Ed25519 release-signing secrets (VIBESYNC_ED25519_KEY_B64, VIBESYNC_ED25519_KEY_ID, VIBESYNC_PUBKEYS_JSON). Refusing to publish unsigned release.'
+          }
+
+      - name: Run frontend and Go verification gates
+        shell: pwsh
+        run: |
+          npm.cmd --prefix frontend ci --no-fund --no-audit
+          ./scripts/test.ps1 -Race -All
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build versioned installer (and Authenticode-sign if PFX secret configured)
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.VIBESYNC_SIGN_PFX_B64 }}
+          PFX_PW: ${{ secrets.VIBESYNC_SIGN_PFX_PASSWORD }}
+          PUBKEYS: ${{ secrets.VIBESYNC_PUBKEYS_JSON }}
+          IN_VER: ${{ github.event.inputs.version }}
+          IN_SEQ: ${{ github.event.inputs.policy_sequence }}
+        run: |
+          $Ver = if ($env:IN_VER) { $env:IN_VER } else { $env:GITHUB_REF_NAME.TrimStart('v') }
+          $Seq = if ($env:IN_SEQ) { $env:IN_SEQ } else { throw 'Supply policy_sequence via workflow_dispatch.' }
+          $PubFile = Join-Path $env:RUNNER_TEMP 'pubkeys.json'
+          Set-Content -LiteralPath $PubFile -Value $env:PUBKEYS -Encoding UTF8
+          $Args = @('-Version', $Ver, '-PolicySequence', $Seq, '-PublicKeysFile', $PubFile)
+          if ($env:PFX_B64) {
+            $PfxPath = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+            [IO.File]::WriteAllBytes($PfxPath, [Convert]::FromBase64String($env:PFX_B64))
+            $env:VIBESYNC_SIGN_PFX_PATH = $PfxPath
+            $env:VIBESYNC_SIGN_PFX_PASSWORD = $env:PFX_PW
+            $Args += '-Sign'
+          } else {
+            Write-Warning 'No Authenticode certificate configured; building draft without Windows EV/OV signature.'
+          }
+          try {
+            ./scripts/build-installer.ps1 @Args
+          } finally {
+            Remove-Item -LiteralPath $PubFile -Force -ErrorAction SilentlyContinue
+            if ($PfxPath) { Remove-Item -LiteralPath $PfxPath -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Sign release policy JSON
+        shell: pwsh
+        env:
+          KEY_B64: ${{ secrets.VIBESYNC_ED25519_KEY_B64 }}
+          KEY_ID: ${{ secrets.VIBESYNC_ED25519_KEY_ID }}
+          IN_VER: ${{ github.event.inputs.version }}
+          IN_SEQ: ${{ github.event.inputs.policy_sequence }}
+        run: |
+          $Ver = if ($env:IN_VER) { $env:IN_VER } else { $env:GITHUB_REF_NAME.TrimStart('v') }
+          $Seq = [uint64]$env:IN_SEQ
+          $AssetName = "VibeSync-Setup-$Ver-windows-amd64.exe"
+          $AssetPath = Join-Path 'bin\installer' $AssetName
+          $Unsigned = Join-Path $env:RUNNER_TEMP 'unsigned-policy.json'
+          $PolicyObj = [ordered]@{
+            schema = 1
+            publisher = 'VibeSync'
+            sequence = $Seq
+            issuedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            expiresAt = (Get-Date).ToUniversalTime().AddDays(30).ToString('yyyy-MM-ddTHH:mm:ssZ')
+            releases = @(
+              [ordered]@{
+                version = $Ver
+                channel = 'stable'
+                platform = 'windows'
+                arch = 'amd64'
+                protocolVersion = 'vibesync/1'
+                notes = "VibeSync $Ver"
+                asset = [ordered]@{
+                  name = $AssetName
+                  url = "https://github.com/Divyanshukumar07/VibeSync/releases/download/v$Ver/$AssetName"
+                  sha256 = ''
+                  sizeBytes = 0
+                }
+              }
+            )
+            revocations = @()
+          }
+          $PolicyObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Unsigned -Encoding UTF8
+          go -C backend run ./cmd/vibesync-sign -key-id $env:KEY_ID -in $Unsigned -asset $AssetPath -out bin\installer\vibesync-release-policy.json
+          Remove-Item -LiteralPath $Unsigned -Force -ErrorAction SilentlyContinue
+
+      - name: Upload DRAFT GitHub Release (human approval required before publishing)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: false
+          tag_name: ${{ github.event.inputs.version && format('v{0}', github.event.inputs.version) || github.ref_name }}
+          files: |
+            bin/installer/VibeSync-Setup-*.exe
+            bin/installer/vibesync-release-policy.json
+            bin/installer/SHA256SUMS.txt

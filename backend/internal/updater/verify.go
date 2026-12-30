@@ -25,10 +25,37 @@ type TrustStore struct {
 	AllowedAssetURL func(*url.URL) bool // Optional test-only override for isolated httptest endpoints.
 }
 
-// DefaultTrustStore intentionally contains no embedded private key or fake key.
-// Release builds inject approved publisher public keys during Phase 2 release signing.
+// DefaultTrustStore loads offline-provisioned Ed25519 public keys injected at
+// release build time via version.EmbeddedPublicKeys. Development builds stay empty
+// (fail-closed) and never contain private signing keys.
 func DefaultTrustStore() TrustStore {
-	return TrustStore{Keys: nil}
+	raw := strings.TrimSpace(version.EmbeddedPublicKeys)
+	if raw == "" {
+		return TrustStore{Keys: nil}
+	}
+	if strings.HasPrefix(raw, "b64:") {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(raw, "b64:"))
+		if err != nil {
+			return TrustStore{Keys: nil}
+		}
+		raw = string(decoded)
+	}
+	var encoded map[string]string
+	if json.Unmarshal([]byte(raw), &encoded) != nil {
+		return TrustStore{Keys: nil}
+	}
+	keys := make(map[string]ed25519.PublicKey, len(encoded))
+	for id, b64 := range encoded {
+		id = strings.TrimSpace(id)
+		pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+		if id != "" && err == nil && len(pub) == ed25519.PublicKeySize {
+			keys[id] = ed25519.PublicKey(pub)
+		}
+	}
+	if len(keys) == 0 {
+		return TrustStore{Keys: nil}
+	}
+	return TrustStore{Keys: keys}
 }
 
 // Configured reports whether at least one valid Ed25519 public key is present.

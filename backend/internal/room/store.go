@@ -545,3 +545,10 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 	}
 	return v, s.changed
 }
+
+// ActiveState reports whether a room is open and whether a movie is loaded without mutating state.
+func (s *Store) ActiveState() (activeRoom, activeMovie bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.code != "", s.movie != nil
+}

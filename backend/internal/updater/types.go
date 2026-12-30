@@ -40,7 +40,58 @@ var (
 	ErrInstallDisabled    = errors.New("automatic installer execution is disabled in Phase 1")
 	ErrNoReleases         = errors.New("no published GitHub releases found")
 	ErrUnsafePath         = errors.New("unsafe update cache path")
+	ErrActiveRoom         = errors.New("an active room or movie is running; install after the movie or confirm shutdown")
+	ErrNotStaged          = errors.New("no verified update installer is staged for installation")
+	ErrLowDiskSpace       = errors.New("insufficient free disk space to safely download and install update")
+	ErrHelperMissing      = errors.New("internal updater helper binary not found")
+	ErrPolicyNotFresh     = errors.New("a fresh verified signed policy is required before downloading an update")
+	ErrDownloadCancelled  = errors.New("update download cancelled")
 )
+
+// StageState reports the lifecycle of the verified Windows installer download.
+type StageState string
+
+const (
+	StageNone        StageState = "none"
+	StageDownloading StageState = "downloading"
+	StageVerifying   StageState = "verifying"
+	StageStaged      StageState = "staged"
+	StageInstalling  StageState = "installing"
+	StageFailed      StageState = "failed"
+	StageCancelled   StageState = "cancelled"
+)
+
+// InstallResult is written by vibesync-updater.exe after an install attempt.
+type InstallResult struct {
+	OK               bool   `json:"ok"`
+	ExpectedVersion  string `json:"expectedVersion,omitempty"`
+	InstalledVersion string `json:"installedVersion,omitempty"`
+	VerifiedHealth   bool   `json:"verifiedHealth,omitempty"`
+	Cancelled        bool   `json:"cancelled,omitempty"`
+	ExitCode         int    `json:"exitCode,omitempty"`
+	Error            string `json:"error,omitempty"`
+	Timestamp        string `json:"timestamp,omitempty"`
+}
+
+// HandoffSpec is written for the detached vibesync-updater.exe helper process.
+// Every path and cryptographic expectation is re-verified inside the helper.
+type HandoffSpec struct {
+	ParentPID           int    `json:"parentPid"`
+	InstallerPath       string `json:"installerPath"`
+	StagedDir           string `json:"stagedDir"`
+	ExpectedSHA256      string `json:"expectedSha256"`
+	ExpectedSizeBytes   int64  `json:"expectedSizeBytes"`
+	ExpectedVersion     string `json:"expectedVersion"`
+	ExpectedProtocol    string `json:"expectedProtocol,omitempty"`
+	InstallDir          string `json:"installDir"`
+	AppExeName          string `json:"appExeName"`
+	ResultPath          string `json:"resultPath"`
+	LogPath             string `json:"logPath,omitempty"`
+	RequireAuthenticode bool   `json:"requireAuthenticode,omitempty"`
+	RetainStaged        bool   `json:"retainStaged,omitempty"`
+	NoRestart           bool   `json:"noRestart,omitempty"`
+	SkipShortcuts       bool   `json:"skipShortcuts,omitempty"`
+}
 
 // UpdateState summarizes the current trusted update state for the UI and future room gate.
 type UpdateState string
@@ -172,10 +223,22 @@ type UpdateStatus struct {
 	RevocationReason      string           `json:"revocationReason,omitempty"`
 	LastCheckedAt         *time.Time       `json:"lastCheckedAt,omitempty"`
 	Error                 string           `json:"error,omitempty"`
-	InstallerEnabled      bool             `json:"installerEnabled"`
-	MandatoryBlockEnabled bool             `json:"mandatoryBlockEnabled"`
-	RoomGateNote          string           `json:"roomGateNote"`
-	CacheLocation         string           `json:"cacheLocation,omitempty"`
+	InstallerEnabled      bool              `json:"installerEnabled"`
+	MandatoryBlockEnabled bool              `json:"mandatoryBlockEnabled"`
+	RoomGateNote          string            `json:"roomGateNote"`
+	CacheLocation         string            `json:"cacheLocation,omitempty"`
+	StageState            StageState        `json:"stageState"`
+	DownloadedBytes       int64             `json:"downloadedBytes,omitempty"`
+	TotalBytes            int64             `json:"totalBytes,omitempty"`
+	StagedVersion         string            `json:"stagedVersion,omitempty"`
+	StagedPath            string            `json:"-"`
+	StageError            string            `json:"stageError,omitempty"`
+	Authenticode          *AuthenticodeInfo `json:"authenticode,omitempty"`
+	RequireAuthenticode   bool              `json:"requireAuthenticode"`
+	ActiveRoom            bool              `json:"activeRoom"`
+	ActiveMovie           bool              `json:"activeMovie"`
+	InstallAfterMovie     bool              `json:"installAfterMovie"`
+	LastInstallResult     *InstallResult    `json:"lastInstallResult,omitempty"`
 }
 
 // LocalState persists minimal anti-rollback and freshness evidence in the separate update cache dir.

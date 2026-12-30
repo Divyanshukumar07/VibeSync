@@ -2,9 +2,15 @@ package updater
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,35 +20,55 @@ import (
 const (
 	defaultCheckInterval = 6 * time.Hour
 	defaultCooldown      = 10 * time.Second
-	roomGatePhase1Note   = "Mandatory same-version room blocking is disabled during Phase 1 (metadata & verification only)."
+	roomGatePhase2Note   = "Mandatory same-version room blocking remains disabled until Phase U3 LAN convergence tests pass."
 )
 
-// Config configures the Phase 1 update service.
+// Config configures the update service.
 type Config struct {
 	Installed             version.Metadata
 	TrustStore            TrustStore
 	UpdateDir             string
 	MovieCacheDir         string
 	GitHub                *GitHubClient
+	DownloadClient        *http.Client
 	Installer             InstallerHandoff
+	HelperPath            string
+	InstallDir            string
+	AppExeName            string
+	RequireAuthenticode   bool
+	ActiveRoomFn          func() (activeRoom, activeMovie bool)
+	RequestShutdownFn     func()
+	DiskFreeFn            func(string) (uint64, error)
+	SkipShortcuts         bool
+	NoRestart             bool
 	CheckInterval         time.Duration
 	Cooldown              time.Duration
-	MandatoryBlockEnabled bool // Kept false in Phase 1 until Phase 2/3 verification finishes.
+	MandatoryBlockEnabled bool // Kept false until Phase U3 verification finishes.
 	Now                   func() time.Time
 }
 
 // Service coordinates nonblocking GitHub release checks, signed policy caching,
-// anti-rollback state, and read-only status reporting for Windows desktop builds.
+// verified installer staging, active-movie deferral, and external updater handoff.
 type Service struct {
-	installed      version.Metadata
-	trust          TrustStore
-	store          *metadataStore
-	github         *GitHubClient
-	installer      InstallerHandoff
-	checkInterval  time.Duration
-	cooldown       time.Duration
-	mandatoryBlock bool
-	now            func() time.Time
+	installed           version.Metadata
+	trust               TrustStore
+	store               *metadataStore
+	github              *GitHubClient
+	downloadClient      *http.Client
+	installer           InstallerHandoff
+	helperPath          string
+	installDir          string
+	appExeName          string
+	requireAuthenticode bool
+	activeRoomFn        func() (bool, bool)
+	requestShutdownFn   func()
+	diskFreeFn          func(string) (uint64, error)
+	skipShortcuts       bool
+	noRestart           bool
+	checkInterval       time.Duration
+	cooldown            time.Duration
+	mandatoryBlock      bool
+	now                 func() time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -52,14 +78,17 @@ type Service struct {
 	state       LocalState
 	cached      *VerifiedPolicy
 	status      UpdateStatus
+	stagedEntry *ReleaseEntry
+	stagedPath  string
+	stageCancel context.CancelFunc
 	checking    bool
 	lastAttempt time.Time
 	started     bool
 	closed      bool
 }
 
-// Open initializes the updater service, loads any cached signed policy offline,
-// and never blocks startup on network access.
+// Open initializes the updater service, cleans old temp helpers, loads any cached
+// signed policy offline, and never blocks startup on network access.
 func Open(cfg Config) *Service {
 	if cfg.Installed.AppVersion == "" {
 		cfg.Installed = version.Current()
@@ -76,6 +105,23 @@ func Open(cfg Config) *Service {
 	if cfg.Installer == nil {
 		cfg.Installer = DisabledInstaller{}
 	}
+	if cfg.DiskFreeFn == nil {
+		cfg.DiskFreeFn = AvailableDiskBytes
+	}
+	if cfg.AppExeName == "" {
+		cfg.AppExeName = "VibeSync.exe"
+	}
+	if cfg.InstallDir == "" {
+		if exe, err := os.Executable(); err == nil {
+			cfg.InstallDir = filepath.Dir(exe)
+		}
+	}
+	if cfg.HelperPath == "" && cfg.InstallDir != "" {
+		candidate := filepath.Join(cfg.InstallDir, "vibesync-updater.exe")
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			cfg.HelperPath = candidate
+		}
+	}
 	if cfg.GitHub == nil {
 		cfg.GitHub = newDefaultGitHubClient(DefaultGitHubAPI, DefaultGitHubOwner, DefaultGitHubRepo, cfg.Installed.Channel == version.ChannelBeta)
 	}
@@ -86,20 +132,32 @@ func Open(cfg Config) *Service {
 	var store *metadataStore
 	if ValidateSeparateDir(dir, cfg.MovieCacheDir) == nil {
 		store = newMetadataStore(dir)
+		cleanupOldHelpers(dir)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	helperAvailable := cfg.HelperPath != "" || cfg.Installer.Enabled()
 	s := &Service{
-		installed:      cfg.Installed,
-		trust:          cfg.TrustStore,
-		store:          store,
-		github:         cfg.GitHub,
-		installer:      cfg.Installer,
-		checkInterval:  cfg.CheckInterval,
-		cooldown:       cfg.Cooldown,
-		mandatoryBlock: cfg.MandatoryBlockEnabled,
-		now:            cfg.Now,
-		ctx:            ctx,
-		cancel:         cancel,
+		installed:           cfg.Installed,
+		trust:               cfg.TrustStore,
+		store:               store,
+		github:              cfg.GitHub,
+		downloadClient:      cfg.DownloadClient,
+		installer:           cfg.Installer,
+		helperPath:          cfg.HelperPath,
+		installDir:          cfg.InstallDir,
+		appExeName:          cfg.AppExeName,
+		requireAuthenticode: cfg.RequireAuthenticode,
+		activeRoomFn:        cfg.ActiveRoomFn,
+		requestShutdownFn:   cfg.RequestShutdownFn,
+		diskFreeFn:          cfg.DiskFreeFn,
+		skipShortcuts:       cfg.SkipShortcuts,
+		noRestart:           cfg.NoRestart,
+		checkInterval:       cfg.CheckInterval,
+		cooldown:            cfg.Cooldown,
+		mandatoryBlock:      cfg.MandatoryBlockEnabled,
+		now:                 cfg.Now,
+		ctx:                 ctx,
+		cancel:              cancel,
 	}
 	if store != nil {
 		s.state = store.loadState()
@@ -109,11 +167,15 @@ func Open(cfg Config) *Service {
 		Installed:             s.installed,
 		Source:                SourceNone,
 		LastCheckedAt:         s.state.LastCheckedAt,
-		InstallerEnabled:      s.installer.Enabled(),
+		InstallerEnabled:      helperAvailable && s.trust.Configured(),
+		RequireAuthenticode:   s.requireAuthenticode,
+		StageState:            StageNone,
+		LastInstallResult:     loadInstallResult(dir),
 		MandatoryBlockEnabled: s.mandatoryBlock,
-		RoomGateNote:          roomGatePhase1Note,
+		RoomGateNote:          roomGatePhase2Note,
 		CacheLocation:         dir,
 	}
+	s.refreshRoomLocked()
 	if !s.trust.Configured() {
 		s.status.State = StateUnconfigured
 		s.status.Error = ErrNoTrustAnchor.Error()
@@ -131,6 +193,16 @@ func Open(cfg Config) *Service {
 		}
 	}
 	return s
+}
+
+func (s *Service) refreshRoomLocked() {
+	if s.activeRoomFn == nil {
+		return
+	}
+	activeRoom, activeMovie := s.activeRoomFn()
+	s.status.ActiveRoom = activeRoom
+	s.status.ActiveMovie = activeMovie
+	s.status.InstallAfterMovie = activeRoom && (s.status.State == StateUpdateAvailable || s.status.State == StateRevoked || s.status.StageState == StageStaged)
 }
 
 // StartAsync launches the nonblocking startup check and conservative periodic loop.
@@ -168,6 +240,9 @@ func (s *Service) Close() {
 		return
 	}
 	s.closed = true
+	if s.stageCancel != nil {
+		s.stageCancel()
+	}
 	s.cancel()
 	s.mu.Unlock()
 	s.wg.Wait()
@@ -177,7 +252,226 @@ func (s *Service) Close() {
 func (s *Service) Status() UpdateStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshRoomLocked()
 	return s.status
+}
+
+// StageUpdate downloads and cryptographically verifies the target approved installer
+// into the isolated update cache without interrupting active movie playback.
+func (s *Service) StageUpdate(ctx context.Context) (UpdateStatus, error) {
+	s.mu.Lock()
+	if !s.trust.Configured() {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrNoTrustAnchor
+	}
+	if s.cached == nil || s.cached.Expired {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrPolicyNotFresh
+	}
+	if s.status.State != StateUpdateAvailable && s.status.State != StateRevoked {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrNotStaged
+	}
+	target, ok := selectTarget(s.cached.Policy, s.installed)
+	if !ok {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrNotStaged
+	}
+	cmp, err := version.CompareSemVer(target.Version, s.installed.AppVersion)
+	if err != nil || cmp <= 0 {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrRollbackSequence
+	}
+	if s.status.StageState == StageDownloading || s.status.StageState == StageVerifying {
+		st := s.status
+		s.mu.Unlock()
+		return st, nil
+	}
+	targetCopy := *target
+	dlCtx, dlCancel := context.WithCancel(ctx)
+	s.stageCancel = dlCancel
+	s.status.StageState = StageDownloading
+	s.status.StageError = ""
+	s.status.DownloadedBytes = 0
+	s.status.TotalBytes = targetCopy.Asset.SizeBytes
+	s.mu.Unlock()
+
+	stagedPath, auth, err := s.downloadAndStage(dlCtx, targetCopy, s.diskFreeFn)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dlCancel()
+	s.stageCancel = nil
+	if err != nil {
+		if errors.Is(err, ErrDownloadCancelled) {
+			s.status.StageState = StageCancelled
+		} else {
+			s.status.StageState = StageFailed
+		}
+		s.status.StageError = err.Error()
+		s.refreshRoomLocked()
+		return s.status, err
+	}
+	s.stagedEntry = &targetCopy
+	s.stagedPath = stagedPath
+	s.status.StageState = StageStaged
+	s.status.StagedVersion = normalizeVer(targetCopy.Version)
+	s.status.StagedPath = stagedPath
+	s.status.DownloadedBytes = targetCopy.Asset.SizeBytes
+	s.status.TotalBytes = targetCopy.Asset.SizeBytes
+	s.status.Authenticode = &auth
+	s.status.StageError = ""
+	s.refreshRoomLocked()
+	return s.status, nil
+}
+
+// CancelStage cancels any active update download and deletes its partial temp file.
+func (s *Service) CancelStage() UpdateStatus {
+	s.mu.Lock()
+	if s.stageCancel != nil {
+		s.stageCancel()
+	}
+	s.refreshRoomLocked()
+	st := s.status
+	s.mu.Unlock()
+	return st
+}
+
+// PrepareAndLaunchInstall re-verifies the staged installer, enforces active-room
+// deferral unless confirmShutdown is explicitly true, launches the detached helper
+// from a temporary copy, and triggers graceful application shutdown.
+func (s *Service) PrepareAndLaunchInstall(ctx context.Context, confirmShutdown bool) (UpdateStatus, error) {
+	s.mu.Lock()
+	s.refreshRoomLocked()
+	if s.status.ActiveRoom && !confirmShutdown {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrActiveRoom
+	}
+	if s.stagedEntry == nil || s.stagedPath == "" {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrNotStaged
+	}
+	if s.store == nil || (s.helperPath == "" && !s.installer.Enabled()) {
+		st := s.status
+		s.mu.Unlock()
+		return st, ErrHelperMissing
+	}
+	entry := *s.stagedEntry
+	stagedPath := s.stagedPath
+	updateDir := s.store.dir
+	helperPath := s.helperPath
+	installDir := s.installDir
+	appExeName := s.appExeName
+	requireAuth := s.requireAuthenticode
+	skipShortcuts := s.skipShortcuts
+	noRestart := s.noRestart
+	shutdownFn := s.requestShutdownFn
+	customInstaller := s.installer
+	s.mu.Unlock()
+
+	// Re-verify right before handoff (TOCTOU protection).
+	if _, err := ValidateStagedFile(ctx, stagedPath, entry.Asset.SHA256, entry.Asset.SizeBytes, requireAuth); err != nil {
+		s.mu.Lock()
+		s.status.StageState = StageFailed
+		s.status.StageError = err.Error()
+		st := s.status
+		s.mu.Unlock()
+		return st, err
+	}
+
+	// Support injected custom InstallerHandoff for tests without spawning an external binary.
+	if customInstaller.Enabled() && helperPath == "" {
+		if err := customInstaller.Install(ctx, stagedPath, entry); err != nil {
+			s.mu.Lock()
+			s.status.StageState = StageFailed
+			s.status.StageError = err.Error()
+			st := s.status
+			s.mu.Unlock()
+			return st, err
+		}
+		s.mu.Lock()
+		s.status.StageState = StageInstalling
+		st := s.status
+		s.mu.Unlock()
+		return st, nil
+	}
+
+	// Copy helper to temp location so Inno Setup can safely overwrite the installed helper executable.
+	hDir := HelperDir(updateDir)
+	if err := os.MkdirAll(hDir, 0o700); err != nil {
+		return s.Status(), err
+	}
+	copiedHelper := filepath.Join(hDir, fmt.Sprintf("vibesync-updater-%d.exe", os.Getpid()))
+	if err := copyFile(helperPath, copiedHelper); err != nil {
+		return s.Status(), err
+	}
+	spec := HandoffSpec{
+		ParentPID:           os.Getpid(),
+		InstallerPath:       stagedPath,
+		ExpectedSHA256:      strings.ToLower(entry.Asset.SHA256),
+		ExpectedSizeBytes:   entry.Asset.SizeBytes,
+		ExpectedVersion:     normalizeVer(entry.Version),
+		ExpectedProtocol:    entry.ProtocolVersion,
+		InstallDir:          installDir,
+		AppExeName:          appExeName,
+		ResultPath:          ResultPath(updateDir),
+		LogPath:             filepath.Join(updateDir, installLogFileName),
+		RequireAuthenticode: requireAuth,
+		RetainStaged:        false,
+		NoRestart:           noRestart,
+		SkipShortcuts:       skipShortcuts,
+		StagedDir:           StagedDir(updateDir),
+	}
+	specBytes, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return s.Status(), err
+	}
+	if err := writeAtomicRegular(updateDir, handoffFileName, specBytes); err != nil {
+		return s.Status(), err
+	}
+	handoffPath := filepath.Join(updateDir, handoffFileName)
+	if err := spawnDetached(copiedHelper, "-handoff", handoffPath); err != nil {
+		return s.Status(), err
+	}
+
+	s.mu.Lock()
+	s.status.StageState = StageInstalling
+	s.status.StageError = ""
+	st := s.status
+	s.mu.Unlock()
+
+	if shutdownFn != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			shutdownFn()
+		}()
+	}
+	return st, nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
 }
 
 // CheckNow performs one bounded release-policy check against GitHub (rate-limited by cooldown).

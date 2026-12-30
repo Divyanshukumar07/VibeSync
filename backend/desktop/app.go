@@ -62,6 +62,27 @@ func (d *Desktop) CheckUpdates(ctx context.Context) updater.UpdateStatus {
 	return d.updater.CheckNow(ctx)
 }
 
+func (d *Desktop) StageUpdate(ctx context.Context) (updater.UpdateStatus, error) {
+	if d.updater == nil {
+		return d.UpdateStatus(), updater.ErrNoTrustAnchor
+	}
+	return d.updater.StageUpdate(ctx)
+}
+
+func (d *Desktop) CancelUpdateStage() updater.UpdateStatus {
+	if d.updater == nil {
+		return d.UpdateStatus()
+	}
+	return d.updater.CancelStage()
+}
+
+func (d *Desktop) InstallUpdate(ctx context.Context, confirmShutdown bool) (updater.UpdateStatus, error) {
+	if d.updater == nil {
+		return d.UpdateStatus(), updater.ErrInstallDisabled
+	}
+	return d.updater.PrepareAndLaunchInstall(ctx, confirmShutdown)
+}
+
 func randomSecret() string {
 	var b [32]byte
 	rand.Read(b[:])
@@ -208,8 +229,45 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, d.CheckUpdates(r.Context()))
 		return
 	}
+	if route == "update/stage" && r.Method == "POST" {
+		st, err := d.StageUpdate(r.Context())
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, updater.ErrNoTrustAnchor) || errors.Is(err, updater.ErrHelperMissing) {
+				code = http.StatusNotImplemented
+			}
+			writeJSON(w, code, map[string]any{"error": err.Error(), "status": st})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+		return
+	}
+	if route == "update/cancel" && r.Method == "POST" {
+		writeJSON(w, http.StatusOK, d.CancelUpdateStage())
+		return
+	}
 	if route == "update/install" && r.Method == "POST" {
-		problem(w, http.StatusNotImplemented, updater.ErrInstallDisabled.Error())
+		var body struct {
+			ConfirmShutdown bool `json:"confirmShutdown"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			problem(w, http.StatusBadRequest, "Invalid request.")
+			return
+		}
+		st, err := d.InstallUpdate(r.Context(), body.ConfirmShutdown)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, updater.ErrActiveRoom) {
+				code = http.StatusConflict
+			} else if errors.Is(err, updater.ErrNoTrustAnchor) || errors.Is(err, updater.ErrHelperMissing) || errors.Is(err, updater.ErrInstallDisabled) {
+				code = http.StatusNotImplemented
+			}
+			writeJSON(w, code, map[string]any{"error": err.Error(), "status": st})
+			return
+		}
+		writeJSON(w, http.StatusAccepted, st)
 		return
 	}
 	if route == "open-logs" && r.Method == "POST" {

@@ -82,6 +82,34 @@ Validation rules enforced fail-closed in `backend/internal/updater/verify.go`:
 - Movie compatibility cache: `%LOCALAPPDATA%\VibeSync\compat\` (default `512 MiB`, unchanged).
 - `ValidateSeparateDir` rejects identical or nested paths.
 
+## Phase U2 — Windows Installer, Signing Workflow & Safe Updater Handoff
+
+Implemented in Phase U2 (`FR-227..229`, `FR-232..233`, `NFR-068`, `AC-136..137`):
+
+- **Installer packaging (`scripts/windows/VibeSync.iss`, Inno Setup 6)**:
+  - Per-user default install (`PrivilegesRequired=lowest`, `PrivilegesRequiredOverridesAllowed=dialog`), never bypassing Windows UAC.
+  - Stable `AppId` for in-place upgrades preserving `%LOCALAPPDATA%\VibeSync\` movie caches and user preferences.
+  - WebView2 runtime prerequisite check, optional System A helper consent disclosure task, normal uninstall (`unins000.exe`), and FFmpeg LGPL redistribution notice link (`DOCUMENTATION/MILESTONE_3D_2B.md`).
+- **Build script (`scripts/build-installer.ps1`)**:
+  - Builds `VibeSync.exe` and the internal detached helper `vibesync-updater.exe` with `-ldflags` version, policy sequence, and offline-supplied Ed25519 public-key map injection (`version.EmbeddedPublicKeys`).
+  - Refuses private key files inside the repository, supports optional Authenticode signing (`signtool.exe` when `-Sign` and `VIBESYNC_SIGN_PFX_PATH` / `VIBESYNC_SIGN_PFX_PASSWORD` are set), compiles the Inno Setup installer, and emits `SHA256SUMS.txt`.
+- **Offline signing tool (`backend/cmd/vibesync-sign`)**:
+  - Generates Ed25519 keypairs strictly outside the repository and signs `vibesync-release-policy.json` with `-asset` SHA-256/size verification and self-verification.
+- **Separated trust layers**:
+  1. **Ed25519 policy signature**: proves publisher authorization of version, sequence, URL, SHA-256, size, and revocations.
+  2. **SHA-256 + exact byte size**: enforced on download staging and re-verified right before launch (TOCTOU protection).
+  3. **Windows Authenticode (optional until EV/OV cert provisioned)**: checked via `VerifyAuthenticode` (`Get-AuthenticodeSignature -LiteralPath $env:VS_CHECK_PATH`, no shell interpolation).
+- **Safe detached handoff (`backend/cmd/vibesync-updater`)**:
+  - `VibeSync.exe` copies `vibesync-updater.exe` to `<updateCache>\helper\vibesync-updater-<pid>.exe` so Inno Setup can safely overwrite the installed helper binary without a file lock; old copies are cleaned on startup.
+  - The helper re-validates `handoff.json`, installer size/SHA-256/optional Authenticode, waits for `ParentPID` exit (`WaitForPIDExit`), runs Inno Setup with fixed safe arguments (`/SILENT /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS=no /DIR=...`), probes `VibeSync.exe -version-json`, writes `install-result.json`, cleans up the staged `.exe` and handoff JSON, and restarts `VibeSync.exe` (unless `-no-restart`).
+- **Active movie protection**:
+  - When a room or movie is active, the desktop UI shows **"Update available — Install After Movie"**, permits background download/staging, never stops playback automatically, and `POST /api/update/install` / `POST /api/desktop/update/install` returns `409 Conflict` unless explicitly confirmed with `{"confirmShutdown": true}`.
+- **Protected GitHub Actions workflow (`.github/workflows/release.yml`)**:
+  - Never runs on ordinary branch pushes; requires `workflow_dispatch` with `confirm_release=PUBLISH_DRAFT` or a `v*.*.*` tag.
+  - Fails closed if `VIBESYNC_ED25519_KEY_B64`, `VIBESYNC_ED25519_KEY_ID`, or `VIBESYNC_PUBKEYS_JSON` secrets are missing.
+  - Always uploads `draft: true` releases for human review before publication. Optional Authenticode secrets: `VIBESYNC_SIGN_PFX_B64`, `VIBESYNC_SIGN_PFX_PASSWORD`.
+- **Mandatory same-version room blocking**: remains disabled (`MandatoryBlockEnabled = false`) until Phase U3 LAN transfer & convergence verification passes.
+
 ## Remaining Phases Roadmap (SRS v2.7.3 Section 11.5)
 
 ### Phase 2 (U2) — Real Windows Signed Installer & Bootstrapper

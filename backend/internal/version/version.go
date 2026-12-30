@@ -17,6 +17,9 @@ var (
 	BuildDate             = ""
 	ProtocolVersion       = "vibesync/1"
 	MinCompatibleProtocol = "vibesync/1"
+	// Optional JSON object {"keyId":"<base64-ed25519-pubkey>"} injected offline at release build time.
+	// Never place private signing keys here or in the repository.
+	EmbeddedPublicKeys = ""
 )
 
 const (
