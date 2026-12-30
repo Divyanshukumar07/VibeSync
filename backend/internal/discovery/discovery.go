@@ -15,10 +15,11 @@ import (
 	"time"
 
 	"golang.org/x/net/ipv4"
+	"vibesync/internal/version"
 )
 
 const Port = 48787
-const protocol = "vibesync/1"
+var protocol = version.ProtocolVersion
 
 var group = &net.UDPAddr{IP: net.IPv4(239, 255, 87, 87), Port: Port}
 var ErrNotFound = errors.New("Room discovery failed. Check the code, Wi-Fi and firewall, or enter the host's LAN address below.")

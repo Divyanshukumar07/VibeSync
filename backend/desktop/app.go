@@ -20,6 +20,8 @@ import (
 	"github.com/gorilla/websocket"
 	"vibesync/internal/discovery"
 	"vibesync/internal/room"
+	"vibesync/internal/updater"
+	"vibesync/internal/version"
 )
 
 // Desktop owns only this app's guest connection. The remote room service remains
@@ -36,7 +38,28 @@ type Desktop struct {
 	openMovie         func(string) error
 	openLogs          func(string) error
 	openCache         func(string) error
+	updater           *updater.Service
 	slots             chan struct{}
+}
+
+func (d *Desktop) UpdateStatus() updater.UpdateStatus {
+	if d.updater == nil {
+		return updater.UpdateStatus{
+			State:        updater.StateUnconfigured,
+			Installed:    version.Current(),
+			Source:       updater.SourceNone,
+			Error:        updater.ErrNoTrustAnchor.Error(),
+			RoomGateNote: "Mandatory same-version room blocking is disabled during Phase 1 (metadata & verification only).",
+		}
+	}
+	return d.updater.Status()
+}
+
+func (d *Desktop) CheckUpdates(ctx context.Context) updater.UpdateStatus {
+	if d.updater == nil {
+		return d.UpdateStatus()
+	}
+	return d.updater.CheckNow(ctx)
 }
 
 func randomSecret() string {
@@ -167,11 +190,28 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.movie(w, r)
 		return
 	}
+	if r.URL.Path == "/api/desktop/update/status" && r.Method == "GET" {
+		c, e := r.Cookie("vs_desktop")
+		if !loopback(r) || !sameOriginRead(r) || e != nil || !room.EqualSecret(c.Value, d.secret) {
+			problem(w, 403, "Desktop session unavailable.")
+			return
+		}
+		writeJSON(w, http.StatusOK, d.UpdateStatus())
+		return
+	}
 	if !d.allowed(r) {
 		problem(w, 403, "Desktop session unavailable.")
 		return
 	}
 	route := strings.TrimPrefix(r.URL.Path, "/api/desktop/")
+	if route == "update/check" && r.Method == "POST" {
+		writeJSON(w, http.StatusOK, d.CheckUpdates(r.Context()))
+		return
+	}
+	if route == "update/install" && r.Method == "POST" {
+		problem(w, http.StatusNotImplemented, updater.ErrInstallDisabled.Error())
+		return
+	}
 	if route == "open-logs" && r.Method == "POST" {
 		c, e := r.Cookie("vs_owner")
 		if e != nil || d.openLogs == nil {

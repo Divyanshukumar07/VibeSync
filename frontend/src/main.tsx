@@ -12,6 +12,7 @@ import { ChatPanel, ChatTrigger, useChat } from './Chat'
 import { RoomSettingsPanel } from './RoomSettings'
 import { loadIndicatorPrefs, saveIndicatorPrefs, type IndicatorPrefs } from './indicator'
 import { useVoice, VoiceAudioElements, VoiceDockButtons, VoiceSettingsSection } from './Voice'
+import { UpdateBanner, UpdateSettingsSection, useDesktopUpdates } from './UpdateStatus'
 
 function Approval({ checked, change, disabled }: {
   checked: boolean; change: (value: boolean) => void; disabled?: boolean
@@ -223,11 +224,12 @@ function Home({
   </main>
 }
 
-function Room({ session, exit, headerCodeEl, headerExitEl }: {
+function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
   session: Session
   exit: () => void
   headerCodeEl: HTMLDivElement | null
   headerExitEl: HTMLDivElement | null
+  updates: ReturnType<typeof useDesktopUpdates>
 }) {
   const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal } = useLive(session)
   const [error, setError] = useState('')
@@ -363,6 +365,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl }: {
       onExitAction={exitAction}
       setError={setError}
       voiceSettingsSlot={<VoiceSettingsSection state={voiceState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
+      updateSettingsSlot={<UpdateSettingsSection state={updates} />}
       indicatorPrefs={indicatorPrefs}
       onIndicatorPrefsChange={updateIndicatorPrefs}
     />}
@@ -452,6 +455,7 @@ function App() {
   const [closing, setClosing] = useState(false)
   const [headerCodeEl, setHeaderCodeEl] = useState<HTMLDivElement | null>(null)
   const [headerExitEl, setHeaderExitEl] = useState<HTMLDivElement | null>(null)
+  const updates = useDesktopUpdates()
   useEffect(() => {
     const onHashChange = () => {
       const next = parseInvite(location.search, location.hash)
@@ -488,10 +492,11 @@ function App() {
         <button type="button" className="fullscreen" onClick={() => void toggleFullscreen().catch(() => {})}>Fullscreen</button>
         <div className="header-exit-slot" ref={setHeaderExitEl} />
       </div></header>
+    <UpdateBanner state={updates} />
     {closing ? <main className="panel notice" role="status"><h2>Closing VibeSync</h2><p>Cleaning temporary movie files…</p></main> :
       loading ? <main>Opening VibeSync…</main> : failed ?
       <main className="panel notice">Cannot reach the server. <button onClick={() => location.reload()}>Retry</button></main> :
-      session ? <Room session={session} headerCodeEl={headerCodeEl} headerExitEl={headerExitEl} exit={() => {
+      session ? <Room session={session} headerCodeEl={headerCodeEl} headerExitEl={headerExitEl} updates={updates} exit={() => {
         clearGuest()
         const exitTo = () => {
           setInvite(parseInvite(location.search, location.hash))

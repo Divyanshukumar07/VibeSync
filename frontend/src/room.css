@@ -515,6 +515,28 @@ label.media-mode-option input[type="radio"]:checked {
   gap: 8px;
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #17201f;
+  border: 1px solid #35433d;
+  font-size: 13px;
+  color: #e6ece7;
+}
+.update-banner.info { border-color: rgba(155, 237, 88, 0.45) }
+.update-banner.error { border-color: #82443e; background: #2c1b19; color: #ffd4cc }
+.update-banner button { padding: 5px 10px; font-size: 12px; flex: none }
+.update-state-ok { color: var(--lime) }
+.update-state-warn { color: #f2cf7e }
+.update-state-error { color: #ffb2a4 }
+html.native-fullscreen:has(.watch-shell) .update-banner,
+html:fullscreen:has(.watch-shell) .update-banner { display: none }
+
 @media (max-width: 650px) {
   body:has(.room) #root {
     width: calc(100% - 16px);

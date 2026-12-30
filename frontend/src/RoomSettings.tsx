@@ -64,6 +64,7 @@ export function RoomSettingsPanel({
   setError,
   voiceSettingsSlot,
   cameraSettingsSlot,
+  updateSettingsSlot,
   indicatorPrefs,
   onIndicatorPrefsChange,
 }: {
@@ -81,6 +82,7 @@ export function RoomSettingsPanel({
   setError: (msg: string) => void
   voiceSettingsSlot?: ReactNode
   cameraSettingsSlot?: ReactNode
+  updateSettingsSlot?: ReactNode
   indicatorPrefs?: IndicatorPrefs
   onIndicatorPrefsChange?: (prefs: IndicatorPrefs) => void
 }) {
@@ -304,6 +306,8 @@ export function RoomSettingsPanel({
           Check this connection
         </a>
       </section>
+
+      {updateSettingsSlot}
 
       <section className="settings-section settings-actions" aria-label="Room actions">
         {session.host && desktop && onOpenMovie && <button type="button" disabled={busy} onClick={onOpenMovie}>Open Movie</button>}

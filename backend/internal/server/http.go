@@ -23,6 +23,7 @@ type api struct {
 	addresses       []string
 	limits          *limits
 	desktopVerified func(*http.Request) bool
+	updater         UpdaterProvider
 }
 
 func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...http.Handler) http.Handler {
@@ -30,6 +31,9 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 	if len(desktop) > 0 {
 		if verifier, ok := desktop[0].(interface{ VerifiedDesktop(*http.Request) bool }); ok {
 			a.desktopVerified = verifier.VerifiedDesktop
+		}
+		if up, ok := desktop[0].(UpdaterProvider); ok {
+			a.updater = up
 		}
 	}
 	mux := http.NewServeMux()
@@ -82,6 +86,9 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 	mux.HandleFunc("POST /api/join", a.join)
 	mux.HandleFunc("POST /api/leave", a.leave)
 	mux.HandleFunc("GET /api/live", a.live)
+	mux.HandleFunc("GET /api/update/status", a.updateStatus)
+	mux.HandleFunc("POST /api/update/check", a.updateCheck)
+	mux.HandleFunc("POST /api/update/install", a.updateInstall)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"service": "VibeSync", "status": "ok"})
 	})
@@ -97,7 +104,7 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if !localRequest(r) || (r.Method == "POST" && !sameOrigin(r)) ||
 			((r.URL.Path == "/api/live" || r.URL.Path == "/api/probe") && (!sameOrigin(r) || !sameOriginRead(r))) ||
-			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
+			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/update/") || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
 			fail(w, 403, room.ErrDenied)
 			return
 		}
