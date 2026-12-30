@@ -371,6 +371,67 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
+	if route == "update/pair/request-remote" && r.Method == "POST" {
+		if d.updater == nil {
+			problem(w, http.StatusNotImplemented, updater.ErrNoTrustAnchor.Error())
+			return
+		}
+		var body struct {
+			Address  string `json:"address"`
+			PeerName string `json:"peerName"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			problem(w, http.StatusBadRequest, "Invalid request.")
+			return
+		}
+		peerBase, err := updater.ValidateLANAddress(body.Address, false)
+		if err != nil {
+			problem(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		reply, err := d.updater.RequestRemotePair(r.Context(), peerBase, body.PeerName)
+		if err != nil {
+			problem(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, reply)
+		return
+	}
+	if route == "update/pair/poll-remote" && r.Method == "POST" {
+		if d.updater == nil {
+			problem(w, http.StatusNotImplemented, updater.ErrNoTrustAnchor.Error())
+			return
+		}
+		var body struct {
+			Address       string `json:"address"`
+			PairID        string `json:"pairId"`
+			RequestSecret string `json:"requestSecret"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			problem(w, http.StatusBadRequest, "Invalid request.")
+			return
+		}
+		peerBase, err := updater.ValidateLANAddress(body.Address, false)
+		if err != nil {
+			problem(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		reply, err := d.updater.PollRemotePair(r.Context(), peerBase, body.PairID, body.RequestSecret)
+		if err != nil {
+			code := http.StatusForbidden
+			if errors.Is(err, updater.ErrPairNotFound) {
+				code = http.StatusNotFound
+			}
+			problem(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, reply)
+		return
+	}
 	if route == "update/discover-lan" && r.Method == "POST" {
 		addrs := discovery.FindUpdatePeers(r.Context())
 		out := make([]updater.LANPeerSummary, 0, len(addrs))

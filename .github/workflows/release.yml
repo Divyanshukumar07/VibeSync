@@ -1,10 +1,16 @@
 name: Release Windows Installer (Draft Only)
 
-# Protected release workflow (SRS v2.7.3 Phase U2):
-# - NEVER runs on ordinary pushes to codex/mkv-phase-1 or main.
-# - Requires explicit manual dispatch with confirm_release=PUBLISH_DRAFT or a v*.*.* tag.
-# - Fails closed if Ed25519 signing secrets are missing.
-# - Always creates a DRAFT release for explicit human approval before publication.
+# Protected release workflow (SRS v2.7.3):
+# - Explicit manual workflow_dispatch ONLY (never runs on ordinary pushes or bare tag pushes).
+# - Requires confirm_release=PUBLISH_DRAFT and explicit monotonic policy_sequence.
+# - Fails closed if Ed25519 signing secrets are missing or version/sequence inputs are invalid.
+# - Always creates a DRAFT release so GitHub never advertises an unreviewed build as stable.
+#
+# Signing architecture note:
+# Storing VIBESYNC_ED25519_KEY_B64 in GitHub Actions secrets enables automated draft signing
+# in CI, whereas keeping the Ed25519 private key strictly offline (signing the downloaded draft
+# artifact locally with backend/cmd/vibesync-sign and uploading only vibesync-release-policy.json)
+# prevents CI compromise from minting arbitrary trusted releases. See DOCUMENTATION/RELEASE_SIGNING.md.
 
 on:
   workflow_dispatch:
@@ -13,21 +19,22 @@ on:
         description: "SemVer release version (e.g. 0.2.0)"
         required: true
       policy_sequence:
-        description: "Monotonic publisher release-policy sequence integer"
+        description: "Strictly increasing positive policy sequence integer"
         required: true
+      channel:
+        description: "Release channel (stable or beta)"
+        required: true
+        default: "stable"
       confirm_release:
         description: "Type PUBLISH_DRAFT to build and upload a draft release"
         required: true
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: write
 
 jobs:
   build-and-draft:
-    if: github.event_name == 'push' || github.event.inputs.confirm_release == 'PUBLISH_DRAFT'
+    if: github.event.inputs.confirm_release == 'PUBLISH_DRAFT'
     runs-on: windows-latest
     environment: release
     steps:
@@ -47,13 +54,25 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Verify signing secrets exist (fail closed)
+      - name: Validate release inputs and signing secrets (fail closed)
         shell: pwsh
         env:
           KEY_B64: ${{ secrets.VIBESYNC_ED25519_KEY_B64 }}
           KEY_ID: ${{ secrets.VIBESYNC_ED25519_KEY_ID }}
           PUBKEYS: ${{ secrets.VIBESYNC_PUBKEYS_JSON }}
+          IN_VER: ${{ github.event.inputs.version }}
+          IN_SEQ: ${{ github.event.inputs.policy_sequence }}
+          IN_CH: ${{ github.event.inputs.channel }}
         run: |
+          if ($env:IN_VER -notmatch '^\d+\.\d+\.\d+(-[A-Za-z0-9.\-]+)?$') {
+            throw "Invalid SemVer version: $env:IN_VER"
+          }
+          if ($env:IN_SEQ -notmatch '^[1-9]\d*$') {
+            throw "policy_sequence must be a positive integer: $env:IN_SEQ"
+          }
+          if ($env:IN_CH -notin @('stable', 'beta')) {
+            throw "Invalid release channel: $env:IN_CH"
+          }
           if (-not $env:KEY_B64 -or -not $env:KEY_ID -or -not $env:PUBKEYS) {
             throw 'Missing required Ed25519 release-signing secrets (VIBESYNC_ED25519_KEY_B64, VIBESYNC_ED25519_KEY_ID, VIBESYNC_PUBKEYS_JSON). Refusing to publish unsigned release.'
           }
@@ -76,12 +95,11 @@ jobs:
           PUBKEYS: ${{ secrets.VIBESYNC_PUBKEYS_JSON }}
           IN_VER: ${{ github.event.inputs.version }}
           IN_SEQ: ${{ github.event.inputs.policy_sequence }}
+          IN_CH: ${{ github.event.inputs.channel }}
         run: |
-          $Ver = if ($env:IN_VER) { $env:IN_VER } else { $env:GITHUB_REF_NAME.TrimStart('v') }
-          $Seq = if ($env:IN_SEQ) { $env:IN_SEQ } else { throw 'Supply policy_sequence via workflow_dispatch.' }
           $PubFile = Join-Path $env:RUNNER_TEMP 'pubkeys.json'
           Set-Content -LiteralPath $PubFile -Value $env:PUBKEYS -Encoding UTF8
-          $Args = @('-Version', $Ver, '-PolicySequence', $Seq, '-PublicKeysFile', $PubFile)
+          $Args = @('-Version', $env:IN_VER, '-PolicySequence', $env:IN_SEQ, '-Channel', $env:IN_CH, '-PublicKeysFile', $PubFile)
           if ($env:PFX_B64) {
             $PfxPath = Join-Path $env:RUNNER_TEMP 'sign.pfx'
             [IO.File]::WriteAllBytes($PfxPath, [Convert]::FromBase64String($env:PFX_B64))
@@ -98,15 +116,16 @@ jobs:
             if ($PfxPath) { Remove-Item -LiteralPath $PfxPath -Force -ErrorAction SilentlyContinue }
           }
 
-      - name: Sign release policy JSON
+      - name: Sign and verify release policy JSON
         shell: pwsh
         env:
           KEY_B64: ${{ secrets.VIBESYNC_ED25519_KEY_B64 }}
           KEY_ID: ${{ secrets.VIBESYNC_ED25519_KEY_ID }}
           IN_VER: ${{ github.event.inputs.version }}
           IN_SEQ: ${{ github.event.inputs.policy_sequence }}
+          IN_CH: ${{ github.event.inputs.channel }}
         run: |
-          $Ver = if ($env:IN_VER) { $env:IN_VER } else { $env:GITHUB_REF_NAME.TrimStart('v') }
+          $Ver = $env:IN_VER
           $Seq = [uint64]$env:IN_SEQ
           $AssetName = "VibeSync-Setup-$Ver-windows-amd64.exe"
           $AssetPath = Join-Path 'bin\installer' $AssetName
@@ -120,11 +139,11 @@ jobs:
             releases = @(
               [ordered]@{
                 version = $Ver
-                channel = 'stable'
+                channel = $env:IN_CH
                 platform = 'windows'
                 arch = 'amd64'
                 protocolVersion = 'vibesync/1'
-                notes = "VibeSync $Ver"
+                notes = "VibeSync $Ver ($($env:IN_CH))"
                 asset = [ordered]@{
                   name = $AssetName
                   url = "https://github.com/Divyanshukumar07/VibeSync/releases/download/v$Ver/$AssetName"
@@ -138,13 +157,18 @@ jobs:
           $PolicyObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Unsigned -Encoding UTF8
           go -C backend run ./cmd/vibesync-sign -key-id $env:KEY_ID -in $Unsigned -asset $AssetPath -out bin\installer\vibesync-release-policy.json
           Remove-Item -LiteralPath $Unsigned -Force -ErrorAction SilentlyContinue
+          $ExpectedHash = (Get-FileHash -LiteralPath $AssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $SumLine = (Get-Content -LiteralPath 'bin\installer\SHA256SUMS.txt' -Raw).Trim()
+          if (-not $SumLine.StartsWith("$ExpectedHash  $AssetName")) {
+            throw "SHA256SUMS mismatch: $SumLine"
+          }
 
       - name: Upload DRAFT GitHub Release (human approval required before publishing)
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          prerelease: false
-          tag_name: ${{ github.event.inputs.version && format('v{0}', github.event.inputs.version) || github.ref_name }}
+          prerelease: ${{ github.event.inputs.channel == 'beta' }}
+          tag_name: v${{ github.event.inputs.version }}
           files: |
             bin/installer/VibeSync-Setup-*.exe
             bin/installer/vibesync-release-policy.json

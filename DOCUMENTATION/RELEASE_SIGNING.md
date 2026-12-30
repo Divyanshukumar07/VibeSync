@@ -150,8 +150,13 @@ Implemented in Phase U4:
 - **Active-transfer pinning (`backend/internal/updater/packages.go`)**:
   - `OpenPackageForPeer` holds a pin refcount so `evictForSpace` never deletes an installer mid-transfer, and `purgeRevoked` hides/blocks revoked packages immediately while deferring file deletion until the last active reader finishes.
 - **Production release setup & physical validation**:
-  - Provision offline Ed25519 keys outside the repo with `go -C backend run ./cmd/vibesync-sign -init-key -key-id root-2026-1 -priv <outside-repo> -pub-out <pubkeys.json>`.
-  - Store `VIBESYNC_ED25519_KEY_B64`, `VIBESYNC_ED25519_KEY_ID`, and `VIBESYNC_PUBKEYS_JSON` (plus optional Authenticode `VIBESYNC_SIGN_PFX_B64` / `VIBESYNC_SIGN_PFX_PASSWORD`) in GitHub Environment `release` with required human reviewers.
+  - **Offline publisher signing key vs. GitHub Actions secrets**:
+    - *Offline key (recommended for root trust)*: the Ed25519 private key never enters GitHub servers or CI logs. CI builds the unsigned/Authenticode-signed **draft** installer and `SHA256SUMS.txt`; a maintainer downloads the draft artifact locally, verifies its hash, signs `vibesync-release-policy.json` offline using `backend/cmd/vibesync-sign`, and uploads only the signed policy JSON before clicking **Publish**. A compromised CI runner cannot mint arbitrary trusted releases.
+    - *GitHub Actions secret key (`VIBESYNC_ED25519_KEY_B64`)*: enables one-click automated draft signing in `.github/workflows/release.yml`, protected by the `release` environment with required human reviewers, at the cost of trusting GitHub's secret runtime during builds.
+    - *Recommended maintainable workflow*: keep `.github/workflows/release.yml` strictly `workflow_dispatch`-only (`confirm_release=PUBLISH_DRAFT`, draft output only), protect the `release` environment, and prefer **offline Ed25519 policy signing** for stable public releases once real publisher keys are provisioned.
+  - Generate offline keys outside the repo: `go -C backend run ./cmd/vibesync-sign -init-key -key-id root-2026-1 -priv <outside-repo> -pub-out <pubkeys.json>`.
+  - Local isolated release validation (uses TEST-ONLY keys outside the repo; never production credentials): `.\scripts\test-release\Run-LocalReleaseValidation.ps1`.
+  - GitHub Environment `release` secrets (only if using CI-assisted signing): `VIBESYNC_ED25519_KEY_B64`, `VIBESYNC_ED25519_KEY_ID`, `VIBESYNC_PUBKEYS_JSON` (plus optional Authenticode `VIBESYNC_SIGN_PFX_B64` / `VIBESYNC_SIGN_PFX_PASSWORD`).
   - See [U4_LAN_AND_VM_TEST_PLAN.md](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/DOCUMENTATION/U4_LAN_AND_VM_TEST_PLAN.md) for the reproducible two-PC offline Wi-Fi and clean-Windows VM checklists.
 
 ## Remaining Phases Roadmap (SRS v2.7.3 Section 11.5)

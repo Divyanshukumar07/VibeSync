@@ -29,6 +29,8 @@ export function useDesktopUpdates() {
   const [checking, setChecking] = useState(false)
   const [scanningLan, setScanningLan] = useState(false)
   const [lanPeers, setLanPeers] = useState<LANPeerSummary[]>([])
+  const [manualPeerAddr, setManualPeerAddr] = useState('')
+  const [activePair, setActivePair] = useState<{ address: string; pairId: string; verifyCode: string; requestSecret: string; status: 'pending' | 'approved' | 'denied'; peerToken?: string }>()
   const [pairRequests, setPairRequests] = useState<PairRequestView[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -153,7 +155,7 @@ export function useDesktopUpdates() {
     }
   }, [enabled])
 
-  const stageFromLan = useCallback(async (address: string, code: string, peerName?: string) => {
+  const stageFromLan = useCallback(async (address: string, code: string, peerName?: string, peerToken?: string) => {
     if (!enabled) return
     setBusy(true)
     setError('')
@@ -161,7 +163,7 @@ export function useDesktopUpdates() {
       const res = await fetch('/api/desktop/update/stage-lan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ address, code, peerName }),
+        body: JSON.stringify({ address, code, peerName, peerToken }),
       })
       const body = await res.json().catch(() => ({})) as UpdateStatusPayload & { error?: string; status?: UpdateStatusPayload }
       if (!res.ok) {
@@ -170,12 +172,60 @@ export function useDesktopUpdates() {
         return
       }
       setStatus(body)
+      setActivePair(undefined)
     } catch {
       setError('Could not download the update from the LAN peer right now.')
     } finally {
       setBusy(false)
     }
   }, [enabled])
+
+  const requestRemotePair = useCallback(async (address: string) => {
+    const clean = address.trim()
+    if (!enabled || !clean) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await fetch('/api/desktop/update/pair/request-remote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address: clean }),
+      })
+      const body = await res.json().catch(() => ({})) as { pairId?: string; verifyCode?: string; requestSecret?: string; status?: 'pending' | 'approved' | 'denied'; error?: string }
+      if (!res.ok || !body.pairId || !body.verifyCode || !body.requestSecret) {
+        setError(body.error || 'Could not send LAN pairing request.')
+        return
+      }
+      setActivePair({ address: clean, pairId: body.pairId, verifyCode: body.verifyCode, requestSecret: body.requestSecret, status: body.status || 'pending' })
+    } catch {
+      setError('Could not reach that LAN peer.')
+    } finally {
+      setBusy(false)
+    }
+  }, [enabled])
+
+  useEffect(() => {
+    if (!enabled || !activePair || activePair.status !== 'pending') return
+    const id = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch('/api/desktop/update/pair/poll-remote', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ address: activePair.address, pairId: activePair.pairId, requestSecret: activePair.requestSecret }),
+          })
+          if (!res.ok) return
+          const body = await res.json() as { status: 'pending' | 'approved' | 'denied'; peerToken?: string }
+          if (body.status !== 'pending') {
+            setActivePair((prev) => prev ? { ...prev, status: body.status, peerToken: body.peerToken } : undefined)
+          }
+        } catch {
+          // Keep polling safely until expiry or cancel.
+        }
+      })()
+    }, 2000)
+    return () => window.clearInterval(id)
+  }, [enabled, activePair])
 
   const installUpdate = useCallback(async (confirmShutdown: boolean) => {
     if (!enabled) return
@@ -233,6 +283,10 @@ export function useDesktopUpdates() {
     checking,
     scanningLan,
     lanPeers,
+    manualPeerAddr,
+    setManualPeerAddr,
+    activePair,
+    clearActivePair: () => setActivePair(undefined),
     pairRequests,
     busy,
     error,
@@ -240,6 +294,7 @@ export function useDesktopUpdates() {
     dismissBanner: () => { if (status?.targetVersion) setDismissed(status.targetVersion) },
     checkNow,
     discoverLan,
+    requestRemotePair,
     decidePair,
     stageUpdate,
     stageFromLan,
@@ -302,8 +357,43 @@ export function UpdateSettingsSection({ state }: { state: ReturnType<typeof useD
         </p>
         {state.lanPeers.length > 0 && <>
           <small>Discovered LAN desktop peers</small>
-          <p className="settings-note">{state.lanPeers.map((p) => p.address).join(', ')}</p>
+          {state.lanPeers.map((p) => (
+            <div key={p.address} className="settings-note" style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 }}>
+              <span>{p.address}</span>
+              <button type="button" disabled={state.busy} onClick={() => void state.requestRemotePair(p.address)}>Request Update Share</button>
+            </div>
+          ))}
         </>}
+        <div className="settings-note" style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+          <input
+            type="text"
+            placeholder="LAN peer IP:port (e.g. 192.168.1.5:8787)"
+            value={state.manualPeerAddr}
+            onChange={(e) => state.setManualPeerAddr(e.target.value)}
+            aria-label="LAN peer address for update pairing"
+            style={{ flex: 1, minWidth: 0 }}
+          />
+          <button type="button" disabled={state.busy || !state.manualPeerAddr.trim()} onClick={() => void state.requestRemotePair(state.manualPeerAddr)}>
+            Pair
+          </button>
+        </div>
+        {state.activePair && (
+          <div className="settings-note" style={{ marginTop: 8 }}>
+            {state.activePair.status === 'pending' && (
+              <>Waiting for approval from <strong>{state.activePair.address}</strong>. Match verification code: <strong>{state.activePair.verifyCode}</strong>{' '}
+              <button type="button" onClick={state.clearActivePair}>Cancel</button></>
+            )}
+            {state.activePair.status === 'denied' && (
+              <>Update sharing request was declined by {state.activePair.address}. <button type="button" onClick={state.clearActivePair}>Dismiss</button></>
+            )}
+            {state.activePair.status === 'approved' && state.activePair.peerToken && (
+              <>Approved by {state.activePair.address}.{' '}
+              <button type="button" disabled={state.busy} onClick={() => void state.stageFromLan(state.activePair!.address, '', state.activePair!.address, state.activePair!.peerToken)}>
+                Download Verified Update
+              </button></>
+            )}
+          </div>
+        )}
         {state.pairRequests.filter((r) => r.status === 'pending').map((req) => (
           <div key={req.pairId} className="settings-note" style={{ marginTop: 8 }}>
             <strong>LAN update share request:</strong> {req.peerName} ({req.remoteIp}) · v{req.appVersion}<br />

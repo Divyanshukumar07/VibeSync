@@ -1,13 +1,19 @@
 package updater
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"time"
 )
 
@@ -211,4 +217,71 @@ func (s *Service) CheckPairStatus(remoteIP netip.Addr, pairID, secret string) (P
 		return reply, nil
 	}
 	return PairStatusReply{}, ErrPairNotFound
+}
+
+// RequestRemotePair initiates a before-room pairing request against an authorized LAN peer.
+func (s *Service) RequestRemotePair(ctx context.Context, peerBaseURL, peerName string) (PairRequestReply, error) {
+	u, err := validateLANPeerBaseURL(peerBaseURL, s.allowInsecureLANTest())
+	if err != nil {
+		return PairRequestReply{}, err
+	}
+	if peerName == "" {
+		s.mu.Lock()
+		peerName = s.peerName
+		s.mu.Unlock()
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"peerName":   peerName,
+		"appVersion": s.installed.AppVersion,
+		"platform":   s.installed.Platform,
+		"arch":       s.installed.Arch,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String()+"/api/update/pair/request", bytes.NewReader(payload))
+	if err != nil {
+		return PairRequestReply{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", u.String())
+	res, err := s.lanClient().Do(req)
+	if err != nil {
+		return PairRequestReply{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		return PairRequestReply{}, fmt.Errorf("pairing request returned HTTP %d", res.StatusCode)
+	}
+	var reply PairRequestReply
+	if err := json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&reply); err != nil || reply.PairID == "" {
+		return PairRequestReply{}, ErrInvalidPolicy
+	}
+	return reply, nil
+}
+
+// PollRemotePair checks approval status for an initiated pairing request on a LAN peer.
+func (s *Service) PollRemotePair(ctx context.Context, peerBaseURL, pairID, requestSecret string) (PairStatusReply, error) {
+	u, err := validateLANPeerBaseURL(peerBaseURL, s.allowInsecureLANTest())
+	if err != nil {
+		return PairStatusReply{}, err
+	}
+	target := u.String() + "/api/update/pair/status?id=" + url.QueryEscape(pairID) + "&secret=" + url.QueryEscape(requestSecret)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return PairStatusReply{}, err
+	}
+	res, err := s.lanClient().Do(req)
+	if err != nil {
+		return PairStatusReply{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return PairStatusReply{}, ErrPairNotFound
+	}
+	if res.StatusCode != http.StatusOK {
+		return PairStatusReply{}, ErrPeerUnauthorized
+	}
+	var reply PairStatusReply
+	if err := json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&reply); err != nil {
+		return PairStatusReply{}, ErrInvalidPolicy
+	}
+	return reply, nil
 }
