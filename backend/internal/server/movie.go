@@ -93,8 +93,8 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer a.limits.release(endpoint(r.RemoteAddr))
-	if asset == "index.m3u8" {
-		snap, err := a.rooms.OpenCompatManifest(r.Context(), token, r.PathValue("id"), r.PathValue("gen"))
+	if strings.HasSuffix(asset, ".m3u8") {
+		snap, err := a.rooms.OpenCompatManifest(r.Context(), token, r.PathValue("id"), r.PathValue("gen"), asset)
 		if err != nil {
 			writeCompatErr(w, err)
 			return
@@ -122,7 +122,7 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 
 func writeCompatErr(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, room.ErrDenied):
+	case errors.Is(err, room.ErrDenied), errors.Is(err, compat.ErrForbidden):
 		http.Error(w, "Movie unavailable", 403)
 	case errors.Is(err, compat.ErrInvalid):
 		http.Error(w, "Invalid media request", 400)

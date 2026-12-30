@@ -59,6 +59,9 @@ type ProbeInfo struct {
 	AudioCodec    string
 	AudioChannels int
 	BitrateBps    float64
+	AudioTracks   []AudioTrack
+	DefaultAudio  int
+	MultiAudio    bool
 }
 
 // Engine owns FFmpeg discovery, persistent cache configuration, OS lock ownership,
@@ -815,6 +818,30 @@ func (e *Engine) findNextKeyframe(ctx context.Context, sourcePath string, target
 	return 0, false
 }
 
+type renditionStream struct {
+	id                     string // "a0".."a7"
+	index                  int
+	nextSeq                uint64
+	maxSegDur              float64
+	windowStart            float64
+	windowEnd              float64
+	segs                   map[uint64]*storedSegment
+	published              []*storedSegment
+	inits                  map[uint64]*storedInit
+	evictedDiscontinuities uint64
+	seenSegNames           map[uint64]map[string]bool
+	segBytes               int64
+	initBytes              int64
+}
+
+func (r *renditionStream) effTargetDurLocked() int {
+	td := int(math.Ceil(r.maxSegDur))
+	if td < segmentSeconds {
+		return segmentSeconds
+	}
+	return td
+}
+
 type generation struct {
 	id          uint64
 	dir         string
@@ -840,9 +867,11 @@ type generation struct {
 	pressurePaused bool
 	maxSegDur      float64
 
+	multiAudio             bool
 	segs                   map[uint64]*storedSegment
 	published              []*storedSegment
 	inits                  map[uint64]*storedInit
+	audio                  []*renditionStream
 	evictedDiscontinuities uint64
 	turnovers              uint64
 	seenSegNames           map[uint64]map[string]bool // batchID -> segName -> seen
@@ -879,6 +908,9 @@ func (g *generation) totalDiskLocked() int64 {
 		return 0
 	}
 	total := g.segBytes + g.initBytes + g.untrackedBytes + g.extraDisk
+	for _, rs := range g.audio {
+		total += rs.segBytes + rs.initBytes
+	}
 	if total < 0 {
 		return 0
 	}
@@ -897,6 +929,18 @@ func (g *generation) hasRefsLocked() bool {
 	for _, in := range g.inits {
 		if in.refs > 0 {
 			return true
+		}
+	}
+	for _, rs := range g.audio {
+		for _, s := range rs.segs {
+			if s.refs > 0 {
+				return true
+			}
+		}
+		for _, in := range rs.inits {
+			if in.refs > 0 {
+				return true
+			}
 		}
 	}
 	return false
@@ -1204,6 +1248,21 @@ func (s *Session) syncPlayback(ctx context.Context, position float64, force bool
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return 0, 0, errors.New("Could not prepare media cache.")
 	}
+	var audio []*renditionStream
+	if s.info.MultiAudio {
+		audio = make([]*renditionStream, len(s.info.AudioTracks))
+		for i, tr := range s.info.AudioTracks {
+			audio[i] = &renditionStream{
+				id:           tr.ID,
+				index:        i,
+				windowStart:  kf,
+				windowEnd:    kf,
+				segs:         make(map[uint64]*storedSegment),
+				inits:        make(map[uint64]*storedInit),
+				seenSegNames: make(map[uint64]map[string]bool),
+			}
+		}
+	}
 	g := &generation{
 		id:             id,
 		dir:            dir,
@@ -1211,8 +1270,10 @@ func (s *Session) syncPlayback(ctx context.Context, position float64, force bool
 		windowStart:    kf,
 		windowEnd:      kf,
 		state:          WorkerStarting,
+		multiAudio:     s.info.MultiAudio,
 		segs:           make(map[uint64]*storedSegment),
 		inits:          make(map[uint64]*storedInit),
+		audio:          audio,
 		seenSegNames:   make(map[uint64]map[string]bool),
 		batchUntracked: make(map[uint64]int64),
 		lastRead:       time.Now(),
@@ -1274,7 +1335,14 @@ func (s *Session) startBatchLocked(g *generation, startOffset float64, batchID u
 		g.state = WorkerStarting
 	}
 	startSeq := g.nextSeq
-	go s.runBatch(ctx, g, tok, batchDir, batchID, startOffset, startSeq, readRate, burstSec)
+	var audioStartSeqs []uint64
+	if g.multiAudio {
+		audioStartSeqs = make([]uint64, len(g.audio))
+		for i, rs := range g.audio {
+			audioStartSeqs[i] = rs.nextSeq
+		}
+	}
+	go s.runBatch(ctx, g, tok, batchDir, batchID, startOffset, startSeq, audioStartSeqs, readRate, burstSec)
 }
 
 func (s *Session) runBatch(
@@ -1285,6 +1353,7 @@ func (s *Session) runBatch(
 	batchID uint64,
 	startOffset float64,
 	startSeq uint64,
+	audioStartSeqs []uint64,
 	readRate float64,
 	burstSec float64,
 ) {
@@ -1319,24 +1388,67 @@ func (s *Session) runBatch(
 	if burstSec > 0.1 {
 		args = append(args, "-readrate_initial_burst", fmt.Sprintf("%.1f", burstSec))
 	}
-	args = append(args,
-		"-i", s.sourcePath,
-		"-map", "0:v:0",
-		"-map", fmt.Sprintf("0:a:%d", s.info.AudioIndex),
-		"-sn",
-		"-c:v", "copy",
-		"-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
-		"-avoid_negative_ts", "make_zero",
-		"-f", "hls",
-		"-hls_time", strconv.Itoa(segmentSeconds),
-		"-hls_list_size", "0",
-		"-start_number", strconv.FormatUint(startSeq, 10),
-		"-hls_segment_type", "fmp4",
-		"-hls_fmp4_init_filename", "init.mp4",
-		"-hls_segment_filename", "seg-%05d.m4s",
-		"-hls_flags", "temp_file+independent_segments",
-		"batch.m3u8",
-	)
+	if g.multiAudio {
+		args = append(args,
+			"-i", s.sourcePath,
+			"-map", "0:v:0",
+			"-sn",
+			"-c:v", "copy",
+			"-avoid_negative_ts", "make_zero",
+			"-f", "hls",
+			"-hls_time", strconv.Itoa(segmentSeconds),
+			"-hls_list_size", "0",
+			"-start_number", strconv.FormatUint(startSeq, 10),
+			"-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "v-init.mp4",
+			"-hls_segment_filename", "v-seg-%05d.m4s",
+			"-hls_flags", "temp_file+independent_segments",
+			"video.m3u8",
+		)
+		for k, tr := range s.info.AudioTracks {
+			aSeq := uint64(0)
+			if k < len(audioStartSeqs) {
+				aSeq = audioStartSeqs[k]
+			}
+			args = append(args, "-map", fmt.Sprintf("0:a:%d", tr.Index), "-vn", "-sn")
+			if tr.Compatible {
+				args = append(args, "-c:a", "copy")
+			} else {
+				args = append(args, "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000")
+			}
+			args = append(args,
+				"-avoid_negative_ts", "make_zero",
+				"-f", "hls",
+				"-hls_time", strconv.Itoa(segmentSeconds),
+				"-hls_list_size", "0",
+				"-start_number", strconv.FormatUint(aSeq, 10),
+				"-hls_segment_type", "fmp4",
+				"-hls_fmp4_init_filename", fmt.Sprintf("a%d-init.mp4", k),
+				"-hls_segment_filename", fmt.Sprintf("a%d-seg-%%05d.m4s", k),
+				"-hls_flags", "temp_file+independent_segments",
+				fmt.Sprintf("a%d.m3u8", k),
+			)
+		}
+	} else {
+		args = append(args,
+			"-i", s.sourcePath,
+			"-map", "0:v:0",
+			"-map", fmt.Sprintf("0:a:%d", s.info.AudioIndex),
+			"-sn",
+			"-c:v", "copy",
+			"-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+			"-avoid_negative_ts", "make_zero",
+			"-f", "hls",
+			"-hls_time", strconv.Itoa(segmentSeconds),
+			"-hls_list_size", "0",
+			"-start_number", strconv.FormatUint(startSeq, 10),
+			"-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "init.mp4",
+			"-hls_segment_filename", "seg-%05d.m4s",
+			"-hls_flags", "temp_file+independent_segments",
+			"batch.m3u8",
+		)
+	}
 	cmd := exec.CommandContext(ctx, s.engine.ffmpeg, args...)
 	cmd.Dir = batchDir
 	cmd.Stdout = io.Discard
@@ -1438,17 +1550,94 @@ func (g *generation) setBatchUntrackedLocked(batchID uint64, size int64) {
 	}
 }
 
+func (g *generation) isTrackedBatchFileLocked(name string, batchID uint64) bool {
+	if g.multiAudio {
+		if name == "v-init.mp4" {
+			in := g.inits[batchID]
+			return in != nil && !in.deleted
+		}
+		if strings.HasPrefix(name, "v-seg-") && strings.HasSuffix(name, ".m4s") {
+			seq := parseSegNumberAny(name, "v-seg-", math.MaxUint64)
+			if seg := g.segs[seq]; seg != nil && seg.batch == batchID {
+				return true
+			}
+			if seen := g.seenSegNames[batchID]; seen != nil && seen[name] {
+				return true
+			}
+			return false
+		}
+		if k, ok := ParseAudioTrackAsset(name); ok && k < len(g.audio) {
+			rs := g.audio[k]
+			initFile := fmt.Sprintf("a%d-init.mp4", k)
+			segPrefix := fmt.Sprintf("a%d-seg-", k)
+			if name == initFile {
+				in := rs.inits[batchID]
+				return in != nil && !in.deleted
+			}
+			if strings.HasPrefix(name, segPrefix) && strings.HasSuffix(name, ".m4s") {
+				seq := parseSegNumberAny(name, segPrefix, math.MaxUint64)
+				if seg := rs.segs[seq]; seg != nil && seg.batch == batchID {
+					return true
+				}
+				if seen := rs.seenSegNames[batchID]; seen != nil && seen[name] {
+					return true
+				}
+				return false
+			}
+		}
+		return false
+	}
+	in := g.inits[batchID]
+	seen := g.seenSegNames[batchID]
+	if name == "init.mp4" && in != nil && !in.deleted {
+		return true
+	}
+	if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".m4s") {
+		seq := parseSegNumber(name, math.MaxUint64)
+		if seg := g.segs[seq]; seg != nil && seg.batch == batchID {
+			return true
+		}
+		if seen != nil && seen[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *generation) hasBatchRefsLocked(batchID uint64) bool {
+	if in := g.inits[batchID]; in != nil && !in.deleted {
+		return true
+	}
+	for _, seg := range g.segs {
+		if seg.batch == batchID {
+			return true
+		}
+	}
+	for _, rs := range g.audio {
+		if in := rs.inits[batchID]; in != nil && !in.deleted {
+			return true
+		}
+		for _, seg := range rs.segs {
+			if seg.batch == batchID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (g *generation) cleanupBatchLeftoversLocked(batchDir string, batchID uint64, removeDirIfEmpty bool) {
 	entries, err := os.ReadDir(batchDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			g.setBatchUntrackedLocked(batchID, 0)
 			delete(g.seenSegNames, batchID)
+			for _, rs := range g.audio {
+				delete(rs.seenSegNames, batchID)
+			}
 		}
 		return
 	}
-	in := g.inits[batchID]
-	seen := g.seenSegNames[batchID]
 	var residual int64
 	for _, ent := range entries {
 		name := ent.Name()
@@ -1460,19 +1649,8 @@ func (g *generation) cleanupBatchLeftoversLocked(batchDir string, batchID uint64
 			residual += dirSizeRecursive(p)
 			continue
 		}
-		// Keep tracked init.mp4 and live ingested segments; delete temp/m3u8/un-ingested junk.
-		if name == "init.mp4" && in != nil && !in.deleted {
+		if g.isTrackedBatchFileLocked(name, batchID) {
 			continue
-		}
-		if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".m4s") {
-			seq := parseSegNumber(name, math.MaxUint64)
-			if seg := g.segs[seq]; seg != nil && seg.batch == batchID {
-				continue
-			}
-			if seen != nil && seen[name] {
-				// Already evicted; skip here so only un-ingested junk is cleaned.
-				continue
-			}
 		}
 		if ok, _ := removeWithRetry(p); !ok {
 			if info, serr := os.Lstat(p); serr == nil && info.Mode().IsRegular() {
@@ -1481,26 +1659,34 @@ func (g *generation) cleanupBatchLeftoversLocked(batchDir string, batchID uint64
 		}
 	}
 	g.setBatchUntrackedLocked(batchID, residual)
-	if removeDirIfEmpty && residual == 0 && (in == nil || in.deleted) {
-		hasLiveSeg := false
-		for _, seg := range g.segs {
-			if seg.batch == batchID {
-				hasLiveSeg = true
-				break
-			}
-		}
-		if !hasLiveSeg {
-			if err := os.Remove(batchDir); err == nil || os.IsNotExist(err) {
-				delete(g.seenSegNames, batchID)
+	if removeDirIfEmpty && residual == 0 && !g.hasBatchRefsLocked(batchID) {
+		if err := os.Remove(batchDir); err == nil || os.IsNotExist(err) {
+			delete(g.seenSegNames, batchID)
+			for _, rs := range g.audio {
+				delete(rs.seenSegNames, batchID)
 			}
 		}
 	}
 }
 
 func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir string, batchID uint64, batchStartOffset float64, cleanupLeftovers bool) bool {
-	// Step 1 (outside s.mu): parse batch.m3u8 first, then read flat directory entries.
-	playlistPath := filepath.Join(batchDir, "batch.m3u8")
-	segs, ended := parseBatchPlaylist(playlistPath)
+	// Step 1 (outside s.mu): parse playlist(s) first, then read flat directory entries.
+	var segs []parsedSeg
+	var ended bool
+	var audioParsed [][]parsedSeg
+	var audioEnded []bool
+	multi := g.multiAudio
+	numAudio := len(g.audio)
+	if multi {
+		segs, ended = parseBatchPlaylistPrefix(filepath.Join(batchDir, "video.m3u8"), "v-seg-")
+		audioParsed = make([][]parsedSeg, numAudio)
+		audioEnded = make([]bool, numAudio)
+		for k := 0; k < numAudio; k++ {
+			audioParsed[k], audioEnded[k] = parseBatchPlaylistPrefix(filepath.Join(batchDir, fmt.Sprintf("a%d.m3u8", k)), fmt.Sprintf("a%d-seg-", k))
+		}
+	} else {
+		segs, ended = parseBatchPlaylist(filepath.Join(batchDir, "batch.m3u8"))
+	}
 	entries, dirErr := os.ReadDir(batchDir)
 	fileSizes := make(map[string]int64, len(entries))
 	if dirErr == nil {
@@ -1530,8 +1716,17 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 			}
 		}
 	}
-	initName := fmt.Sprintf("init-%d.mp4", batchID)
-	initPath := filepath.Join(batchDir, "init.mp4")
+	vInitFile := "init.mp4"
+	vInitName := fmt.Sprintf("init-%d.mp4", batchID)
+	vSegPrefix := "seg-"
+	vRendition := ""
+	if multi {
+		vInitFile = "v-init.mp4"
+		vInitName = fmt.Sprintf("v-init-%d.mp4", batchID)
+		vSegPrefix = "v-seg-"
+		vRendition = "v"
+	}
+	vInitPath := filepath.Join(batchDir, vInitFile)
 
 	s.mu.Lock()
 	if s.closed || g.workerID != tok.WorkerID || g.superseded || g.deleted {
@@ -1544,14 +1739,14 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 		g.seenSegNames[batchID] = seen
 	}
 	added := false
-	// Step 2: ingest init.mp4 and newly published segments using Step-1 sizes (no syscalls under s.mu).
+	// Step 2: ingest init and newly published video segments using Step-1 sizes (no syscalls under s.mu).
 	if len(segs) > 0 {
-		if initSz, ok := fileSizes["init.mp4"]; ok {
+		if initSz, ok := fileSizes[vInitFile]; ok {
 			if _, exists := g.inits[batchID]; !exists {
 				g.inits[batchID] = &storedInit{
 					batch:    batchID,
-					name:     initName,
-					path:     initPath,
+					name:     vInitName,
+					path:     vInitPath,
 					diskSize: initSz,
 				}
 				g.initBytes += initSz
@@ -1569,7 +1764,7 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 				continue
 			}
 			seen[ps.name] = true
-			seq := parseSegNumber(ps.name, g.nextSeq)
+			seq := parseSegNumberAny(ps.name, vSegPrefix, g.nextSeq)
 			if seq >= g.nextSeq {
 				g.nextSeq = seq + 1
 			}
@@ -1577,6 +1772,7 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 				Key: AssetKey{
 					MovieID:    s.movieID,
 					Generation: g.id,
+					Rendition:  vRendition,
 					Kind:       AssetSegment,
 					Seq:        seq,
 					Batch:      batchID,
@@ -1590,7 +1786,7 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 				meta:      meta,
 				path:      filepath.Join(batchDir, ps.name),
 				batch:     batchID,
-				initName:  initName,
+				initName:  vInitName,
 				diskSize:  diskSz,
 				published: true,
 			}
@@ -1610,7 +1806,7 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 			if rel := g.windowEnd - g.offset; rel > g.maxDuration {
 				g.maxDuration = rel
 			}
-			// Update rolling bitrate estimate from real finalized segment bytes.
+			// Update rolling bitrate estimate from real finalized video segment bytes.
 			if ps.duration > 0.2 {
 				bps := float64(diskSz) * 8.0 / ps.duration
 				if s.avgBps <= 0 {
@@ -1622,23 +1818,99 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 			added = true
 		}
 	}
+	// Step 2b: ingest audio renditions in multi-audio mode.
+	if multi {
+		for k, rs := range g.audio {
+			aSegs := audioParsed[k]
+			if len(aSegs) == 0 {
+				continue
+			}
+			aInitFile := fmt.Sprintf("a%d-init.mp4", k)
+			aInitName := fmt.Sprintf("a%d-init-%d.mp4", k, batchID)
+			aSegPrefix := fmt.Sprintf("a%d-seg-", k)
+			aSeen := rs.seenSegNames[batchID]
+			if aSeen == nil {
+				aSeen = make(map[string]bool)
+				rs.seenSegNames[batchID] = aSeen
+			}
+			if initSz, ok := fileSizes[aInitFile]; ok {
+				if _, exists := rs.inits[batchID]; !exists {
+					rs.inits[batchID] = &storedInit{
+						batch:    batchID,
+						name:     aInitName,
+						path:     filepath.Join(batchDir, aInitFile),
+						diskSize: initSz,
+					}
+					rs.initBytes += initSz
+				}
+			}
+			cumDur := 0.0
+			for i, ps := range aSegs {
+				segStart := batchStartOffset + cumDur
+				cumDur += ps.duration
+				if aSeen[ps.name] {
+					continue
+				}
+				diskSz, ok := fileSizes[ps.name]
+				if !ok {
+					continue
+				}
+				aSeen[ps.name] = true
+				seq := parseSegNumberAny(ps.name, aSegPrefix, rs.nextSeq)
+				if seq >= rs.nextSeq {
+					rs.nextSeq = seq + 1
+				}
+				meta := SegmentMeta{
+					Key: AssetKey{
+						MovieID:    s.movieID,
+						Generation: g.id,
+						Rendition:  rs.id,
+						Kind:       AssetSegment,
+						Seq:        seq,
+						Batch:      batchID,
+					},
+					SourceStart:   segStart,
+					Duration:      ps.duration,
+					Discontinuity: batchID > 0 && i == 0,
+					Size:          diskSz,
+				}
+				ss := &storedSegment{
+					meta:      meta,
+					path:      filepath.Join(batchDir, ps.name),
+					batch:     batchID,
+					initName:  aInitName,
+					diskSize:  diskSz,
+					published: true,
+				}
+				rs.segs[seq] = ss
+				rs.segBytes += diskSz
+				rs.published = append(rs.published, ss)
+				if ps.duration > rs.maxSegDur {
+					rs.maxSegDur = ps.duration
+				}
+				if len(rs.published) == 1 {
+					rs.windowStart = ss.meta.SourceStart
+				}
+				if segEnd := ss.meta.SourceStart + ss.meta.Duration; segEnd > rs.windowEnd {
+					rs.windowEnd = segEnd
+				}
+				added = true
+			}
+		}
+		for _, ae := range audioEnded {
+			if !ae {
+				ended = false
+				break
+			}
+		}
+	}
 
-	// Step 3 (same lock hold): account for every non-ingested file (.tmp, batch.m3u8,
-	// un-ingested seg-*.m4s, early init.mp4) without double-counting tracked or evicted files.
-	in := g.inits[batchID]
+	// Step 3 (same lock hold): account for every non-ingested file (.tmp, *.m3u8,
+	// un-ingested segments, early init files) without double-counting tracked or evicted files.
 	var untracked int64
 	for name, sz := range fileSizes {
-		if name == "init.mp4" && in != nil {
+		if g.isTrackedBatchFileLocked(name, batchID) {
 			continue
-		}
-		if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".m4s") {
-			seq := parseSegNumber(name, math.MaxUint64)
-			if seg := g.segs[seq]; seg != nil && seg.batch == batchID {
-				continue
-			}
-			if seen[name] {
-				continue
-			}
 		}
 		untracked += sz
 	}
@@ -1995,10 +2267,58 @@ func (s *Session) evictLocked(waiveGrace bool) (overCap bool, effLimit int64, lo
 				delete(cur.segs, seq)
 			}
 		}
+		// Slide and expire each audio rendition in parallel with the video window.
+		for _, rs := range cur.audio {
+			rsTD := rs.effTargetDurLocked()
+			rsMinPubDur := float64(3 * rsTD)
+			rsPubDur := 0.0
+			for _, ps := range rs.published {
+				rsPubDur += ps.meta.Duration
+			}
+			for len(rs.published) > minPublishedSegs {
+				first := rs.published[0]
+				if !budget.Infeasible && used <= effLimit && rsPubDur-first.meta.Duration < rsMinPubDur {
+					break
+				}
+				segEnd := first.meta.SourceStart + first.meta.Duration
+				behindBy := rs.windowEnd - segEnd
+				if behindBy < keepBack || segEnd >= safeFloor {
+					break
+				}
+				rsPubDur -= first.meta.Duration
+				first.published = false
+				first.retiredAt = now
+				if first.meta.Discontinuity {
+					rs.evictedDiscontinuities++
+				}
+				rs.published = rs.published[1:]
+				rs.windowStart = rs.published[0].meta.SourceStart
+			}
+			for seq, seg := range rs.segs {
+				if seg.published || seg.refs > 0 {
+					continue
+				}
+				if seg.retiredAt.IsZero() || now.Sub(seg.retiredAt) < minRet {
+					continue
+				}
+				if ok, _ := removeWithRetry(seg.path); ok {
+					rs.segBytes -= seg.diskSize
+					if rs.segBytes < 0 {
+						rs.segBytes = 0
+					}
+					delete(rs.segs, seq)
+				}
+			}
+		}
 		// Delete old init files and empty/leftover batch dirs once no segment references that batch.
 		activeBatches := make(map[uint64]bool)
 		for _, seg := range cur.segs {
 			activeBatches[seg.batch] = true
+		}
+		for _, rs := range cur.audio {
+			for _, seg := range rs.segs {
+				activeBatches[seg.batch] = true
+			}
 		}
 		for batchID, in := range cur.inits {
 			if in.deleted || in.refs > 0 || (cur.workerRunning && cur.batchID == batchID) {
@@ -2014,11 +2334,31 @@ func (s *Session) evictLocked(waiveGrace bool) (overCap bool, effLimit int64, lo
 				}
 			}
 		}
+		for _, rs := range cur.audio {
+			rsBatches := make(map[uint64]bool)
+			for _, seg := range rs.segs {
+				rsBatches[seg.batch] = true
+			}
+			for batchID, in := range rs.inits {
+				if in.deleted || in.refs > 0 || (cur.workerRunning && cur.batchID == batchID) {
+					continue
+				}
+				if !rsBatches[batchID] {
+					if ok, _ := removeWithRetry(in.path); ok {
+						in.deleted = true
+						rs.initBytes -= in.diskSize
+						if rs.initBytes < 0 {
+							rs.initBytes = 0
+						}
+					}
+				}
+			}
+		}
 		for batchID := range cur.batchUntracked {
 			if (cur.workerRunning && cur.batchID == batchID) || activeBatches[batchID] {
 				continue
 			}
-			if in := cur.inits[batchID]; in != nil && !in.deleted && in.refs > 0 {
+			if cur.hasBatchRefsLocked(batchID) {
 				continue
 			}
 			cur.cleanupBatchLeftoversLocked(filepath.Join(cur.dir, fmt.Sprintf("b%d", batchID)), batchID, true)
@@ -2056,14 +2396,28 @@ func (s *Session) CacheBytes() int64 {
 
 // OpenManifest returns a viewer-agnostic rendered sliding playlist snapshot and typed errors.
 func (s *Session) OpenManifest(ctx context.Context, genToken string) (ManifestSnapshot, error) {
+	return s.OpenAssetManifest(ctx, genToken, "index.m3u8", true)
+}
+
+// OpenAssetManifest serves index.m3u8 (master playlist for multi-audio, sliding media
+// playlist for legacy single-audio), video.m3u8, or a{k}.m3u8 with strict host policy gating.
+func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string, allowAudio bool) (ManifestSnapshot, error) {
 	if s == nil {
 		return ManifestSnapshot{}, ErrUnavailable
 	}
 	gm := GenPattern.FindStringSubmatch(genToken)
-	if gm == nil {
+	if gm == nil || !strings.HasSuffix(asset, ".m3u8") || !AssetPattern.MatchString(asset) {
 		return ManifestSnapshot{}, ErrInvalid
 	}
 	genID, _ := strconv.ParseUint(gm[1], 10, 64)
+	audioIdx := -1
+	if asset != "index.m3u8" && asset != "video.m3u8" {
+		k, ok := ParseAudioTrackAsset(asset)
+		if !ok {
+			return ManifestSnapshot{}, ErrInvalid
+		}
+		audioIdx = k
+	}
 
 	deadline := time.Now().Add(readyTimeout)
 	for {
@@ -2071,6 +2425,19 @@ func (s *Session) OpenManifest(ctx context.Context, genToken string) (ManifestSn
 		if s.closed {
 			s.mu.Unlock()
 			return ManifestSnapshot{}, ErrSuperseded
+		}
+		if s.info.MultiAudio && audioIdx >= 0 {
+			if audioIdx >= len(s.info.AudioTracks) {
+				s.mu.Unlock()
+				return ManifestSnapshot{}, ErrNotFound
+			}
+			if !allowAudio && audioIdx != s.info.DefaultAudio {
+				s.mu.Unlock()
+				return ManifestSnapshot{}, ErrForbidden
+			}
+		} else if !s.info.MultiAudio && asset != "index.m3u8" {
+			s.mu.Unlock()
+			return ManifestSnapshot{}, ErrNotFound
 		}
 		g := s.gens[genID]
 		if g == nil {
@@ -2080,7 +2447,40 @@ func (s *Session) OpenManifest(ctx context.Context, genToken string) (ManifestSn
 			}
 			return ManifestSnapshot{}, ErrNotFound
 		}
-		if len(g.published) > 0 {
+		if g.multiAudio {
+			switch {
+			case asset == "index.m3u8":
+				def := s.info.DefaultAudio
+				defReady := def >= 0 && def < len(g.audio) && len(g.audio[def].published) > 0
+				if len(g.published) > 0 && defReady {
+					g.lastRead = time.Now()
+					snap := renderMasterPlaylist(s.info.AudioTracks, def, allowAudio, s.avgBps)
+					snap.Generation = g.id
+					snap.WindowStart = g.windowStart
+					snap.WindowEnd = g.windowEnd
+					snap.EOF = g.eof
+					s.mu.Unlock()
+					return snap, nil
+				}
+			case asset == "video.m3u8":
+				if len(g.published) > 0 {
+					g.lastRead = time.Now()
+					snap := renderSlidingPlaylist(g.published, g.evictedDiscontinuities, g.effTargetDurLocked(), g.eof)
+					snap.Generation = g.id
+					s.mu.Unlock()
+					return snap, nil
+				}
+			default:
+				if audioIdx < len(g.audio) && len(g.audio[audioIdx].published) > 0 {
+					g.lastRead = time.Now()
+					rs := g.audio[audioIdx]
+					snap := renderSlidingPlaylist(rs.published, rs.evictedDiscontinuities, rs.effTargetDurLocked(), g.eof)
+					snap.Generation = g.id
+					s.mu.Unlock()
+					return snap, nil
+				}
+			}
+		} else if len(g.published) > 0 {
 			g.lastRead = time.Now()
 			snap := renderSlidingPlaylist(g.published, g.evictedDiscontinuities, segmentSeconds, g.eof)
 			snap.Generation = g.id
@@ -2122,11 +2522,16 @@ func (s *Session) OpenManifest(ctx context.Context, genToken string) (ManifestSn
 // AcquireAsset opens and pins an immutable init or segment file so eviction cannot
 // remove it until SegmentHandle.Close() runs.
 func (s *Session) AcquireAsset(genToken, asset string) (*SegmentHandle, error) {
+	return s.AcquireAssetWithPolicy(genToken, asset, true)
+}
+
+// AcquireAssetWithPolicy enforces host Media Permissions for non-default audio renditions.
+func (s *Session) AcquireAssetWithPolicy(genToken, asset string, allowAudio bool) (*SegmentHandle, error) {
 	if s == nil {
 		return nil, ErrUnavailable
 	}
 	gm := GenPattern.FindStringSubmatch(genToken)
-	if gm == nil || !AssetPattern.MatchString(asset) || asset == "index.m3u8" {
+	if gm == nil || !AssetPattern.MatchString(asset) || strings.HasSuffix(asset, ".m3u8") {
 		return nil, ErrInvalid
 	}
 	genID, _ := strconv.ParseUint(gm[1], 10, 64)
@@ -2147,7 +2552,83 @@ func (s *Session) AcquireAsset(genToken, asset string) (*SegmentHandle, error) {
 	var target string
 	var meta SegmentMeta
 	var release func()
-	if strings.HasPrefix(asset, "init") {
+	if g.multiAudio {
+		if strings.HasPrefix(asset, "v-init") {
+			var found *storedInit
+			for _, in := range g.inits {
+				if !in.deleted && (in.name == asset || (asset == "v-init.mp4" && in.batch == 0)) {
+					found = in
+					break
+				}
+			}
+			if found == nil {
+				s.mu.Unlock()
+				return nil, ErrNotFound
+			}
+			found.refs++
+			g.refs++
+			target = found.path
+			meta = SegmentMeta{Key: AssetKey{MovieID: s.movieID, Generation: g.id, Rendition: "v", Kind: AssetInit, Batch: found.batch}}
+			release = func() { s.mu.Lock(); found.refs--; g.refs--; s.mu.Unlock() }
+		} else if strings.HasPrefix(asset, "v-seg-") {
+			seq := parseSegNumberAny(asset, "v-seg-", math.MaxUint64)
+			seg := g.segs[seq]
+			if seg == nil {
+				s.mu.Unlock()
+				return nil, ErrNotFound
+			}
+			seg.refs++
+			g.refs++
+			target = seg.path
+			meta = seg.meta
+			release = func() { s.mu.Lock(); seg.refs--; g.refs--; s.mu.Unlock() }
+		} else if k, ok := ParseAudioTrackAsset(asset); ok {
+			if k >= len(g.audio) {
+				s.mu.Unlock()
+				return nil, ErrNotFound
+			}
+			if !allowAudio && k != s.info.DefaultAudio {
+				s.mu.Unlock()
+				return nil, ErrForbidden
+			}
+			rs := g.audio[k]
+			initPrefix := fmt.Sprintf("a%d-init", k)
+			segPrefix := fmt.Sprintf("a%d-seg-", k)
+			if strings.HasPrefix(asset, initPrefix) {
+				var found *storedInit
+				for _, in := range rs.inits {
+					if !in.deleted && (in.name == asset || (asset == initPrefix+".mp4" && in.batch == 0)) {
+						found = in
+						break
+					}
+				}
+				if found == nil {
+					s.mu.Unlock()
+					return nil, ErrNotFound
+				}
+				found.refs++
+				g.refs++
+				target = found.path
+				meta = SegmentMeta{Key: AssetKey{MovieID: s.movieID, Generation: g.id, Rendition: rs.id, Kind: AssetInit, Batch: found.batch}}
+				release = func() { s.mu.Lock(); found.refs--; g.refs--; s.mu.Unlock() }
+			} else {
+				seq := parseSegNumberAny(asset, segPrefix, math.MaxUint64)
+				seg := rs.segs[seq]
+				if seg == nil {
+					s.mu.Unlock()
+					return nil, ErrNotFound
+				}
+				seg.refs++
+				g.refs++
+				target = seg.path
+				meta = seg.meta
+				release = func() { s.mu.Lock(); seg.refs--; g.refs--; s.mu.Unlock() }
+			}
+		} else {
+			s.mu.Unlock()
+			return nil, ErrNotFound
+		}
+	} else if strings.HasPrefix(asset, "init") {
 		var found *storedInit
 		for _, in := range g.inits {
 			if !in.deleted && (in.name == asset || (asset == "init.mp4" && in.batch == 0)) {
@@ -2169,7 +2650,7 @@ func (s *Session) AcquireAsset(genToken, asset string) (*SegmentHandle, error) {
 			g.refs--
 			s.mu.Unlock()
 		}
-	} else {
+	} else if strings.HasPrefix(asset, "seg-") {
 		seq := parseSegNumber(asset, math.MaxUint64)
 		seg := g.segs[seq]
 		if seg == nil {
@@ -2186,6 +2667,9 @@ func (s *Session) AcquireAsset(genToken, asset string) (*SegmentHandle, error) {
 			g.refs--
 			s.mu.Unlock()
 		}
+	} else {
+		s.mu.Unlock()
+		return nil, ErrNotFound
 	}
 	g.lastRead = time.Now()
 	s.mu.Unlock()
@@ -2223,6 +2707,16 @@ func RewritePlaylistViewer(raw []byte, viewer string) []byte {
 			name := strings.TrimSuffix(strings.TrimPrefix(trimmed, `#EXT-X-MAP:URI="`), `"`)
 			if AssetPattern.MatchString(name) {
 				lines[i] = `#EXT-X-MAP:URI="` + name + suffix + `"`
+			}
+		} else if strings.HasPrefix(trimmed, `#EXT-X-MEDIA:`) && strings.Contains(trimmed, `URI="`) {
+			if idx := strings.Index(trimmed, `URI="`); idx >= 0 {
+				rest := trimmed[idx+5:]
+				if end := strings.IndexByte(rest, '"'); end >= 0 {
+					name := rest[:end]
+					if AssetPattern.MatchString(name) {
+						lines[i] = trimmed[:idx+5] + name + suffix + rest[end:]
+					}
+				}
 			}
 		} else if AssetPattern.MatchString(trimmed) {
 			lines[i] = trimmed + suffix

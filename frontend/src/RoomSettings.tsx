@@ -193,8 +193,8 @@ export function RoomSettingsPanel({
         </fieldset>
         <p className="settings-note" data-testid="media-permissions-note">
           {session.host
-            ? 'Room policy only (not DRM). Separate audio-language switching arrives in Phase 3; subtitle options depend on tracks available in the movie.'
-            : `Active policy: ${mediaPermissionLabel(view.mediaPermissions)} (managed by the host). Separate audio-language switching arrives in Phase 3.`}
+            ? 'Room policy only (not DRM). Available audio and subtitle options depend on tracks inside the movie.'
+            : `Active policy: ${mediaPermissionLabel(view.mediaPermissions)} (managed by the host).`}
         </p>
       </section>
 

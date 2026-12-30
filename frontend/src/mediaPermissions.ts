@@ -1,5 +1,5 @@
 // Pure helpers and constants for SRS v2.7 host-only four-mode Media Permissions.
-// Changing policy never alters playback synchronization or audio track processing (Phase 3).
+// Changing policy updates playlist/rendition access without restarting FFmpeg or altering sync.
 
 export type MediaPermissions =
   | 'disable-both'
@@ -24,7 +24,7 @@ export const MEDIA_PERMISSION_OPTIONS: readonly MediaPermissionOption[] = [
   {
     value: 'audio-only',
     label: 'Different Audio Only',
-    description: 'Alternate audio allowed (Phase 3); VibeSync subtitles disabled.',
+    description: 'Each viewer chooses audio language; VibeSync subtitles disabled.',
   },
   {
     value: 'subtitles-only',
@@ -34,7 +34,7 @@ export const MEDIA_PERMISSION_OPTIONS: readonly MediaPermissionOption[] = [
   {
     value: 'enable-both',
     label: 'Enable Both',
-    description: 'Alternate audio (Phase 3) and viewer subtitles allowed.',
+    description: 'Per-viewer audio language and subtitles allowed.',
   },
 ] as const
 

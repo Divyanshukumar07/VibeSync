@@ -73,8 +73,8 @@ async function main() {
       { value: 'subtitles-only', checked: true, disabled: false },
       { value: 'enable-both', checked: false, disabled: false },
     ], `unexpected host radios: ${JSON.stringify(hostRadios)}`)
-    // Confirm no fake audio-language selector exists yet.
-    assert.equal(await host.getByLabel(/Audio track|Audio language/i).count(), 0, 'unexpected audio selector in Phase 2')
+    // Confirm single-track movie does not show the multi-audio language selector.
+    assert.equal(await host.getByTestId('audio-language-select').count(), 0, 'unexpected audio selector for single-track movie')
     await group.scrollIntoViewIfNeeded()
     await wait(150)
     await host.screenshot({ path: path.join(outDir, 'media_perms_desktop_host.png') })

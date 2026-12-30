@@ -11,7 +11,7 @@ import (
 	"vibesync/internal/room"
 )
 
-var desktopCompatPattern = regexp.MustCompile(`^([A-Za-z0-9_-]{16})/compat/(g[1-9]\d{0,11})/(index\.m3u8|init\.mp4|init-\d{1,6}\.mp4|seg-\d{5,7}\.m4s)$`)
+var desktopCompatPattern = regexp.MustCompile(`^([A-Za-z0-9_-]{16})/compat/(g[1-9]\d{0,11})/(index\.m3u8|video\.m3u8|a[0-7]\.m3u8|(?:init|v-init|a[0-7]-init)(?:-\d{1,6})?\.mp4|(?:seg|v-seg|a[0-7]-seg)-\d{5,7}\.m4s)$`)
 var desktopSubtitlePattern = regexp.MustCompile(`^([A-Za-z0-9_-]{16})/subtitle/([0-9]|1[0-5])\.vtt$`)
 
 func (d *Desktop) movie(w http.ResponseWriter, r *http.Request) {

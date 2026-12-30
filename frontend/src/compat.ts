@@ -54,6 +54,7 @@ export function shouldUseCompat(
   check: 'initial' | 'decoded' | 'missing-audio' | 'missing-video' | 'failed',
 ): boolean {
   if (!compat?.available || !compat.generation) return false
+  if (compat.multiAudio && (compat.audioTracks?.length ?? 0) >= 2) return true
   if (check === 'decoded') return false
   if (check === 'missing-audio') return true
   return initialRoute === 'audio'
@@ -75,6 +76,6 @@ export function chooseHlsEngine(hlsSupported: boolean, nativeHls: boolean): 'hls
 }
 
 export async function loadHlsConstructor() {
-  const mod = await import('hls.js/light')
+  const mod = await import('hls.js')
   return mod.default
 }

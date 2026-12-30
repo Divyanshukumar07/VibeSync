@@ -23,12 +23,13 @@ const (
 // Shared canonical patterns reused by HTTP and desktop proxy routes.
 var (
 	GenPattern   = regexp.MustCompile(`^g([1-9]\d{0,11})$`)
-	AssetPattern = regexp.MustCompile(`^(index\.m3u8|init\.mp4|init-\d{1,6}\.mp4|seg-\d{5,7}\.m4s)$`)
+	AssetPattern = regexp.MustCompile(`^(index\.m3u8|video\.m3u8|a[0-7]\.m3u8|(?:init|v-init|a[0-7]-init)(?:-\d{1,6})?\.mp4|(?:seg|v-seg|a[0-7]-seg)-\d{5,7}\.m4s)$`)
 )
 
 // Typed errors allow HTTP delivery to distinguish retryable/superseded states from true 404s.
 var (
 	ErrUnavailable = errors.New("Audio compatibility engine is unavailable on this host.")
+	ErrForbidden   = errors.New("Media rendition is disabled by the host.")
 	ErrNotFound    = errors.New("Converted media segment unavailable.")
 	ErrNotReady    = errors.New("Converted media is still preparing.")
 	ErrSuperseded  = errors.New("Converted media generation was replaced.")
@@ -70,9 +71,11 @@ const (
 )
 
 // AssetKey identifies an immutable media artifact without exposing filesystem paths or viewer tokens.
+// Rendition is "" for legacy muxed compat, "v" for shared video, or "a0".."a7" for audio tracks.
 type AssetKey struct {
 	MovieID    string
 	Generation uint64
+	Rendition  string
 	Kind       AssetKind
 	Seq        uint64
 	Batch      uint64
@@ -81,14 +84,28 @@ type AssetKey struct {
 func (k AssetKey) Name() string {
 	switch k.Kind {
 	case AssetPlaylist:
+		if k.Rendition == "v" {
+			return "video.m3u8"
+		}
+		if k.Rendition != "" {
+			return k.Rendition + ".m3u8"
+		}
 		return "index.m3u8"
 	case AssetInit:
-		if k.Batch == 0 {
-			return "init.mp4"
+		prefix := "init"
+		if k.Rendition != "" {
+			prefix = k.Rendition + "-init"
 		}
-		return fmt.Sprintf("init-%d.mp4", k.Batch)
+		if k.Batch == 0 {
+			return prefix + ".mp4"
+		}
+		return fmt.Sprintf("%s-%d.mp4", prefix, k.Batch)
 	default:
-		return fmt.Sprintf("seg-%05d.m4s", k.Seq)
+		prefix := "seg-"
+		if k.Rendition != "" {
+			prefix = k.Rendition + "-seg-"
+		}
+		return fmt.Sprintf("%s%05d.m4s", prefix, k.Seq)
 	}
 }
 

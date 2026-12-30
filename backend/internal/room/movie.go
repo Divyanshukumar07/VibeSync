@@ -12,14 +12,17 @@ import (
 )
 
 type MovieCompat struct {
-	Available   bool    `json:"available"`
-	AudioCodec  string  `json:"audioCodec,omitempty"`
-	Duration    float64 `json:"duration,omitempty"`
-	Generation  uint64  `json:"generation,omitempty"`
-	Offset      float64 `json:"offset,omitempty"`
-	WindowStart float64 `json:"windowStart,omitempty"`
-	WindowEnd   float64 `json:"windowEnd,omitempty"`
-	State       string  `json:"state,omitempty"`
+	Available    bool                `json:"available"`
+	AudioCodec   string              `json:"audioCodec,omitempty"`
+	Duration     float64             `json:"duration,omitempty"`
+	Generation   uint64              `json:"generation,omitempty"`
+	Offset       float64             `json:"offset,omitempty"`
+	WindowStart  float64             `json:"windowStart,omitempty"`
+	WindowEnd    float64             `json:"windowEnd,omitempty"`
+	State        string              `json:"state,omitempty"`
+	MultiAudio   bool                `json:"multiAudio,omitempty"`
+	DefaultAudio int                 `json:"defaultAudio,omitempty"`
+	AudioTracks  []compat.AudioTrack `json:"audioTracks,omitempty"`
 }
 
 type Movie struct {
@@ -71,9 +74,11 @@ func (s *Store) SelectMovie(owner, path string) error {
 	duration := movieDuration(f, m.Type, m.Size)
 	absPath, _ := filepath.Abs(path)
 	var compatSession *compat.Session
-	if compat.NeedsAudioCompat(m.Tracks) {
+	needsCompat := compat.NeedsAudioCompat(m.Tracks)
+	multiHint := compat.HasMultiAudioHint(m.Tracks)
+	if needsCompat || multiHint {
 		if s.Compat != nil && absPath != "" {
-			if probe, perr := s.Compat.Probe(context.Background(), absPath); perr == nil {
+			if probe, eligible, perr := s.Compat.ProbeMedia(context.Background(), absPath); perr == nil && eligible {
 				if sess, serr := s.Compat.StartSession(m.ID, absPath, probe); serr == nil {
 					if gen, off, gerr := sess.SyncPlayback(0, true); gerr == nil {
 						compatSession = sess
@@ -81,11 +86,14 @@ func (s *Store) SelectMovie(owner, path string) error {
 							duration = probe.Duration
 						}
 						m.Compat = &MovieCompat{
-							Available:  true,
-							AudioCodec: probe.AudioCodec,
-							Duration:   probe.Duration,
-							Generation: gen,
-							Offset:     off,
+							Available:    true,
+							AudioCodec:   probe.AudioCodec,
+							Duration:     probe.Duration,
+							Generation:   gen,
+							Offset:       off,
+							MultiAudio:   probe.MultiAudio,
+							DefaultAudio: probe.DefaultAudio,
+							AudioTracks:  probe.AudioTracks,
 						}
 					} else {
 						sess.Close()
@@ -93,7 +101,7 @@ func (s *Store) SelectMovie(owner, path string) error {
 				}
 			}
 		}
-		if m.Compat == nil {
+		if needsCompat && m.Compat == nil {
 			m.Compat = &MovieCompat{Available: false}
 		}
 	}
@@ -132,16 +140,22 @@ func (s *Store) SelectMovie(owner, path string) error {
 	return nil
 }
 
-// OpenCompatManifest authorizes and returns a viewer-agnostic sliding HLS playlist snapshot.
-func (s *Store) OpenCompatManifest(ctx context.Context, token, id, gen string) (compat.ManifestSnapshot, error) {
+// OpenCompatManifest authorizes and returns a viewer-agnostic HLS playlist snapshot
+// (master playlist, video sliding playlist, or permitted audio rendition playlist).
+func (s *Store) OpenCompatManifest(ctx context.Context, token, id, gen, asset string) (compat.ManifestSnapshot, error) {
 	s.mu.Lock()
 	if !s.mediaAllowed(token) || s.movie == nil || s.movie.ID != id || s.movie.compat == nil {
 		s.mu.Unlock()
 		return compat.ManifestSnapshot{}, ErrDenied
 	}
 	sess := s.movie.compat
+	allowAudio := s.effectiveMediaMode().AllowAudio()
 	s.mu.Unlock()
-	return sess.OpenManifest(ctx, gen)
+	snap, err := sess.OpenAssetManifest(ctx, gen, asset, allowAudio)
+	if errors.Is(err, compat.ErrForbidden) {
+		return compat.ManifestSnapshot{}, ErrDenied
+	}
+	return snap, err
 }
 
 // AcquireCompatAsset authorizes and pins an immutable segment or init file handle.
@@ -152,8 +166,13 @@ func (s *Store) AcquireCompatAsset(token, id, gen, asset string) (*compat.Segmen
 		return nil, ErrDenied
 	}
 	sess := s.movie.compat
+	allowAudio := s.effectiveMediaMode().AllowAudio()
 	s.mu.Unlock()
-	return sess.AcquireAsset(gen, asset)
+	h, err := sess.AcquireAssetWithPolicy(gen, asset, allowAudio)
+	if errors.Is(err, compat.ErrForbidden) {
+		return nil, ErrDenied
+	}
+	return h, err
 }
 
 // OpenSubtitle authorizes and returns extracted WebVTT bytes for an embedded text

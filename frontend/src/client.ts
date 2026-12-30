@@ -3,8 +3,9 @@ import { newerSnapshot, playbackClock, type Playback } from './Sync'
 import type { ChatMessage } from './chatUtils'
 import type { VoiceRole, VoiceSignal, VoiceState } from './voiceUtils'
 import type { MediaPermissions } from './mediaPermissions'
+import type { AudioTrack } from './audioTracks'
 
-export type { ChatMessage, MediaPermissions, VoiceSignal, VoiceState }
+export type { AudioTrack, ChatMessage, MediaPermissions, VoiceSignal, VoiceState }
 export type VoiceAck = { id: string; accepted: boolean; error?: string }
 export type VoiceHandler = (signal: VoiceSignal, view: View) => void
 export type ChatState = {
@@ -30,6 +31,9 @@ export type MovieCompat = {
   windowStart?: number
   windowEnd?: number
   state?: string
+  multiAudio?: boolean
+  defaultAudio?: number
+  audioTracks?: AudioTrack[]
 }
 
 export type CacheStats = {

@@ -101,6 +101,7 @@
   text-shadow: 0 1px 2px #000;
 }
 .movie-controls .dock-subs { max-width: 126px }
+.movie-controls .dock-audio { max-width: 132px }
 
 /* Browser & Wails native fullscreen wrap .watch-shell (video + side chat + controls + overlays). */
 html.native-fullscreen:has(.watch-shell), html:fullscreen:has(.watch-shell) { overflow: hidden; background: #000 }
@@ -215,18 +216,18 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
   .watch-shell:fullscreen .movie-controls .dock-controls-row,
   html.native-fullscreen .watch-shell .movie-controls .dock-controls-row,
   html:fullscreen .watch-shell .movie-controls .dock-controls-row { gap: 6px 10px; flex-wrap: nowrap }
-  .watch-shell:fullscreen .movie-controls .dock-controls-row:has(.movie-actions),
-  html.native-fullscreen .watch-shell .movie-controls .dock-controls-row:has(.movie-actions),
-  html:fullscreen .watch-shell .movie-controls .dock-controls-row:has(.movie-actions) { flex-wrap: wrap }
+  .watch-shell:fullscreen .movie-controls .dock-controls-row:has(.movie-actions, .dock-audio),
+  html.native-fullscreen .watch-shell .movie-controls .dock-controls-row:has(.movie-actions, .dock-audio),
+  html:fullscreen .watch-shell .movie-controls .dock-controls-row:has(.movie-actions, .dock-audio) { flex-wrap: wrap }
   .watch-shell:fullscreen .movie-controls .dock-primary,
   html.native-fullscreen .watch-shell .movie-controls .dock-primary,
   html:fullscreen .watch-shell .movie-controls .dock-primary { gap: 5px; flex: 0 1 auto }
   .watch-shell:fullscreen .movie-controls .dock-secondary,
   html.native-fullscreen .watch-shell .movie-controls .dock-secondary,
   html:fullscreen .watch-shell .movie-controls .dock-secondary { gap: 5px; flex: 0 1 auto; flex-wrap: nowrap }
-  .watch-shell:fullscreen .movie-controls .dock-secondary:has(.movie-actions),
-  html.native-fullscreen .watch-shell .movie-controls .dock-secondary:has(.movie-actions),
-  html:fullscreen .watch-shell .movie-controls .dock-secondary:has(.movie-actions) { flex-wrap: wrap }
+  .watch-shell:fullscreen .movie-controls .dock-secondary:has(.movie-actions, .dock-audio),
+  html.native-fullscreen .watch-shell .movie-controls .dock-secondary:has(.movie-actions, .dock-audio),
+  html:fullscreen .watch-shell .movie-controls .dock-secondary:has(.movie-actions, .dock-audio) { flex-wrap: wrap }
   .watch-shell:fullscreen .movie-controls .dock-icon,
   html.native-fullscreen .watch-shell .movie-controls .dock-icon,
   html:fullscreen .watch-shell .movie-controls .dock-icon { width: 34px; height: 34px }
@@ -248,6 +249,9 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
   .watch-shell:fullscreen .movie-controls .dock-subs,
   html.native-fullscreen .watch-shell .movie-controls .dock-subs,
   html:fullscreen .watch-shell .movie-controls .dock-subs { max-width: 102px }
+  .watch-shell:fullscreen .movie-controls .dock-audio,
+  html.native-fullscreen .watch-shell .movie-controls .dock-audio,
+  html:fullscreen .watch-shell .movie-controls .dock-audio { max-width: 106px }
   .watch-shell:fullscreen .movie-controls .dock-launchers,
   html.native-fullscreen .watch-shell .movie-controls .dock-launchers,
   html:fullscreen .watch-shell .movie-controls .dock-launchers { gap: 5px }
@@ -276,7 +280,7 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
   .dock-controls-row { gap: 6px }
   .dock-primary { flex: 1 0 100%; justify-content: space-between; gap: 5px }
   .dock-secondary { flex: 1 0 100%; justify-content: space-between; gap: 5px; margin-left: 0; flex-wrap: nowrap }
-  .dock-secondary:has(.movie-actions) { flex-wrap: wrap }
+  .dock-secondary:has(.movie-actions, .dock-audio) { flex-wrap: wrap }
   .movie-controls .dock-volume { width: 56px; flex: 1 1 52px; max-width: 96px; min-width: 44px }
   .movie-controls .dock-time { font-size: 11px }
   .movie-controls select { padding: 5px 6px; font-size: 11px; min-height: 34px }
@@ -284,6 +288,8 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
   .movie-controls .dock-icon { width: 34px; height: 34px }
   .movie-controls .dock-fit { min-height: 34px; padding: 5px 8px; font-size: 11px }
   .movie-controls .dock-subs { flex: 1 1 76px; min-width: 64px; max-width: 118px }
+  .movie-controls .dock-audio { flex: 1 1 108px; min-width: 84px; max-width: 180px }
+  .dock-secondary:has(.dock-audio) .dock-subs { flex: 1 1 108px; min-width: 84px; max-width: 180px }
   .movie-controls .dock-launchers { gap: 4px }
   .movie-controls .dock-view-group { gap: 4px }
   .watch-shell:fullscreen .subtitle-overlay,
