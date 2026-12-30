@@ -1,6 +1,7 @@
 // Run via node tests/e2e/verify_multilingual_audio.cjs --room.
 // Uses the same real file picker, FFT analyser, process checks and cleanup as Phase 3A.
 const assert = require('node:assert/strict')
+const { selectSubOption, getSelectedSubValue, isSubDisabled } = require('../helpers/subtitleMenu.cjs')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 
@@ -150,7 +151,7 @@ module.exports = async ({ host, appData, tools, mlDir, joinGuest, openMovie, set
   await mode('enable-both')
   await select(b,'a0')
   await select(c,'a2')
-  await a.getByLabel('Movie subtitles').selectOption('emb:0')
+  await selectSubOption(a, 'emb:0')
   await b.getByLabel('Movie volume').evaluate(el=>{
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'0.4')
     el.dispatchEvent(new Event('change',{bubbles:true}))
@@ -159,7 +160,7 @@ module.exports = async ({ host, appData, tools, mlDir, joinGuest, openMovie, set
   start=Date.now()
   await setDefault('a2')
   await verify('Japanese default',[1046,1046,440,1046],['','','a0','a2'],start)
-  assert.equal(await a.getByLabel('Movie subtitles').inputValue(),'emb:0')
+  assert.equal(await getSelectedSubValue(a), 'emb:0')
   assert.equal(await b.locator('video').evaluate(v=>v.volume),0.4)
   await select(host,'a0')
   await verify('host personal',[440,1046,440,1046],['a0','','a0','a2'])
@@ -178,7 +179,7 @@ module.exports = async ({ host, appData, tools, mlDir, joinGuest, openMovie, set
   await mode('disable-both')
   await c.evaluate(()=>window.late())
   await verify('locked',all(440),follow,start)
-  assert(await a.getByLabel('Movie subtitles').isDisabled())
+  assert(await isSubDisabled(a))
   const codes=await c.evaluate(async()=>{
     const master=performance.getEntriesByType('resource').find(e=>e.name.includes('index.m3u8')).name
     return Promise.all(['a1.m3u8','a2-init-0.mp4','a2-seg-00000.m4s'].map(async f=>(await fetch(master.replace('index.m3u8',f)+'&probe=denied')).status))

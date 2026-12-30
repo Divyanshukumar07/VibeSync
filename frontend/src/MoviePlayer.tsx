@@ -20,11 +20,12 @@ import {
   videoTransformCss,
   type VideoZoomState,
 } from './zoom'
-import { activeSubtitleLines, MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
+import { activeSubtitleLines, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
 import { DEFAULT_MEDIA_PERMISSIONS, resolveSubtitleDisplay, type MediaPermissions } from './mediaPermissions'
 import { defaultAudioTrack, findHlsAudioTrackIndex, formatAudioTrackOption, personalTrack, resolveEffectiveAudioTrack, trackIdFromHlsUrl, type AudioChoice } from './audioTracks'
 import type HlsType from 'hls.js'
 import { MovieActions, type MovieActionsProps } from './MovieActions'
+import { SubtitleMenu } from './SubtitleMenu'
 import './movie.css'
 
 export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, indicatorPrefs, onIndicatorPrefsChange, cameraOverlay, dockMediaSlot, management, mediaPermissions = DEFAULT_MEDIA_PERMISSIONS }: {
@@ -88,7 +89,6 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   const [embSubCues, setEmbSubCues] = useState<Record<number, SubtitleCue[]>>({})
   const [localSub, setLocalSub] = useState<{ name: string; cues: SubtitleCue[] } | null>(null)
   const [subError, setSubError] = useState('')
-  const subInputRef = useRef<HTMLInputElement>(null)
   const { allowed: subtitlesAllowed, effectiveSelection: effectiveSubSelection } = resolveSubtitleDisplay(subSelection, mediaPermissions)
   const audioStart = useRef<number | null>(null)
   const timer = useRef<number>(0)
@@ -1134,8 +1134,8 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
             onLostPointerCapture={() => { if (dragging.current) cancelSeek() }}
             onChange={e => { const position = Number(e.target.value); if (dragging.current) setPreview(position); else commitSeek(position) }} />
         </div>}
-        <div className="dock-controls-row">
-          {!error && <div className="dock-primary">
+        <div className="dock-row-primary">
+          {!error && <div className="dock-transport">
             <button type="button" className="dock-icon" aria-label={playback.playing ? 'Pause' : 'Play'} title={playback.playing ? 'Pause' : 'Play'} disabled={!allowed || !displayDuration} onClick={togglePlayback}>
               {playback.playing ? <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg> :
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l15 8-15 8z"/></svg>}
@@ -1146,98 +1146,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
             <select aria-label="Seek interval" value={intervalSeconds} onChange={e => setIntervalSeconds(Number(e.target.value))}>{[5, 10, 15, 30].map(n => <option key={n} value={n}>{n}s</option>)}</select>
             <input className="dock-volume" aria-label="Movie volume" type="range" min="0" max="1" step="0.05" value={volume} onChange={e => { const n = Number(e.target.value); setVolume(n); if (video.current) video.current.volume = n }} />
           </div>}
-          <div className="dock-secondary">
-            {!error && <>
-              {isMultiAudio && session.host && roomAudio && <label className="dock-audio dock-audio-room">
-                <span>Audio for Everyone</span>
-                <select
-                  aria-label="Audio for Everyone"
-                  data-testid="player-room-audio-select"
-                  disabled={!!error}
-                  value={roomAudio.id}
-                  title={`Audio for Everyone: ${formatAudioTrackOption(roomAudio)}`}
-                  onChange={e => send({ action: 'default-audio', movieId: movie.id, id: e.target.value })}
-                >
-                  {audioTracks.map(t => (
-                    <option key={t.id} value={t.id}>
-                      {formatAudioTrackOption(t)}
-                    </option>
-                  ))}
-                </select>
-              </label>}
-              {isMultiAudio && <label className="dock-audio">
-                <span>My Audio · {effectiveAudio.label}</span>
-                <select
-                aria-label="My Audio"
-                data-testid="audio-language-select"
-                data-active-audio={activeAudioId}
-                value={personalId}
-                disabled={!audioAllowed}
-                title={audioStatus || (personalId ? effectiveAudio.label : followLabel)}
-                onChange={e => {
-                  if (!audioAllowed) return
-                  const nextId = e.target.value
-                  setAudioError('')
-                  setChoice(nextId ? { movieId: movie.id, lock: audioLock, id: nextId } : null)
-                }}>
-                <option value="">{followLabel}</option>
-                {audioAllowed && audioTracks.map(t => (
-                  <option key={t.id} value={t.id}>
-                    {formatAudioTrackOption(t)}
-                  </option>
-                ))}
-                </select>
-              </label>}
-              <input ref={subInputRef} type="file" accept=".srt,.vtt,text/vtt" hidden disabled={!subtitlesAllowed} aria-label="External subtitle file"
-                onChange={e => {
-                  const file = e.target.files?.[0]
-                  e.target.value = ''
-                  if (!file || !subtitlesAllowed) return
-                  if (file.size > MAX_EXTERNAL_SUBTITLE_BYTES) {
-                    setSubError('Subtitle file must be 4 MB or smaller.')
-                    return
-                  }
-                  void file.text().then(text => {
-                    const cues = parseSubtitles(text)
-                    if (!cues.length) {
-                      setSubError('No readable SRT or WebVTT cues found in that file.')
-                      return
-                    }
-                    setSubError('')
-                    setLocalSub({ name: file.name, cues })
-                    captions.forEach(t => { t.mode = 'disabled' })
-                    setSubSelection('local')
-                  }).catch(() => setSubError('Could not read the selected subtitle file.'))
-                }} />
-              <select className="dock-subs" aria-label="Movie subtitles" value={effectiveSubSelection}
-                disabled={!subtitlesAllowed}
-                title={subtitlesAllowed ? undefined : 'Subtitles disabled by host'}
-                onChange={e => {
-                  if (!subtitlesAllowed) return
-                  const val = e.target.value
-                  if (val === 'load') {
-                    subInputRef.current?.click()
-                    return
-                  }
-                  setSubError('')
-                  captions.forEach((t, i) => { t.mode = val === `native:${i}` ? 'showing' : 'disabled' })
-                  if (captions.length) setCaptions([...captions])
-                  setSubSelection(val)
-                }}>
-                <option value="off">{subtitlesAllowed ? 'CC off' : 'CC disabled by host'}</option>
-                {captions.map((t, i) => <option key={`n${i}`} value={`native:${i}`}>{t.label || t.language || `CC ${i + 1}`}</option>)}
-                {embeddedSubs.map((t, _, all) => {
-                  const base = t.title || t.language || `Track ${t.index + 1}`
-                  const dupCount = all.filter(o => (o.title || o.language || `Track ${o.index + 1}`) === base).length
-                  const dupOrd = dupCount > 1 ? all.slice(0, all.indexOf(t) + 1).filter(o => (o.title || o.language || `Track ${o.index + 1}`) === base).length : 0
-                  const name = dupCount > 1 ? `${base} #${dupOrd}` : base
-                  return <option key={`e${t.index}`} value={`emb:${t.index}`}>{[name, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')}</option>
-                })}
-                {localSub && <option value="local">{localSub.name}</option>}
-                <option value="load">Load SRT/VTT…</option>
-              </select>
-            </>}
-            {session.host && management && <MovieActions {...management} failed={!!error} />}
+          <div className="dock-utility">
             {dockMediaSlot}
             <div className="dock-launchers">{dockLaunchers}</div>
             <div className="dock-view-group">
@@ -1260,6 +1169,72 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
             </div>
           </div>
         </div>
+        {(!error || (session.host && management)) && <div className="dock-row-media">
+          {!error && <>
+            {isMultiAudio && session.host && roomAudio && <label className="dock-audio dock-audio-room">
+              <span>Audio for Everyone</span>
+              <select
+                aria-label="Audio for Everyone"
+                data-testid="player-room-audio-select"
+                disabled={!!error}
+                value={roomAudio.id}
+                title={`Audio for Everyone: ${formatAudioTrackOption(roomAudio)}`}
+                onChange={e => send({ action: 'default-audio', movieId: movie.id, id: e.target.value })}
+              >
+                {audioTracks.map(t => (
+                  <option key={t.id} value={t.id}>
+                    {formatAudioTrackOption(t)}
+                  </option>
+                ))}
+              </select>
+            </label>}
+            {isMultiAudio && <label className="dock-audio">
+              <span>My Audio · {effectiveAudio.label}</span>
+              <select
+                aria-label="My Audio"
+                data-testid="audio-language-select"
+                data-active-audio={activeAudioId}
+                value={personalId}
+                disabled={!audioAllowed}
+                title={audioStatus || (personalId ? effectiveAudio.label : followLabel)}
+                onChange={e => {
+                  if (!audioAllowed) return
+                  const nextId = e.target.value
+                  setAudioError('')
+                  setChoice(nextId ? { movieId: movie.id, lock: audioLock, id: nextId } : null)
+                }}>
+                <option value="">{followLabel}</option>
+                {audioAllowed && audioTracks.map(t => (
+                  <option key={t.id} value={t.id}>
+                    {formatAudioTrackOption(t)}
+                  </option>
+                ))}
+              </select>
+            </label>}
+            <SubtitleMenu
+              subtitlesAllowed={subtitlesAllowed}
+              value={effectiveSubSelection}
+              captions={captions}
+              embeddedSubs={embeddedSubs}
+              localSub={localSub}
+              onSelect={val => {
+                setSubError('')
+                captions.forEach((t, i) => { t.mode = val === `native:${i}` ? 'showing' : 'disabled' })
+                if (captions.length) setCaptions([...captions])
+                setSubSelection(val)
+              }}
+              onLocalSubLoaded={sub => {
+                setSubError('')
+                setLocalSub(sub)
+                captions.forEach(t => { t.mode = 'disabled' })
+                setSubSelection('local')
+              }}
+              onError={setSubError}
+              onActivity={activity}
+            />
+          </>}
+          {session.host && management && <MovieActions {...management} failed={!!error} />}
+        </div>}
       </div>
       {overlays}
     </div>

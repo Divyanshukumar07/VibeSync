@@ -18,29 +18,76 @@
   color: #dbe6df; background: #1e2827; touch-action: manipulation;
 }
 .movie-controls .dock-fit[aria-pressed=true] { border-color: var(--lime); color: var(--lime) }
-/* Normal mode: structured two-tier dock (full-width seek track above balanced left/right controls). */
-.movie-controls { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 12px 10px; background: #151b1b; border-top: 1px solid #26302e; transition: opacity .25s ease }
+/* Normal mode: structured dock with full-width seek track, balanced Row 1, left-aligned Row 2. */
+.movie-controls { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 7px 12px 9px; background: #151b1b; border-top: 1px solid #26302e; transition: opacity .25s ease }
 .dock-resume { align-self: flex-start; padding: 6px 12px; font-size: 12px; border-radius: 8px }
-.dock-controls-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; width: 100%; min-width: 0 }
-.dock-primary { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0 }
-.dock-secondary { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 1 1 auto; min-width: 0; margin-left: auto; flex-wrap: wrap }
+.dock-row-primary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; width: 100%; min-width: 0 }
+.dock-transport { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0 }
+.dock-utility { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 1 auto; min-width: 0; margin-left: auto }
+.dock-row-media { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: flex-start; gap: 6px 8px; width: 100%; min-width: 0; padding-top: 2px; border-top: 1px solid rgba(48, 56, 55, 0.55) }
 .dock-view-group { display: inline-flex; align-items: center; gap: 5px; flex: none }
+.movie-controls .dock-icon { width: 34px; height: 34px }
 .movie-controls .dock-volume { width: 72px; flex: 0 1 72px; min-width: 44px; accent-color: var(--lime); cursor: pointer }
 .movie-actions, .stop-group, .stop-prompt, .stop-lock { display: flex; align-items: center; gap: 5px }
-.movie-actions { flex-wrap: wrap; max-width: 100% }
-.movie-actions button { min-height: 34px; padding: 6px 9px; border-radius: 8px; font-size: 12px; touch-action: manipulation }
+.movie-actions { flex-wrap: wrap; max-width: 100%; flex: 0 1 auto }
+.movie-actions button { min-height: 34px; padding: 5px 10px; border-radius: 8px; font-size: 12px; touch-action: manipulation; white-space: nowrap }
 .movie-actions .stop-movie { color: #ffc1b5; background: #382220; border-color: #663632 }
-.stop-group { gap: 0 }
+.movie-actions .stop-movie:hover:enabled { background: #4a2a27; border-color: #82443e }
+.stop-group { gap: 0; flex: none }
 .stop-group .stop-movie { border-radius: 8px 0 0 8px }
-.stop-group .stop-lock { border-radius: 0 8px 8px 0; border-left: 0; color: #c6d3cd; font-weight: 500 }
+.stop-group .stop-lock { border-radius: 0 8px 8px 0; border-left: 0; color: #c6d3cd; font-weight: 500; min-height: 34px }
 .stop-lock[aria-pressed=true] { color: var(--lime) }
+.hold-stop-btn {
+  position: relative; overflow: hidden; width: 112px; min-width: 112px;
+  justify-content: center; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.hold-stop-btn.holding { border-color: #f07b6b; color: #fff }
+.hold-stop-btn:disabled { opacity: .55; cursor: not-allowed }
+.hold-stop-fill {
+  position: absolute; inset: 0; transform-origin: left center; transform: scaleX(0);
+  background: linear-gradient(90deg, rgba(214, 69, 58, 0.72), rgba(240, 99, 77, 0.92));
+  pointer-events: none; z-index: 0;
+}
+.hold-stop-label {
+  position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
 .stop-prompt {
-  position: absolute; z-index: 6; bottom: calc(100% + 5px); right: 8px;
-  max-width: calc(100% - 16px); padding: 9px 12px; flex-wrap: wrap;
+  position: absolute; z-index: 8; bottom: calc(100% + 6px); left: 10px;
+  max-width: calc(100% - 20px); padding: 7px 11px; flex-wrap: wrap;
   color: #f4faf6; background: #1c2726; border: 1px solid #445250;
-  border-radius: 10px; box-shadow: 0 6px 24px #0007; font-size: 13px;
+  border-radius: 10px; box-shadow: 0 6px 24px #0007; font-size: 12px;
 }
 .stop-prompt span { margin-right: 7px }
+
+/* YouTube-style CC icon trigger & popover menu */
+.cc-menu-wrap { position: relative; display: inline-flex; align-items: center; flex: none }
+.cc-trigger.active { border-color: var(--lime); color: var(--lime); background: #223020 }
+.cc-trigger:disabled { opacity: .45; color: #8c9895 }
+.cc-active-bar {
+  position: absolute; left: 8px; right: 8px; bottom: 4px; height: 2px;
+  border-radius: 999px; background: var(--lime); pointer-events: none;
+}
+.cc-menu {
+  position: absolute; z-index: 40; min-width: 196px; max-width: 280px;
+  overflow-y: auto; overscroll-behavior: contain;
+  padding: 5px; border-radius: 11px;
+  background: #141c1bf7; border: 1px solid #35433d;
+  box-shadow: 0 12px 32px #000b; backdrop-filter: blur(8px);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.cc-menu-divider { border-top: 1px solid #2b3533; margin-top: 3px; padding-top: 3px }
+.cc-menu-item {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border: 0; border-radius: 8px;
+  background: transparent; color: #eaf2ee; font-size: 12.5px; font-weight: 500;
+  text-align: left; justify-content: flex-start; min-height: 32px;
+}
+.cc-menu-item:hover:enabled, .cc-menu-item:focus-visible { background: #263230; outline-offset: -2px }
+.cc-menu-item.selected { color: var(--lime); background: rgba(155, 237, 88, 0.1) }
+.cc-menu-item.action { color: #c7d6d0 }
+.cc-check { width: 14px; height: 14px; flex: none; display: grid; place-items: center; color: var(--lime) }
+.cc-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .movie-problem {
   display: grid; align-content: center; justify-items: center; text-align: center;
   min-height: 200px; padding: 30px 18px; flex: 1; background: #101716; gap: 8px;
@@ -85,8 +132,8 @@
   background: var(--lime); border: 2px solid #101716; box-shadow: 0 1px 4px #000a;
 }
 .movie-controls .dock-time { white-space: nowrap; flex: none; font-size: 12px; font-variant-numeric: tabular-nums; color: #c8d2cb }
-.movie-controls .dock-skip { font-size: 12px; padding: 7px 9px; border-radius: 8px }
-.movie-controls select { width: auto; margin: 0; padding: 6px 8px; font-size: 12px; border-radius: 8px; min-height: 34px }
+.movie-controls .dock-skip { font-size: 12px; padding: 6px 8px; border-radius: 8px; min-height: 34px }
+.movie-controls select { width: auto; margin: 0; padding: 5px 7px; font-size: 12px; border-radius: 8px; min-height: 34px }
 .member-control select { max-width: 150px; margin: 0 }
 .movie-overlay { display: none }
 .subtitle-overlay {
@@ -100,11 +147,10 @@
   font-size: clamp(13px, 2vw, 20px); line-height: 1.32;
   text-shadow: 0 1px 2px #000;
 }
-.movie-controls .dock-subs { max-width: 126px }
-.movie-controls .dock-audio { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; min-width: 90px; max-width: 160px; gap: 1px; font-size: 10px }
+.movie-controls .dock-audio { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; min-width: 112px; max-width: 190px; gap: 2px; font-size: 10px; line-height: 1.15 }
 .movie-controls .dock-audio-room span { color: var(--lime) }
 .movie-controls .dock-audio span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-.movie-controls .dock-audio select { min-width: 0; width: 100%; min-height: 30px; padding: 3px 5px; text-overflow: ellipsis }
+.movie-controls .dock-audio select { min-width: 0; width: 100%; min-height: 32px; padding: 3px 6px; text-overflow: ellipsis }
 .movie-controls .dock-audio select:disabled { opacity: 1; color: inherit }
 
 /* Browser & Wails native fullscreen wrap .watch-shell (video + side chat + controls + overlays). */
@@ -161,12 +207,12 @@ html.native-fullscreen .room:has(.watch-shell) > :not(.watch-shell), html:fullsc
 .watch-shell:fullscreen .movie-controls, html.native-fullscreen .watch-shell .movie-controls, html:fullscreen .watch-shell .movie-controls {
   position: absolute; bottom: 0; left: 0; right: 0;
   padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-  max-height: 45dvh; overflow-y: auto; overscroll-behavior: contain;
+  max-height: 60dvh; overflow: visible;
   border-top: none; background: linear-gradient(transparent, rgba(0, 0, 0, 0.88) 40%); z-index: 5;
 }
-.watch-shell:fullscreen .playing.quiet .movie-controls:not(:where(:has(.stop-prompt))),
-html.native-fullscreen .watch-shell .playing.quiet .movie-controls:not(:where(:has(.stop-prompt))),
-html:fullscreen .watch-shell .playing.quiet .movie-controls:not(:where(:has(.stop-prompt))) {
+.watch-shell:fullscreen .playing.quiet .movie-controls:not(:where(:has(.stop-prompt, [data-cc-open="true"], [data-holding="true"]))),
+html.native-fullscreen .watch-shell .playing.quiet .movie-controls:not(:where(:has(.stop-prompt, [data-cc-open="true"], [data-holding="true"]))),
+html:fullscreen .watch-shell .playing.quiet .movie-controls:not(:where(:has(.stop-prompt, [data-cc-open="true"], [data-holding="true"]))) {
   opacity: 0; pointer-events: none;
 }
 /* Only keep controls awake on genuine fine-pointer hover (never sticky touch hover) or keyboard focus-visible. */
@@ -211,54 +257,51 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
   .movie-controls .seek-track { height: 26px }
 }
 
-/* Phone landscape fullscreen: balanced single controls row beneath the full-width seek bar. */
+/* Phone landscape fullscreen: compact two-row controls beneath the full-width seek bar. */
 @media (max-height: 540px) {
   .watch-shell:fullscreen .movie-controls, html.native-fullscreen .watch-shell .movie-controls, html:fullscreen .watch-shell .movie-controls {
     gap: 4px;
     padding: 6px max(14px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
   }
-  .watch-shell:fullscreen .movie-controls .dock-controls-row,
-  html.native-fullscreen .watch-shell .movie-controls .dock-controls-row,
-  html:fullscreen .watch-shell .movie-controls .dock-controls-row { gap: 6px 10px; flex-wrap: nowrap }
-  .watch-shell:fullscreen .movie-controls .dock-controls-row:has(.movie-actions, .dock-audio),
-  html.native-fullscreen .watch-shell .movie-controls .dock-controls-row:has(.movie-actions, .dock-audio),
-  html:fullscreen .watch-shell .movie-controls .dock-controls-row:has(.movie-actions, .dock-audio) { flex-wrap: wrap }
-  .watch-shell:fullscreen .movie-controls .dock-primary,
-  html.native-fullscreen .watch-shell .movie-controls .dock-primary,
-  html:fullscreen .watch-shell .movie-controls .dock-primary { gap: 5px; flex: 0 1 auto }
-  .watch-shell:fullscreen .movie-controls .dock-secondary,
-  html.native-fullscreen .watch-shell .movie-controls .dock-secondary,
-  html:fullscreen .watch-shell .movie-controls .dock-secondary { gap: 5px; flex: 0 1 auto; flex-wrap: nowrap }
-  .watch-shell:fullscreen .movie-controls .dock-secondary:has(.movie-actions, .dock-audio),
-  html.native-fullscreen .watch-shell .movie-controls .dock-secondary:has(.movie-actions, .dock-audio),
-  html:fullscreen .watch-shell .movie-controls .dock-secondary:has(.movie-actions, .dock-audio) { flex-wrap: wrap }
+  .watch-shell:fullscreen .movie-controls .dock-row-primary,
+  html.native-fullscreen .watch-shell .movie-controls .dock-row-primary,
+  html:fullscreen .watch-shell .movie-controls .dock-row-primary { gap: 5px 8px; flex-wrap: nowrap }
+  .watch-shell:fullscreen .movie-controls .dock-transport,
+  html.native-fullscreen .watch-shell .movie-controls .dock-transport,
+  html:fullscreen .watch-shell .movie-controls .dock-transport { gap: 4px; flex: 0 1 auto }
+  .watch-shell:fullscreen .movie-controls .dock-utility,
+  html.native-fullscreen .watch-shell .movie-controls .dock-utility,
+  html:fullscreen .watch-shell .movie-controls .dock-utility { gap: 4px; flex: 0 1 auto }
+  .watch-shell:fullscreen .movie-controls .dock-row-media,
+  html.native-fullscreen .watch-shell .movie-controls .dock-row-media,
+  html:fullscreen .watch-shell .movie-controls .dock-row-media { gap: 4px 6px; padding-top: 2px; border-top-color: rgba(255, 255, 255, 0.12) }
   .watch-shell:fullscreen .movie-controls .dock-icon,
   html.native-fullscreen .watch-shell .movie-controls .dock-icon,
-  html:fullscreen .watch-shell .movie-controls .dock-icon { width: 34px; height: 34px }
+  html:fullscreen .watch-shell .movie-controls .dock-icon { width: 32px; height: 32px }
   .watch-shell:fullscreen .movie-controls .dock-fit,
   html.native-fullscreen .watch-shell .movie-controls .dock-fit,
-  html:fullscreen .watch-shell .movie-controls .dock-fit { min-height: 34px; padding: 4px 8px; font-size: 11px }
+  html:fullscreen .watch-shell .movie-controls .dock-fit { min-height: 32px; padding: 4px 8px; font-size: 11px }
   .watch-shell:fullscreen .movie-controls .dock-skip,
   html.native-fullscreen .watch-shell .movie-controls .dock-skip,
-  html:fullscreen .watch-shell .movie-controls .dock-skip { padding: 4px 7px; font-size: 11px; min-height: 34px }
+  html:fullscreen .watch-shell .movie-controls .dock-skip { padding: 4px 6px; font-size: 11px; min-height: 32px }
   .watch-shell:fullscreen .movie-controls select,
   html.native-fullscreen .watch-shell .movie-controls select,
-  html:fullscreen .watch-shell .movie-controls select { padding: 4px 6px; font-size: 11px; min-height: 34px }
+  html:fullscreen .watch-shell .movie-controls select { padding: 3px 6px; font-size: 11px; min-height: 32px }
   .watch-shell:fullscreen .movie-controls .dock-volume,
   html.native-fullscreen .watch-shell .movie-controls .dock-volume,
-  html:fullscreen .watch-shell .movie-controls .dock-volume { width: 56px; flex: 0 0 56px }
+  html:fullscreen .watch-shell .movie-controls .dock-volume { width: 52px; flex: 0 0 52px }
   .watch-shell:fullscreen .movie-controls .dock-time,
   html.native-fullscreen .watch-shell .movie-controls .dock-time,
   html:fullscreen .watch-shell .movie-controls .dock-time { font-size: 11px }
-  .watch-shell:fullscreen .movie-controls .dock-subs,
-  html.native-fullscreen .watch-shell .movie-controls .dock-subs,
-  html:fullscreen .watch-shell .movie-controls .dock-subs { max-width: 102px }
   .watch-shell:fullscreen .movie-controls .dock-audio,
   html.native-fullscreen .watch-shell .movie-controls .dock-audio,
-  html:fullscreen .watch-shell .movie-controls .dock-audio { max-width: 106px }
+  html:fullscreen .watch-shell .movie-controls .dock-audio { min-width: 104px; max-width: 185px }
   .watch-shell:fullscreen .movie-controls .dock-launchers,
   html.native-fullscreen .watch-shell .movie-controls .dock-launchers,
-  html:fullscreen .watch-shell .movie-controls .dock-launchers { gap: 5px }
+  html:fullscreen .watch-shell .movie-controls .dock-launchers { gap: 4px }
+  .watch-shell:fullscreen .movie-controls .voice-dock,
+  html.native-fullscreen .watch-shell .movie-controls .voice-dock,
+  html:fullscreen .watch-shell .movie-controls .voice-dock { gap: 4px }
   .watch-shell:fullscreen .movie-controls .dock-view-group,
   html.native-fullscreen .watch-shell .movie-controls .dock-view-group,
   html:fullscreen .watch-shell .movie-controls .dock-view-group { gap: 4px }
@@ -267,38 +310,39 @@ html:fullscreen .watch-shell .movie-controls:has(:focus-visible) {
   html:fullscreen .watch-shell .movie-controls .movie-actions button { min-height: 32px; padding: 4px 8px; font-size: 11px }
   .watch-shell:fullscreen .subtitle-overlay,
   html.native-fullscreen .watch-shell .subtitle-overlay,
-  html:fullscreen .watch-shell .subtitle-overlay { bottom: calc(82px + env(safe-area-inset-bottom)) }
+  html:fullscreen .watch-shell .subtitle-overlay { bottom: calc(108px + env(safe-area-inset-bottom)) }
   .watch-shell:fullscreen .playing.quiet .subtitle-overlay,
   html.native-fullscreen .watch-shell .playing.quiet .subtitle-overlay,
   html:fullscreen .watch-shell .playing.quiet .subtitle-overlay { bottom: max(18px, env(safe-area-inset-bottom)) }
 }
 
-/* Portrait phone: seek bar on top, playback row middle, subs/voice/room/Fit+FS row bottom. */
+/* Portrait phone: seek bar on top, transport row, utility icon row, left-aligned media row. */
 @media(max-width: 720px) {
-  .movie-actions { justify-content: space-between; flex-basis: 100% }
-  .movie-actions button { padding: 6px; font-size: 11px }
-  .movie-controls { gap: 5px; padding: 8px 10px }
+  .movie-actions { justify-content: flex-start }
+  .movie-actions button { padding: 5px 8px; font-size: 11px; min-height: 32px }
+  .stop-group .stop-lock { min-height: 32px }
+  .hold-stop-btn { width: 102px; min-width: 102px }
+  .movie-controls { gap: 5px; padding: 7px 10px 8px }
   .watch-shell:fullscreen .movie-controls, html.native-fullscreen .watch-shell .movie-controls, html:fullscreen .watch-shell .movie-controls {
     padding: 8px max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
   }
-  .dock-controls-row { gap: 6px }
-  .dock-primary { flex: 1 0 100%; justify-content: space-between; gap: 5px }
-  .dock-secondary { flex: 1 0 100%; justify-content: space-between; gap: 5px; margin-left: 0; flex-wrap: nowrap }
-  .dock-secondary:has(.movie-actions, .dock-audio) { flex-wrap: wrap }
-  .movie-controls .dock-volume { width: 56px; flex: 1 1 52px; max-width: 96px; min-width: 44px }
+  .dock-row-primary { gap: 6px }
+  .dock-transport { flex: 1 0 100%; justify-content: space-between; gap: 4px }
+  .dock-utility { flex: 1 0 100%; justify-content: space-between; gap: 4px; margin-left: 0 }
+  .dock-row-media { gap: 5px 6px; justify-content: flex-start }
+  .movie-controls .dock-volume { width: 52px; flex: 1 1 46px; max-width: 84px; min-width: 38px }
   .movie-controls .dock-time { font-size: 11px }
-  .movie-controls select { padding: 5px 6px; font-size: 11px; min-height: 34px }
-  .movie-controls .dock-skip { padding: 5px 7px; font-size: 11px; min-height: 34px }
-  .movie-controls .dock-icon { width: 34px; height: 34px }
-  .movie-controls .dock-fit { min-height: 34px; padding: 5px 8px; font-size: 11px }
-  .movie-controls .dock-subs { flex: 1 1 76px; min-width: 64px; max-width: 118px }
-  .movie-controls .dock-audio { flex: 1 1 108px; min-width: 84px; max-width: 180px }
-  .dock-secondary:has(.dock-audio) .dock-subs { flex: 1 1 108px; min-width: 84px; max-width: 180px }
+  .movie-controls select { padding: 4px 6px; font-size: 11px; min-height: 32px }
+  .movie-controls .dock-skip { padding: 4px 6px; font-size: 11px; min-height: 32px }
+  .movie-controls .dock-icon { width: 32px; height: 32px }
+  .movie-controls .dock-fit { min-height: 32px; padding: 4px 8px; font-size: 11px }
+  .movie-controls .dock-audio { flex: 1 1 112px; min-width: 96px; max-width: 170px }
   .movie-controls .dock-launchers { gap: 4px }
+  .movie-controls .voice-dock { gap: 4px }
   .movie-controls .dock-view-group { gap: 4px }
   .watch-shell:fullscreen .subtitle-overlay,
   html.native-fullscreen .watch-shell .subtitle-overlay,
-  html:fullscreen .watch-shell .subtitle-overlay { bottom: calc(134px + env(safe-area-inset-bottom)) }
+  html:fullscreen .watch-shell .subtitle-overlay { bottom: calc(156px + env(safe-area-inset-bottom)) }
   .watch-shell:fullscreen .playing.quiet .subtitle-overlay,
   html.native-fullscreen .watch-shell .playing.quiet .subtitle-overlay,
   html:fullscreen .watch-shell .playing.quiet .subtitle-overlay { bottom: max(24px, env(safe-area-inset-bottom)) }

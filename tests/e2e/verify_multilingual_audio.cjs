@@ -9,6 +9,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package')
 const { selectFile } = require('./mkv-test.cjs')
+const { selectSubOption, isSubDisabled } = require('../helpers/subtitleMenu.cjs')
 
 const root = path.resolve(__dirname, '..', '..')
 const tools = path.join(root, '.tools')
@@ -332,7 +333,7 @@ async function main() {
     await wait(2000)
     const s1Unlocked = await measureAudio(g1, 440)
     assert.equal(s1Unlocked.selectedValue, '')
-    assert.equal(await g1.getByLabel('Movie subtitles').isDisabled(), true, 'subtitles must stay disabled under audio-only')
+    assert.equal(await isSubDisabled(g1), true, 'subtitles must stay disabled under audio-only')
     report.suites.dual_eac3 = {
       pre403, rev403,
       hostInitHz: s1HostInit.hz, guestInitHz: s1G1Init.hz,
@@ -379,7 +380,7 @@ async function main() {
     report.procSamples.push({ stage: 'tri_3viewers', procs: trackFFmpeg() })
 
     // Independent subtitles: Guest 1 turns ON emb:0, Guest 2 stays OFF.
-    await g1.getByLabel('Movie subtitles').selectOption('emb:0')
+    await selectSubOption(g1, 'emb:0')
     await seekTo(host, 15)
     await wait(2500)
     await g1.locator('.subtitle-cue').filter({ hasText: 'TriCueMid' }).waitFor({ timeout: 8000 })

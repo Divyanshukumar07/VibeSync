@@ -11,6 +11,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package')
 const { selectFile } = require('./mkv-test.cjs')
+const { selectSubOption, getSubOptions } = require('../helpers/subtitleMenu.cjs')
 
 const root = path.resolve(__dirname, '..', '..')
 const tools = path.join(root, '.tools')
@@ -70,7 +71,7 @@ async function auditLayout(page, label) {
     const items = [
       ['roomAudio', document.querySelector('[data-testid="player-room-audio-select"]')],
       ['myAudio', document.querySelector('[data-testid="audio-language-select"]')],
-      ['subs', document.querySelector('.dock-subs')],
+      ['subs', document.querySelector('[data-testid="cc-trigger"]')],
       ['fit', document.querySelector('.dock-fit')],
       ['fs', document.querySelector('button[aria-label="Room fullscreen"]')],
     ].filter(([, el]) => Boolean(el))
@@ -168,7 +169,7 @@ async function main() {
     const guestFollowText = await guest.getByTestId('audio-language-select').locator('option[value=""]').innerText()
     assert.equal(hostFollowText, 'Follow Room Default (Hindi)')
     assert.equal(guestFollowText, 'Follow Room Default (Hindi)')
-    const subOpts = await guest.getByLabel('Movie subtitles').locator('option').allInnerTexts()
+    const subOpts = (await getSubOptions(guest)).map(o => o.label)
     assert(subOpts.some(t => t === 'English #1 · SUBRIP') && subOpts.some(t => t === 'English #2 · SUBRIP'), `unexpected subtitle labels: ${JSON.stringify(subOpts)}`)
     assert(subOpts.every(t => !/HDHub4u/i.test(t)), `promo leaked in subtitles: ${JSON.stringify(subOpts)}`)
     console.log('LABELS_PASS', JSON.stringify({ hostAudioOpts, hostFollowText, subOpts }))
@@ -187,8 +188,8 @@ async function main() {
     console.log('QUICK_CONTROL_SYNC_PASS')
 
     // 3. Verify subtitle synchronization at Start (47s), Middle (1200s), and Near End (2599s) against ground-truth WebVTT.
-    await guest.getByLabel('Movie subtitles').selectOption('emb:0')
-    await host.getByLabel('Movie subtitles').selectOption('emb:0')
+    await selectSubOption(guest, 'emb:0')
+    await selectSubOption(host, 'emb:0')
     const checkCueAt = async (label, sec) => {
       await seekTo(host, sec)
       await guest.waitForFunction(target => {
@@ -261,7 +262,7 @@ async function main() {
     // Reconnect guest & confirm subtitle stays synced.
     await guest.reload()
     await guest.waitForFunction(() => { const v = document.querySelector('video'); return v && v.readyState >= 2 }, null, { timeout: 30000 })
-    await guest.getByLabel('Movie subtitles').selectOption('emb:0')
+    await selectSubOption(guest, 'emb:0')
     await checkCueAt('after_reload_47s', 47.0)
 
     // Verify End room cleans up cleanly (detach response listeners first so intentional post-close 403s aren't flagged).

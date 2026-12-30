@@ -3,6 +3,7 @@ const { spawn, execFileSync } = require('node:child_process')
 const path = require('node:path')
 const fs = require('node:fs')
 const { chromium } = require('C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package')
+const { selectSubOption, getSubOptions } = require('../helpers/subtitleMenu.cjs')
 
 const root = path.resolve(__dirname, '..', '..')
 const tools = path.join(root, '.tools')
@@ -232,8 +233,8 @@ async function main() {
     assert.equal(afterChange.fitMode, 'fit', 'fitMode must reset to fit on movie change')
 
     // Enable subtitles, pinch on HLS, verify subtitles are NOT transformed and zoom survives seek/compat gen switch!
-    const embIdx = await phone.getByLabel('Movie subtitles').evaluate(sel => Array.from(sel.options).find(o => o.value.startsWith('emb:'))?.value || '')
-    if (embIdx) await phone.getByLabel('Movie subtitles').selectOption(embIdx)
+    const embOpt = (await getSubOptions(phone)).find(o => o.value.startsWith('emb:'))
+    if (embOpt) await selectSubOption(phone, embOpt.value)
     await dispatchPinch(cdp, { x: 400, y: 206 }, { x: 515, y: 206 }, { x: 350, y: 206 }, { x: 565, y: 206 }, 6)
     const hlsZoom1 = await readZoomState(phone)
     await host.getByRole('slider', { name: 'Seek movie' }).evaluate(el => {

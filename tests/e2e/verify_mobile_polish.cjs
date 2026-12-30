@@ -3,6 +3,7 @@ const { spawn, execFileSync } = require('node:child_process')
 const path = require('node:path')
 const fs = require('node:fs')
 const { chromium } = require('C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package')
+const { selectSubOption, getSubOptions } = require('../helpers/subtitleMenu.cjs')
 
 const root = path.resolve(__dirname, '..', '..')
 const tools = path.join(root, '.tools')
@@ -378,11 +379,11 @@ async function main() {
     assert(leftVal > 5 && leftVal < 95, `HLS buffered leftPct should sit mid-timeline (got ${leftVal}%)`)
 
     // Enable embedded subtitles on phoneLand
-    const subOpts = await phoneLand.getByLabel('Movie subtitles').locator('option').allTextContents()
-    console.log('SUB_OPTIONS:', JSON.stringify(subOpts))
-    const embIdx = await phoneLand.getByLabel('Movie subtitles').evaluate(sel => Array.from(sel.options).find(o => o.value.startsWith('emb:'))?.value || '')
-    if (embIdx) {
-      await phoneLand.getByLabel('Movie subtitles').selectOption(embIdx)
+    const subItems = await getSubOptions(phoneLand)
+    console.log('SUB_OPTIONS:', JSON.stringify(subItems.map(o => o.label)))
+    const embOpt = subItems.find(o => o.value.startsWith('emb:'))
+    if (embOpt) {
+      await selectSubOption(phoneLand, embOpt.value)
       await wait(1200)
     }
     await installMeter(phoneLand)

@@ -3,6 +3,7 @@ const { spawn, execFileSync } = require('node:child_process')
 const path = require('node:path')
 const fs = require('node:fs')
 const { chromium } = require('C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package')
+const { selectSubOption, getSubOptions } = require('../helpers/subtitleMenu.cjs')
 
 const root = path.resolve(__dirname, '..', '..')
 const tools = path.join(root, '.tools')
@@ -147,8 +148,9 @@ async function main() {
       el.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await phone.waitForFunction(() => document.querySelectorAll('.seek-buffered-range').length > 0 && Number(document.querySelector('.seek-buffered-range').dataset.start) >= 280, null, { timeout: 20000 })
-    const embIdx = await phone.getByLabel('Movie subtitles').evaluate(sel => Array.from(sel.options).find(o => o.value.startsWith('emb:'))?.value || '')
-    if (embIdx) await phone.getByLabel('Movie subtitles').selectOption(embIdx)
+    const subOpts = await getSubOptions(phone)
+    const embOpt = subOpts.find(o => o.value.startsWith('emb:'))
+    if (embOpt) await selectSubOption(phone, embOpt.value)
 
     // Send chat so floating green indicator pill is active in fullscreen (separate from Fit/Fill).
     if (!(await host.locator('.chat-form input').isVisible().catch(() => false))) await host.getByRole('button', { name: /Chat/ }).click()

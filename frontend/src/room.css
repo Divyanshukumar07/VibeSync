@@ -4,20 +4,57 @@ body:has(.room) #root {
   width: min(1480px, calc(100% - 28px));
 }
 body:has(.room) header {
-  height: 52px;
+  min-height: 50px;
+  height: auto;
+  padding: 6px 0;
+  gap: 8px 12px;
+  flex-wrap: wrap;
 }
 body:has(.room) .brand {
   font-size: 19px;
+  flex: none;
 }
 body:has(.room) .brand img {
   width: 28px;
 }
 
+.header-actions {
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.header-room-slot, .header-exit-slot {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.header-room-slot:empty, .header-exit-slot:empty {
+  display: none;
+}
+.header-actions .fullscreen {
+  padding: 6px 11px;
+  font-size: 12px;
+  border-radius: 9px;
+  white-space: nowrap;
+}
+.header-actions .leave.compact-btn {
+  padding: 6px 11px;
+  font-size: 12px;
+  border-radius: 9px;
+  white-space: nowrap;
+}
+.header-actions .lan {
+  font-size: 12px;
+  gap: 7px;
+  white-space: nowrap;
+}
+
 .room.room-compact {
-  margin: 10px auto 18px;
+  margin: 8px auto 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 /* Fullscreen target wraps movie, side chat, camera boundary, notifications, and settings. */
@@ -98,54 +135,41 @@ body:has(.room) .brand img {
   color: #7c8a85;
 }
 
-.room-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.room-bar-left, .room-bar-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
 .room-code-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 6px 5px 12px;
-  border-radius: 12px;
+  gap: 7px;
+  padding: 3px 4px 3px 10px;
+  border-radius: 10px;
   background: #151b1b;
   border: 1px solid #2b3432;
+  white-space: nowrap;
 }
 .room-code-pill span {
-  font-size: 11px;
+  font-size: 10px;
   text-transform: uppercase;
   letter-spacing: .06em;
   color: var(--muted);
 }
 .room-code-pill strong {
-  font: 700 16px/1 monospace;
+  font: 700 14px/1 monospace;
   color: var(--lime);
-  letter-spacing: .1em;
+  letter-spacing: .09em;
 }
 .room-code-pill button {
-  padding: 5px 10px;
-  font-size: 12px;
-  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 11px;
+  border-radius: 7px;
 }
 
 .room-status-pill {
-  font-size: 13px;
+  font-size: 12px;
   color: var(--muted);
-  padding: 4px 10px;
+  padding: 4px 9px;
   border-radius: 999px;
   background: #151b1b;
   border: 1px solid #2b3432;
+  white-space: nowrap;
 }
 
 .compact-btn {
@@ -492,6 +516,25 @@ label.media-mode-option input[type="radio"]:checked {
 }
 
 @media (max-width: 650px) {
+  body:has(.room) #root {
+    width: calc(100% - 16px);
+  }
+  body:has(.room) header {
+    padding: 6px 0;
+    gap: 6px 8px;
+  }
+  .header-actions {
+    gap: 5px 6px;
+    justify-content: flex-start;
+    width: 100%;
+  }
+  .room-code-pill {
+    gap: 5px;
+    padding: 3px 4px 3px 8px;
+  }
+  .room-code-pill strong {
+    font-size: 12.5px;
+  }
   .settings-panel {
     top: auto;
     left: max(8px, env(safe-area-inset-left));

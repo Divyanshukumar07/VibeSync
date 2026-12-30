@@ -60,7 +60,7 @@ async function main() {
     await host.getByRole('button', { name: /Notifications/i }).click()
     await host.getByRole('button', { name: new RegExp('^Accept ') }).waitFor({ timeout: 5000 })
     await host.getByRole('button', { name: new RegExp('^Accept ') }).click()
-    await guest.getByText(/In the room/i).waitFor({ timeout: 5000 })
+    await guest.locator('.room-status-pill').waitFor({ timeout: 5000 })
 
     // Guest sends harmless HTML/script payload in chat.
     const chatToggle = guest.getByRole('button', { name: /Chat/i }).first()

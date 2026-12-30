@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
+import { createPortal } from 'react-dom'
 import { clearGuest, desktop, local, message, post, restoreGuest, saveGuest, useLive, type Session, type View } from './client'
 import { clearInviteFromUrl, loadDisplayName, parseInvite, saveDisplayName, validateDisplayName, type InviteResult } from './invite'
 import './style.css'
@@ -222,7 +223,12 @@ function Home({
   </main>
 }
 
-function Room({ session, exit }: { session: Session; exit: () => void }) {
+function Room({ session, exit, headerCodeEl, headerExitEl }: {
+  session: Session
+  exit: () => void
+  headerCodeEl: HTMLDivElement | null
+  headerExitEl: HTMLDivElement | null
+}) {
   const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal } = useLive(session)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -254,6 +260,9 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
         event.preventDefault()
         event.stopImmediatePropagation()
         notificationState.close()
+      } else if (document.querySelector('[data-cc-open="true"]')) {
+        // Let SubtitleMenu's capture listener close the CC popover before closing chat or fullscreen.
+        return
       } else if (chatState.open) {
         event.preventDefault()
         event.stopImmediatePropagation()
@@ -367,23 +376,20 @@ function Room({ session, exit }: { session: Session; exit: () => void }) {
   // Keep MoviePlayer mounted during brief WS blips so buffer, volume, subtitles,
   // and fullscreen survive reconnects; unmount immediately on closure/leave/auth loss.
   const movieReady = Boolean(view.movie && view.playback)
+  const headerRoomControl = session.host && view.code ? <div className="room-code-pill">
+    <span>Code</span>
+    <strong data-testid="room-code">{view.code}</strong>
+    <button type="button" onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(view.code!)
+        setCodeCopied(true)
+        window.setTimeout(() => setCodeCopied(false), 2000)
+      } catch { window.prompt('Copy the room code', view.code!) }
+    }}>{codeCopied ? 'Copied!' : 'Copy Code'}</button>
+  </div> : <span className="room-status-pill">{view.members?.length ?? 1} watching</span>
   return <main className="room room-compact">
-    <div className="room-bar">
-      <div className="room-bar-left">
-        {session.host && view.code ? <div className="room-code-pill">
-          <span>Code</span>
-          <strong data-testid="room-code">{view.code}</strong>
-          <button type="button" onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(view.code!)
-              setCodeCopied(true)
-              window.setTimeout(() => setCodeCopied(false), 2000)
-            } catch { window.prompt('Copy the room code', view.code!) }
-          }}>{codeCopied ? 'Copied!' : 'Copy Code'}</button>
-        </div> : <span className="room-status-pill">In the room · {view.members?.length ?? 1} watching</span>}
-      </div>
-      <div className="room-bar-right">{leave}</div>
-    </div>
+    {headerCodeEl && createPortal(headerRoomControl, headerCodeEl)}
+    {headerExitEl && createPortal(leave, headerExitEl)}
     {feedback}
     {!connected && movieReady && <p className="voice-banner" role="status">Reconnecting to room… Playback state will sync automatically.</p>}
     <VoiceAudioElements state={voiceState} />
@@ -444,6 +450,8 @@ function App() {
   const [loading, setLoading] = useState(() => local && invite.status === 'none' && !session)
   const [failed, setFailed] = useState(false)
   const [closing, setClosing] = useState(false)
+  const [headerCodeEl, setHeaderCodeEl] = useState<HTMLDivElement | null>(null)
+  const [headerExitEl, setHeaderExitEl] = useState<HTMLDivElement | null>(null)
   useEffect(() => {
     const onHashChange = () => {
       const next = parseInvite(location.search, location.hash)
@@ -474,13 +482,16 @@ function App() {
 
   return <>
     <header><div className="brand"><img src="/mark.svg" alt="" />VibeSync</div>
-      <div className="actions"><div className="lan"><i />Local network</div>
-        <button className="fullscreen" onClick={() => void toggleFullscreen().catch(() => {})}>Fullscreen</button>
+      <div className="actions header-actions">
+        <div className="header-room-slot" ref={setHeaderCodeEl} />
+        <div className="lan"><i />Local network</div>
+        <button type="button" className="fullscreen" onClick={() => void toggleFullscreen().catch(() => {})}>Fullscreen</button>
+        <div className="header-exit-slot" ref={setHeaderExitEl} />
       </div></header>
     {closing ? <main className="panel notice" role="status"><h2>Closing VibeSync</h2><p>Cleaning temporary movie files…</p></main> :
       loading ? <main>Opening VibeSync…</main> : failed ?
       <main className="panel notice">Cannot reach the server. <button onClick={() => location.reload()}>Retry</button></main> :
-      session ? <Room session={session} exit={() => {
+      session ? <Room session={session} headerCodeEl={headerCodeEl} headerExitEl={headerExitEl} exit={() => {
         clearGuest()
         const exitTo = () => {
           setInvite(parseInvite(location.search, location.hash))
