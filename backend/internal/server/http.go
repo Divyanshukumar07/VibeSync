@@ -103,7 +103,9 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			category, maximum := "api", 120
-			if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
+			if r.URL.Path == "/api/admin" && a.rooms.IsOwner(owner(r)) {
+				category = "host-admin"
+			} else if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
 				category, maximum = "entry", 20
 			} else if strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/") {
 				// Separate media segment/playlist quota sized from measured 10-viewer shared-IP

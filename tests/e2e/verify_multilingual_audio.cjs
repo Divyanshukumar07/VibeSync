@@ -143,7 +143,7 @@ async function seekTo(host, seconds) {
 function sampleProcStats() {
   try {
     const out = execSync(
-      'powershell -NoProfile -Command "Get-Process ffmpeg,VibeSync-test -ErrorAction SilentlyContinue | Select-Object Name,Id,CPU,WorkingSet64 | ConvertTo-Json -Compress"',
+      `powershell -NoProfile -Command "Get-Process ffmpeg,VibeSync-test -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq ${appPid} -or (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $_.Id)).ParentProcessId -eq ${appPid} } | Select-Object Name,Id,CPU,WorkingSet64 | ConvertTo-Json -Compress"`,
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
     ).trim()
     if (!out) return []
@@ -182,10 +182,11 @@ async function main() {
     }
     assert(native, 'failed to attach to VibeSync-test.exe')
     const host = native.contexts()[0].pages()[0]
-    let latestCompatGen = 0, latestMovieId = '', latestSeekRev = 0, guest1ViewerId = ''
+    let latestCompatGen = 0, latestMovieId = '', latestSeekRev = 0, guest1ViewerId = '', latestView
     host.on('websocket', ws => ws.on('framereceived', e => {
       try {
         const s = JSON.parse(e.payload)
+        if (s.movie && s.playback) latestView = s
         if (s.movie?.compat?.generation) latestCompatGen = s.movie.compat.generation
         if (s.movie?.id) latestMovieId = s.movie.id
         if (typeof s.playback?.seekRevision === 'number') latestSeekRev = s.playback.seekRevision
@@ -210,6 +211,18 @@ async function main() {
     async function joinGuest(name, opts = { viewport: { width: 1280, height: 720 } }) {
       const ctx = await chrome.newContext(opts)
       const page = await ctx.newPage()
+      if (process.argv.includes('--room')) await page.addInitScript(() => {
+        window.WebSocket = class extends WebSocket {
+          constructor(...args) {
+            super(...args)
+            if (!this.url.includes('/api/live')) return
+            window.live = this
+            this.addEventListener('message', e => {
+              if (window.skipLocked && JSON.parse(e.data).mediaPermissions === 'disable-both') e.stopImmediatePropagation()
+            })
+          }
+        }
+      })
       page.on('response', r => {
         if (r.url().includes('/api/media-session') && r.status() === 200 && name === 'GuestHindi') {
           r.json().then(j => { if (j?.viewer) guest1ViewerId = j.viewer }).catch(() => {})
@@ -221,6 +234,10 @@ async function main() {
       return { ctx, page }
     }
 
+    if (process.argv.includes('--room')) {
+      await require('./room_audio.cjs')({ host, appData, tools, mlDir, joinGuest, openMovie, setMediaMode,
+        ensureSettingsOpen, closeSettings, waitVideoReady, measureAudio, seekTo, wait, trackFFmpeg, view: () => latestView })
+    } else {
     // ------------------------------------------------------------------
     // SUITE 1: dual_eac3.mkv (H.264 + E-AC-3 English 440Hz + Hindi 880Hz)
     // ------------------------------------------------------------------
@@ -232,7 +249,7 @@ async function main() {
 
     // Default subtitles-only: dock-audio must be disabled on host & guest.
     const hostSnap0 = await getRawSnapshot(host)
-    assert.equal(hostSnap0.options.length, 2, `dual_eac3 expected 2 tracks: ${JSON.stringify(hostSnap0.options)}`)
+    assert.equal(hostSnap0.options.length, 1, 'locked selector only offers Follow Room Default')
     assert.equal(hostSnap0.disabled, true, 'host dock-audio should be disabled under subtitles-only')
     const g1Snap0 = await getRawSnapshot(g1)
     assert.equal(g1Snap0.disabled, true, 'guest dock-audio should be disabled under subtitles-only')
@@ -310,10 +327,11 @@ async function main() {
     }), { id: latestMovieId, gen: latestCompatGen, v: guest1ViewerId })
     assert.deepEqual(rev403, { pl: 403, seg: 403 }, `expected 403 after disable-both, got ${JSON.stringify(rev403)}`)
 
-    // Switch to audio-only -> saved preference a1 restores automatically (880 Hz), subtitles disabled.
+    // Option A: unlocking never restores the previous Hindi choice.
     await setMediaMode(host, 'audio-only', /Different Audio Only/i)
     await wait(2000)
-    const s1Restored = await measureAudio(g1, 880)
+    const s1Unlocked = await measureAudio(g1, 440)
+    assert.equal(s1Unlocked.selectedValue, '')
     assert.equal(await g1.getByLabel('Movie subtitles').isDisabled(), true, 'subtitles must stay disabled under audio-only')
     report.suites.dual_eac3 = {
       pre403, rev403,
@@ -322,7 +340,7 @@ async function main() {
       guestTimePreserved: { before: tBeforeSwitch, after: s1G1Hin.t, volume: s1G1Hin.volume },
       pausedSwitchBackHz: s1G1PausedBack.hz,
       seekFwd: s1SeekFwd, seekBack: s1SeekBack,
-      revokedHz: s1Revoked.hz, restoredHz: s1Restored.hz,
+      revokedHz: s1Revoked.hz, unlockedHz: s1Unlocked.hz,
       genBefore, genAfter: latestCompatGen,
     }
     console.log('SUITE1_DUAL_EAC3_PASS', JSON.stringify(report.suites.dual_eac3))
@@ -419,7 +437,7 @@ async function main() {
     await openMovie(host, path.join(mlDir, 'dup_nolang.mkv'))
     await waitVideoReady(host)
     await waitVideoReady(g1)
-    const dupOpts = (await getRawSnapshot(g1)).options
+    const dupOpts = (await getRawSnapshot(g1)).options.filter(o => o.value)
     assert.equal(dupOpts.length, 3, `dup_nolang expected 3 tracks: ${JSON.stringify(dupOpts)}`)
     assert.notEqual(dupOpts[0].text, dupOpts[1].text, `duplicate labels must differ: ${JSON.stringify(dupOpts)}`)
     assert(dupOpts[2].text.includes('Unknown'), `missing language must say Unknown: ${JSON.stringify(dupOpts)}`)
@@ -449,6 +467,7 @@ async function main() {
     const lgSeek = await measureAudio(g1, 880)
     report.suites.dual_longgop = { hostHz: lg0.hz, guestHz: lg1.hz, seekHz: lgSeek.hz, seekT: lgSeek.t }
     console.log('SUITE4_DUAL_LONGGOP_PASS', JSON.stringify(report.suites.dual_longgop))
+    }
 
     // Verify End room cleans up cache & FFmpeg cleanly.
     assert.equal(report.maxFFmpeg, 1, `expected maxFFmpeg === 1, observed ${report.maxFFmpeg}`)

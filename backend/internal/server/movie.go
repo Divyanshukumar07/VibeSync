@@ -94,7 +94,7 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 	}
 	defer a.limits.release(endpoint(r.RemoteAddr))
 	if strings.HasSuffix(asset, ".m3u8") {
-		snap, err := a.rooms.OpenCompatManifest(r.Context(), token, r.PathValue("id"), r.PathValue("gen"), asset)
+		snap, err := a.rooms.OpenCompatManifest(r.Context(), token, r.PathValue("id"), r.PathValue("gen"), asset, r.URL.Query().Get("audio"))
 		if err != nil {
 			writeCompatErr(w, err)
 			return

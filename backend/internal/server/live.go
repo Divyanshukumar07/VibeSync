@@ -159,6 +159,10 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				_ = a.limits.allow(ip, "voice-perm", 120, time.Now()) && sub.ApplyVoicePermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
+			case "default-audio":
+				if sub.IsHost() && a.limits.allow(ip, "default-audio", 120, time.Now()) {
+					_ = sub.ApplyDefaultAudio(cmd.MovieID, cmd.ID)
+				}
 			case "media-mode":
 				if !sub.IsHost() {
 					continue

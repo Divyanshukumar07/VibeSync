@@ -22,7 +22,7 @@ import {
 } from './zoom'
 import { activeSubtitleLines, MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
 import { DEFAULT_MEDIA_PERMISSIONS, resolveSubtitleDisplay, type MediaPermissions } from './mediaPermissions'
-import { findHlsAudioTrackIndex, formatAudioTrackOption, resolveEffectiveAudioTrack, trackIdFromHlsUrl } from './audioTracks'
+import { defaultAudioTrack, findHlsAudioTrackIndex, formatAudioTrackOption, personalTrack, resolveEffectiveAudioTrack, trackIdFromHlsUrl, type AudioChoice } from './audioTracks'
 import type HlsType from 'hls.js'
 import { MovieActions, type MovieActionsProps } from './MovieActions'
 import './movie.css'
@@ -98,15 +98,30 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   const [compatActive, setCompatActive] = useState(() => shouldUseCompat(movie.compat, initialRoute, 'initial'))
   const audioTracks = movie.compat?.audioTracks ?? []
   const isMultiAudio = Boolean(compatActive && movie.compat?.multiAudio && audioTracks.length >= 2)
-  const [savedAudioId, setSavedAudioId] = useState<string | null>(null)
+  const [choice, setChoice] = useState<AudioChoice | null>(null)
+  const [retryTrack, setRetryTrack] = useState('')
+  const audioLock = movie.compat?.audioLock ?? 0
+  const personalId = personalTrack(choice, movie.id, audioLock, audioTracks, mediaPermissions)
+  const roomAudio = defaultAudioTrack(audioTracks, movie.compat?.defaultAudio)
+  const followLabel = roomAudio ? `Follow Room Default (${formatAudioTrackOption(roomAudio)})` : 'No audio available'
   const [audioStatus, setAudioStatus] = useState('')
   const [audioError, setAudioError] = useState('')
   const [activeAudioId, setActiveAudioId] = useState('')
-  const effectiveAudio = resolveEffectiveAudioTrack(audioTracks, movie.compat?.defaultAudio, savedAudioId, mediaPermissions)
+  const effectiveAudio = resolveEffectiveAudioTrack(audioTracks, movie.compat?.defaultAudio, personalId, mediaPermissions)
   const audioAllowed = effectiveAudio.allowed
-  const desiredAudioRef = useRef({ id: effectiveAudio.effectiveTrackId, label: effectiveAudio.label })
-  desiredAudioRef.current = { id: effectiveAudio.effectiveTrackId, label: effectiveAudio.label }
-  const audioPolicyKey = isMultiAudio ? String(audioAllowed) : 'single'
+  useEffect(() => {
+    if (choice && !personalId) setChoice(null)
+  }, [choice, personalId])
+  // Restricted masters contain only one rendition. Reload only when that set
+  // changes or a missed lock invalidates the previously buffered audio.
+  const narrowed = audioAllowed && !!retryTrack && retryTrack === effectiveAudio.effectiveTrackId
+  useEffect(() => {
+    if (retryTrack && !narrowed) setRetryTrack('')
+  }, [retryTrack, narrowed])
+  const audioPolicyKey = isMultiAudio ? `${audioLock}:${audioAllowed && !narrowed ? 'all' : effectiveAudio.effectiveTrackId}` : 'single'
+  const desired = { id: effectiveAudio.effectiveTrackId, label: effectiveAudio.label, roomAudio, audioPolicyKey }
+  const desiredAudioRef = useRef(desired)
+  desiredAudioRef.current = desired
   const hlsRef = useRef<HlsType | null>(null)
   const nativeHlsRef = useRef(false)
   const compatOffsetRef = useRef(0)
@@ -637,7 +652,16 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     if (!v) return
     const remoteDesktop = !session.host && !!session.remote
     if (!session.host && !session.remote && !viewerId) return
-    const playlist = compatPlaylistUrl(movie.id, compatGen, !session.host && !session.remote ? viewerId : undefined, remoteDesktop)
+    const master = compatPlaylistUrl(movie.id, compatGen, !session.host && !session.remote ? viewerId : undefined, remoteDesktop)
+    const playlist = narrowed ? master + (master.includes('?') ? '&' : '?') + 'audio=' + encodeURIComponent(retryTrack) : master
+    const attachNative = () => {
+      nativeHlsRef.current = true
+      attachedGenRef.current = compatGen
+      compatOffsetRef.current = nextFallbackOffset
+      const url = new URL(playlist, window.location.href)
+      if (isMultiAudio) url.searchParams.set('audio', desiredAudioRef.current.id)
+      v.src = url.href
+    }
     let cancelled = false
     let transientRetries = 0
     let retryTimer = 0
@@ -668,8 +692,10 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         const hls = new Hls({
           enableWorker: false,
           lowLatencyMode: false,
-          maxBufferLength: 16,
-          maxMaxBufferLength: 32,
+          // A multi-audio client fetches separate audio and video fragments.
+          // Bound refill bursts when several viewers change policy together.
+          maxBufferLength: isMultiAudio ? 8 : 16,
+          maxMaxBufferLength: isMultiAudio ? 12 : 32,
           startPosition: initLocal,
           manifestLoadingMaxRetry: 6,
           levelLoadingMaxRetry: 6,
@@ -677,7 +703,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         })
         hlsRef.current = hls
         const syncDesiredAudio = () => {
-          if (cancelled || hlsRef.current !== hls || !hls.audioTracks?.length) return
+          if (cancelled || hlsRef.current !== hls || desiredAudioRef.current.audioPolicyKey !== audioPolicyKey || !hls.audioTracks?.length) return
           const targetIdx = findHlsAudioTrackIndex(hls.audioTracks, desiredAudioRef.current.id, desiredAudioRef.current.label)
           if (targetIdx >= 0 && hls.audioTrack !== targetIdx) {
             hls.audioTrack = targetIdx
@@ -690,6 +716,10 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_, data) => {
           if (cancelled || hlsRef.current !== hls) return
           const cur = hls.audioTracks[data.id]
+          if (desiredAudioRef.current.audioPolicyKey !== audioPolicyKey || trackIdFromHlsUrl(cur?.url) !== desiredAudioRef.current.id) {
+            syncDesiredAudio()
+            return
+          }
           setActiveAudioId(trackIdFromHlsUrl(cur?.url))
           setAudioStatus('')
           setAudioError('')
@@ -702,7 +732,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
           syncBuffered()
         })
         hls.on(Hls.Events.ERROR, (_, data) => {
-          if (cancelled) return
+          if (cancelled || desiredAudioRef.current.audioPolicyKey !== audioPolicyKey) return
           const code = data.response?.code
           const isAudioErr =
             data.details === Hls.ErrorDetails.AUDIO_TRACK_LOAD_ERROR ||
@@ -710,15 +740,17 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
             (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR && data.frag?.type === 'audio')
           if (isAudioErr) {
             if (code === 403) {
-              // Host likely revoked alternate audio before the snapshot arrived; reload master quietly.
+              // Do not reload with obsolete permissions while the new snapshot is in flight.
+              setChoice(null)
               setAudioStatus('')
-              setAudioError('Alternate audio was disabled by the host.')
-              hls.loadSource(playlist)
+              setAudioError('Audio access changed. Following the room default.')
               return
             }
             if (data.fatal && hls.audioTracks?.length) {
-              const defIdx = hls.audioTracks.findIndex(t => t.default)
+              const fallback = desiredAudioRef.current.roomAudio
+              const defIdx = findHlsAudioTrackIndex(hls.audioTracks, fallback?.id ?? '')
               if (defIdx >= 0 && hls.audioTrack !== defIdx) {
+                setChoice(null)
                 setAudioError('Selected audio track failed to load. Switching to room default.')
                 setAudioStatus('')
                 hls.audioTrack = defIdx
@@ -743,20 +775,14 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         hls.loadSource(playlist)
         hls.attachMedia(v)
       } else if (engine === 'native') {
-        nativeHlsRef.current = true
-        attachedGenRef.current = compatGen
-        compatOffsetRef.current = nextFallbackOffset
-        v.src = playlist
+        attachNative()
       } else {
         playbackFailed('This device does not support compatible audio playback (HLS/MSE).')
       }
     }).catch(() => {
       if (cancelled || video.current !== v || failed.current) return
       if (canPlayNativeHls(v)) {
-        nativeHlsRef.current = true
-        attachedGenRef.current = compatGen
-        compatOffsetRef.current = nextFallbackOffset
-        v.src = playlist
+        attachNative()
       } else {
         playbackFailed('Could not load audio compatibility player.')
       }
@@ -771,6 +797,17 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   }, [compatActive, movie.compat?.available, compatGen, movie.id, src, session, viewerId, error, playbackFailed, audioPolicyKey])
   // Switch viewer-local audio rendition in place without touching video, clock, or other viewers.
   useEffect(() => {
+    const v = video.current
+    if (nativeHlsRef.current && isMultiAudio && v?.src) {
+      const url = new URL(v.src)
+      if (url.searchParams.get('audio') !== effectiveAudio.effectiveTrackId) {
+        url.searchParams.set('audio', effectiveAudio.effectiveTrackId)
+        applied.current = -1
+        mediaSeek.current = null
+        v.src = url.href
+      }
+      return
+    }
     const hls = hlsRef.current
     if (!hls || !isMultiAudio || !hls.audioTracks?.length) return
     const targetIdx = findHlsAudioTrackIndex(hls.audioTracks, effectiveAudio.effectiveTrackId, effectiveAudio.label)
@@ -778,10 +815,28 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
       setAudioStatus('Switching audio…')
       setAudioError('')
       hls.audioTrack = targetIdx
+      // hls.js flushes the old audio before the new rendition arrives. If the
+      // decoder then stops advancing, retry once with only the requested track
+      // in this viewer's master. A new intent or policy cancels the check.
+      if (!v || narrowed) return
+      let previous = v.currentTime
+      let checks = 0
+      const timer = window.setInterval(() => {
+        const stuck = !v.paused && !v.seeking && v.readyState < 3 && Math.abs(v.currentTime - previous) < 0.05
+        previous = v.currentTime
+        if (++checks >= 3 || stuck && checks >= 2) {
+          window.clearInterval(timer)
+          if (stuck && hlsRef.current === hls && desiredAudioRef.current.id === effectiveAudio.effectiveTrackId &&
+              desiredAudioRef.current.audioPolicyKey === audioPolicyKey) {
+            setRetryTrack(effectiveAudio.effectiveTrackId)
+          }
+        }
+      }, 1200)
+      return () => window.clearInterval(timer)
     } else if (targetIdx >= 0) {
       setActiveAudioId(trackIdFromHlsUrl(hls.audioTracks[targetIdx]?.url))
     }
-  }, [isMultiAudio, effectiveAudio.effectiveTrackId, effectiveAudio.label, audioPolicyKey, compatGen])
+  }, [isMultiAudio, effectiveAudio.effectiveTrackId, effectiveAudio.label, audioPolicyKey, compatGen, narrowed])
   useEffect(() => {
     const tracks = video.current?.textTracks
     if (!tracks || !info?.subtitles) return
@@ -1094,26 +1149,29 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
           </div>}
           <div className="dock-secondary">
             {!error && <>
-              {isMultiAudio && <select
-                className="dock-audio"
-                aria-label="Audio language"
+              {isMultiAudio && <label className="dock-audio">
+                <span>My Audio · {effectiveAudio.label}</span>
+                <select
+                aria-label="My Audio"
                 data-testid="audio-language-select"
                 data-active-audio={activeAudioId}
-                value={effectiveAudio.effectiveTrackId}
+                value={personalId}
                 disabled={!audioAllowed}
-                title={audioAllowed ? (audioStatus || 'Audio language') : 'Alternate audio disabled by host'}
+                title={audioStatus || (personalId ? effectiveAudio.label : followLabel)}
                 onChange={e => {
                   if (!audioAllowed) return
                   const nextId = e.target.value
                   setAudioError('')
-                  setSavedAudioId(nextId)
+                  setChoice(nextId ? { movieId: movie.id, lock: audioLock, id: nextId } : null)
                 }}>
-                {audioTracks.map(t => (
+                <option value="">{followLabel}</option>
+                {audioAllowed && audioTracks.map(t => (
                   <option key={t.id} value={t.id}>
-                    {formatAudioTrackOption(t)}{!audioAllowed && t.id === effectiveAudio.effectiveTrackId ? ' (default)' : ''}
+                    {formatAudioTrackOption(t)}
                   </option>
                 ))}
-              </select>}
+                </select>
+              </label>}
               <input ref={subInputRef} type="file" accept=".srt,.vtt,text/vtt" hidden disabled={!subtitlesAllowed} aria-label="External subtitle file"
                 onChange={e => {
                   const file = e.target.files?.[0]

@@ -38,16 +38,16 @@ type Member struct {
 }
 
 type View struct {
-	Notifications []Notification `json:"notifications,omitempty"`
-	Playback      *Playback      `json:"playback,omitempty"`
+	Notifications    []Notification   `json:"notifications,omitempty"`
+	Playback         *Playback        `json:"playback,omitempty"`
 	Control          *Control         `json:"control,omitempty"`
 	Chat             *ChatState       `json:"chat,omitempty"`
 	Voice            *VoiceState      `json:"voice,omitempty"`
 	MediaPermissions MediaPermissions `json:"mediaPermissions,omitempty"`
 	Movie            *Movie           `json:"movie,omitempty"`
-	Status        string         `json:"status"`
-	Self          string         `json:"self,omitempty"`
-	Members       []Member       `json:"members,omitempty"`
+	Status           string           `json:"status"`
+	Self             string           `json:"self,omitempty"`
+	Members          []Member         `json:"members,omitempty"`
 	// Host-only fields.
 	Code     string   `json:"code,omitempty"`
 	Approval bool     `json:"approval,omitempty"`
@@ -55,6 +55,7 @@ type View struct {
 }
 
 type Command struct {
+	MovieID  string           `json:"movieId,omitempty"`
 	Action   string           `json:"action"`
 	ID       string           `json:"id"`
 	Approval *bool            `json:"approval"`
@@ -307,6 +308,8 @@ func (s *Store) Admin(token string, c Command) error {
 		s.event(logs.PermissionChanged, "Join approval", "host")
 	case "media-mode":
 		return s.setMediaModeLocked(c.Mode)
+	case "default-audio":
+		return s.setDefaultAudioLocked(c.MovieID, c.ID)
 	case "accept", "reject":
 		for _, p := range s.people {
 			if p.ID == c.ID && p.status == "pending" {

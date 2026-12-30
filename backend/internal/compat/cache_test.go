@@ -9,6 +9,32 @@ import (
 	"time"
 )
 
+func TestStatsDuringSessionMaintenance(t *testing.T) {
+	eng := &Engine{limitMiB: DefaultCacheMiB, drainingBytes: 12}
+	s := &Session{engine: eng}
+	eng.active = s
+	// Match maintenance's lock order. Stats must release the engine lock
+	// before waiting for the active session to finish measuring segments.
+	s.mu.Lock()
+	stats := make(chan CacheStats, 1)
+	go func() { stats <- eng.Stats() }()
+	time.Sleep(50 * time.Millisecond)
+	if !eng.mu.TryLock() {
+		s.mu.Unlock()
+		t.Fatal("Stats holds the engine lock while waiting for the session")
+	}
+	eng.mu.Unlock()
+	s.mu.Unlock()
+	select {
+	case st := <-stats:
+		if st.UsedBytes != 12 || st.CacheLimitMiB != DefaultCacheMiB {
+			t.Fatal(st)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stats blocked")
+	}
+}
+
 func TestConfigPersistenceAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "VibeSync", "config.json")

@@ -153,22 +153,23 @@ func TestMultiAudioProbeAndSharedVideoSession(t *testing.T) {
 	defer cancel()
 
 	// Policy denied: only default audio advertised, non-default playlist and segments rejected with ErrForbidden.
-	mDeny, err := sess.OpenAssetManifest(ctx, "g1", "index.m3u8", false)
+	mDeny, err := sess.OpenAssetManifest(ctx, "g1", "index.m3u8", AudioPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(mDeny.Body), `URI="a0.m3u8"`) || strings.Contains(string(mDeny.Body), `URI="a1.m3u8"`) {
 		t.Fatalf("denied master leaked alternate tracks: %s", mDeny.Body)
 	}
-	if _, err := sess.OpenAssetManifest(ctx, "g1", "a1.m3u8", false); err != ErrForbidden {
+	if _, err := sess.OpenAssetManifest(ctx, "g1", "a1.m3u8", AudioPolicy{}); err != ErrForbidden {
 		t.Fatalf("expected ErrForbidden for a1.m3u8 when denied, got %v", err)
 	}
-	if _, err := sess.AcquireAssetWithPolicy("g1", "a2-seg-00000.m4s", false); err != ErrForbidden {
+	if _, err := sess.AcquireAssetWithPolicy("g1", "a2-seg-00000.m4s", AudioPolicy{}); err != ErrForbidden {
 		t.Fatalf("expected ErrForbidden for a2-seg-00000.m4s when denied, got %v", err)
 	}
 
 	// Policy allowed: master lists all 3 tracks; video + a0 + a1 + a2 playlists and segments all serve cleanly.
-	mAllow, err := sess.OpenAssetManifest(ctx, "g1", "index.m3u8", true)
+	all := AudioPolicy{AllowAlternate: true}
+	mAllow, err := sess.OpenAssetManifest(ctx, "g1", "index.m3u8", all)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +179,7 @@ func TestMultiAudioProbeAndSharedVideoSession(t *testing.T) {
 		}
 	}
 	for _, pl := range []string{"video.m3u8", "a0.m3u8", "a1.m3u8", "a2.m3u8"} {
-		snap, err := sess.OpenAssetManifest(ctx, "g1", pl, true)
+		snap, err := sess.OpenAssetManifest(ctx, "g1", pl, all)
 		if err != nil {
 			t.Fatalf("OpenAssetManifest(%s): %v", pl, err)
 		}
@@ -188,7 +189,7 @@ func TestMultiAudioProbeAndSharedVideoSession(t *testing.T) {
 	}
 	// Pin one segment per rendition and confirm disk ledger includes audio + video.
 	for _, asset := range []string{"v-init-0.mp4", "v-seg-00000.m4s", "a0-init-0.mp4", "a0-seg-00000.m4s", "a1-init-0.mp4", "a1-seg-00000.m4s", "a2-init-0.mp4", "a2-seg-00000.m4s"} {
-		h, err := sess.AcquireAssetWithPolicy("g1", asset, true)
+		h, err := sess.AcquireAssetWithPolicy("g1", asset, all)
 		if err != nil {
 			t.Fatalf("AcquireAssetWithPolicy(%s): %v", asset, err)
 		}

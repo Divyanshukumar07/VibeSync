@@ -338,22 +338,25 @@ func (e *Engine) engineOverheadBytes() int64 {
 	return e.drainingBytes + e.rootOverheadBytes
 }
 
-func (e *Engine) totalTrackedBytesLocked() int64 {
-	var total int64
-	if e.active != nil {
-		total += e.active.cacheBytes()
-	}
-	total += e.drainingBytes + e.rootOverheadBytes
-	return total
-}
-
 func (e *Engine) TotalTrackedBytes() int64 {
 	if e == nil {
 		return 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.totalTrackedBytesLocked()
+	// Maintenance already takes session -> engine. Never wait for a
+	// session while holding the engine mutex, including during replacement.
+	for {
+		e.mu.Lock()
+		sess := e.active
+		e.mu.Unlock()
+		used := sess.CacheBytes()
+		e.mu.Lock()
+		current := e.active == sess
+		used += e.drainingBytes + e.rootOverheadBytes
+		e.mu.Unlock()
+		if current {
+			return used
+		}
+	}
 }
 
 // CacheStats returns current cache usage, configured/effective limits, budget constraints, and worker status.
@@ -367,11 +370,11 @@ func (e *Engine) Stats() CacheStats {
 		}
 	}
 	e.mu.Lock()
-	used := e.totalTrackedBytesLocked()
 	mib := e.limitMiB
 	sess := e.active
 	loc := e.cacheRoot
 	e.mu.Unlock()
+	used := e.TotalTrackedBytes()
 	configured, effective, lowDisk := e.effectiveLimitInfo(used)
 	st := CacheStats{
 		UsedBytes:            used,
@@ -504,8 +507,8 @@ func (e *Engine) ClearUnusedCache() ClearResult {
 
 	e.mu.Lock()
 	e.refreshRootOverheadLocked()
-	remaining := e.totalTrackedBytesLocked()
 	e.mu.Unlock()
+	remaining := e.TotalTrackedBytes()
 	return ClearResult{
 		ReclaimedBytes:       reclaimed,
 		RemainingUsedBytes:   remaining,
@@ -2396,12 +2399,15 @@ func (s *Session) CacheBytes() int64 {
 
 // OpenManifest returns a viewer-agnostic rendered sliding playlist snapshot and typed errors.
 func (s *Session) OpenManifest(ctx context.Context, genToken string) (ManifestSnapshot, error) {
-	return s.OpenAssetManifest(ctx, genToken, "index.m3u8", true)
+	if s == nil {
+		return ManifestSnapshot{}, ErrUnavailable
+	}
+	return s.OpenAssetManifest(ctx, genToken, "index.m3u8", AudioPolicy{AllowAlternate: true, DefaultIndex: s.info.DefaultAudio})
 }
 
 // OpenAssetManifest serves index.m3u8 (master playlist for multi-audio, sliding media
 // playlist for legacy single-audio), video.m3u8, or a{k}.m3u8 with strict host policy gating.
-func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string, allowAudio bool) (ManifestSnapshot, error) {
+func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string, policy AudioPolicy) (ManifestSnapshot, error) {
 	if s == nil {
 		return ManifestSnapshot{}, ErrUnavailable
 	}
@@ -2431,7 +2437,7 @@ func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string,
 				s.mu.Unlock()
 				return ManifestSnapshot{}, ErrNotFound
 			}
-			if !allowAudio && audioIdx != s.info.DefaultAudio {
+			if !policy.Allows(audioIdx) {
 				s.mu.Unlock()
 				return ManifestSnapshot{}, ErrForbidden
 			}
@@ -2450,11 +2456,11 @@ func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string,
 		if g.multiAudio {
 			switch {
 			case asset == "index.m3u8":
-				def := s.info.DefaultAudio
+				def := policy.DefaultIndex
 				defReady := def >= 0 && def < len(g.audio) && len(g.audio[def].published) > 0
 				if len(g.published) > 0 && defReady {
 					g.lastRead = time.Now()
-					snap := renderMasterPlaylist(s.info.AudioTracks, def, allowAudio, s.avgBps)
+					snap := renderMasterPlaylist(s.info.AudioTracks, def, policy.AllowAlternate, s.avgBps)
 					snap.Generation = g.id
 					snap.WindowStart = g.windowStart
 					snap.WindowEnd = g.windowEnd
@@ -2522,11 +2528,11 @@ func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string,
 // AcquireAsset opens and pins an immutable init or segment file so eviction cannot
 // remove it until SegmentHandle.Close() runs.
 func (s *Session) AcquireAsset(genToken, asset string) (*SegmentHandle, error) {
-	return s.AcquireAssetWithPolicy(genToken, asset, true)
+	return s.AcquireAssetWithPolicy(genToken, asset, AudioPolicy{AllowAlternate: true})
 }
 
 // AcquireAssetWithPolicy enforces host Media Permissions for non-default audio renditions.
-func (s *Session) AcquireAssetWithPolicy(genToken, asset string, allowAudio bool) (*SegmentHandle, error) {
+func (s *Session) AcquireAssetWithPolicy(genToken, asset string, policy AudioPolicy) (*SegmentHandle, error) {
 	if s == nil {
 		return nil, ErrUnavailable
 	}
@@ -2587,7 +2593,7 @@ func (s *Session) AcquireAssetWithPolicy(genToken, asset string, allowAudio bool
 				s.mu.Unlock()
 				return nil, ErrNotFound
 			}
-			if !allowAudio && k != s.info.DefaultAudio {
+			if !policy.Allows(k) {
 				s.mu.Unlock()
 				return nil, ErrForbidden
 			}

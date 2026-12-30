@@ -101,7 +101,10 @@
   text-shadow: 0 1px 2px #000;
 }
 .movie-controls .dock-subs { max-width: 126px }
-.movie-controls .dock-audio { max-width: 132px }
+.movie-controls .dock-audio { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; min-width: 90px; max-width: 160px; gap: 1px; font-size: 10px }
+.movie-controls .dock-audio span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.movie-controls .dock-audio select { min-width: 0; width: 100%; min-height: 30px; padding: 3px 5px; text-overflow: ellipsis }
+.movie-controls .dock-audio select:disabled { opacity: 1; color: inherit }
 
 /* Browser & Wails native fullscreen wrap .watch-shell (video + side chat + controls + overlays). */
 html.native-fullscreen:has(.watch-shell), html:fullscreen:has(.watch-shell) { overflow: hidden; background: #000 }

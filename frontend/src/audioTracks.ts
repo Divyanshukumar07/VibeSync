@@ -1,4 +1,4 @@
-// Pure helpers for SRS v2.7 Phase 3A independent multilingual audio selection.
+// Viewer-local choices are scoped to a movie and the last server revocation.
 // Switching a viewer's audio track never alters room playback state, other viewers,
 // volume, subtitle selection, or server FFmpeg processes.
 import type { MediaPermissions } from './mediaPermissions'
@@ -41,11 +41,14 @@ export function formatAudioTrackOption(track: AudioTrack): string {
   return track.label || track.title || track.language || `Track ${track.index + 1}`
 }
 
-/**
- * Resolve which audio rendition this viewer should actually play under the active
- * host Media Permissions policy, without erasing the viewer's saved preference so
- * it restores cleanly when the host re-enables alternate audio.
- */
+export type AudioChoice = { movieId: string; lock: number; id: string }
+
+export function personalTrack(choice: AudioChoice | null, movieId: string, lock: number,
+  tracks: readonly AudioTrack[], mode: MediaPermissions): string {
+  if (!choice || choice.movieId !== movieId || choice.lock !== lock || !isAlternateAudioAllowed(mode)) return ''
+  return tracks.some(t => t.id === choice.id) ? choice.id : ''
+}
+
 export function resolveEffectiveAudioTrack(
   tracks: readonly AudioTrack[] | undefined,
   defaultAudio: number | undefined,
@@ -113,7 +116,7 @@ export function findHlsAudioTrackIndex(
   if (!hlsTracks.length || !targetTrackId) return -1
   const byUrl = hlsTracks.findIndex(t => trackIdFromHlsUrl(t.url) === targetTrackId)
   if (byUrl >= 0) return byUrl
-  if (targetLabel) {
+  if (targetLabel && hlsTracks.every(t => !trackIdFromHlsUrl(t.url))) {
     const byName = hlsTracks.findIndex(t => (t.name ?? '').trim() === targetLabel.trim())
     if (byName >= 0) return byName
   }

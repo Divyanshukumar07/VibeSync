@@ -425,6 +425,8 @@ html:fullscreen .watch-shell .movie-screen .quiet-indicators:not(:empty),
   white-space: nowrap;
   border: 0;
 }
+.settings-section .room-audio { display: grid; gap: 6px; margin-top: 12px; min-width: 0; grid-template-columns: minmax(0, 1fr) }
+.room-audio select { width: 100%; min-width: 0; margin: 0; text-overflow: ellipsis }
 .media-modes {
   border: 0;
   margin: 0;

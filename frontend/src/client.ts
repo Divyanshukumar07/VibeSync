@@ -33,6 +33,8 @@ export type MovieCompat = {
   state?: string
   multiAudio?: boolean
   defaultAudio?: number
+  defaultAudioTrackId?: string
+  audioLock?: number
   audioTracks?: AudioTrack[]
 }
 
@@ -85,6 +87,7 @@ export type PlaybackCommand =
   | { action: 'play' | 'pause' | 'toggle' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
   | { action: 'control-all' | 'chat-all' | 'voice-all'; allowed: boolean }
   | { action: 'media-mode'; mode: MediaPermissions }
+  | { action: 'default-audio'; movieId: string; id: string }
   | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive'; id: string; allowed: boolean | null }
   | { action: 'playback-error' }
 

@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { desktop, post, type CacheStats, type ClearCacheResult, type Member, type PlaybackCommand, type Session, type View } from './client'
 import type { IndicatorPrefs } from './indicator'
 import { MEDIA_PERMISSION_OPTIONS, mediaPermissionLabel, normalizeMediaPermissions } from './mediaPermissions'
+import { defaultAudioTrack, formatAudioTrackOption } from './audioTracks'
 
 function formatMiB(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MiB`
@@ -84,6 +85,9 @@ export function RoomSettingsPanel({
   onIndicatorPrefsChange?: (prefs: IndicatorPrefs) => void
 }) {
   const waiting = view.waiting ?? []
+  const audio = view.movie?.compat
+  const tracks = audio?.audioTracks ?? []
+  const roomAudio = defaultAudioTrack(tracks, audio?.defaultAudio)
   const [cacheStats, setCacheStats] = useState<CacheStats>()
   const [cacheBusy, setCacheBusy] = useState(false)
   const [cacheNote, setCacheNote] = useState('')
@@ -191,6 +195,17 @@ export function RoomSettingsPanel({
             </label>
           })}
         </fieldset>
+        {audio?.multiAudio && roomAudio && (session.host ? <>
+          <label className="room-audio">Audio for Everyone (Room Default)
+            <select data-testid="room-audio-select" disabled={disabled} value={roomAudio.id}
+              onChange={e => onSendPlayback({ action: 'default-audio', movieId: view.movie!.id, id: e.target.value })}>
+              {tracks.map(t => <option key={t.id} value={t.id}>
+                {formatAudioTrackOption(t)} · {t.codec.toUpperCase()} · Track {t.index + 1}
+              </option>)}
+            </select>
+          </label>
+          <p className="settings-note">Everyone follows this audio unless personal switching is allowed and they choose another track.</p>
+        </> : <p className="settings-note" data-testid="room-audio-default">Room default: {formatAudioTrackOption(roomAudio)}</p>)}
         <p className="settings-note" data-testid="media-permissions-note">
           {session.host
             ? 'Room policy only (not DRM). Available audio and subtitle options depend on tracks inside the movie.'

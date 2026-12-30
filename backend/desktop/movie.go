@@ -26,6 +26,13 @@ func (d *Desktop) movie(w http.ResponseWriter, r *http.Request) {
 		remotePath = "/api/movie/" + sub
 	} else if desktopCompatPattern.MatchString(sub) || desktopSubtitlePattern.MatchString(sub) {
 		remotePath = "/api/movie/" + sub
+		if audio := r.URL.Query().Get("audio"); audio != "" && strings.HasSuffix(sub, "/index.m3u8") {
+			if len(audio) != 2 || audio[0] != 'a' || audio[1] < '0' || audio[1] > '7' {
+				http.NotFound(w, r)
+				return
+			}
+			remotePath += "?audio=" + audio
+		}
 	} else {
 		http.NotFound(w, r)
 		return

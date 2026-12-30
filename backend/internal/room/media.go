@@ -44,6 +44,12 @@ func (s *Store) setMediaModeLocked(mode MediaPermissions) error {
 	if s.effectiveMediaMode() == mode {
 		return nil
 	}
+	if s.effectiveMediaMode().AllowAudio() && !mode.AllowAudio() && s.movie != nil && s.movie.Compat != nil && s.movie.Compat.MultiAudio {
+		// A reconnect or coalesced notification can skip the whole locked interval.
+		cp := *s.movie.Compat
+		cp.AudioLock++
+		s.movie.Compat = &cp
+	}
 	s.mediaMode = mode
 	s.event(logs.PermissionChanged, "Media permissions", "")
 	s.notify()
@@ -60,4 +66,32 @@ func (sub *Subscription) ApplyMediaPermissions(mode MediaPermissions) error {
 		return ErrDenied
 	}
 	return s.setMediaModeLocked(mode)
+}
+
+func (sub *Subscription) ApplyDefaultAudio(movieID, trackID string) error {
+	s, p := sub.store, sub.person
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub.closed || p.status != "admitted" || !p.Host || !s.isOwner(p.token) {
+		return ErrDenied
+	}
+	return s.setDefaultAudioLocked(movieID, trackID)
+}
+
+func (s *Store) setDefaultAudioLocked(movieID, trackID string) error {
+	if s.movie == nil || s.movie.ID != movieID || s.movie.Compat == nil || !s.movie.Compat.MultiAudio {
+		return ErrAction
+	}
+	cp := *s.movie.Compat
+	for i, track := range cp.AudioTracks {
+		if track.ID == trackID && trackID != "" {
+			if cp.DefaultAudio != i {
+				cp.DefaultAudio, cp.DefaultAudioTrackID = i, track.ID
+				s.movie.Compat = &cp
+				s.notify()
+			}
+			return nil
+		}
+	}
+	return ErrAction
 }

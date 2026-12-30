@@ -17,17 +17,27 @@ import (
 
 const MaxAudioTracks = 8
 
+// AudioPolicy is a room snapshot, independent of the encoder and its generations.
+type AudioPolicy struct {
+	AllowAlternate bool
+	DefaultIndex   int
+}
+
+func (p AudioPolicy) Allows(index int) bool {
+	return p.AllowAlternate || index == p.DefaultIndex
+}
+
 // AudioTrack describes a discovered source audio stream suitable for independent HLS renditions.
 // StreamIdx is unexported so raw container indices stay internal.
 type AudioTrack struct {
-	ID         string  `json:"id"`                   // stable rendition ID ("a0", "a1", ...)
-	Index      int     `json:"index"`                // 0-based audio ordinal for FFmpeg -map 0:a:<index>
-	StreamIdx  int     `json:"-"`                    // raw container stream index
-	Codec      string  `json:"codec"`                // lowercase ffprobe codec_name
-	Language   string  `json:"language,omitempty"`   // cleaned ISO tag when present
-	Title      string  `json:"title,omitempty"`      // cleaned title tag when present
-	Label      string  `json:"label"`                // unique disambiguated UI label
-	Default    bool    `json:"default,omitempty"`    // ffprobe disposition.default == 1
+	ID         string  `json:"id"`                 // stable rendition ID ("a0", "a1", ...)
+	Index      int     `json:"index"`              // 0-based audio ordinal for FFmpeg -map 0:a:<index>
+	StreamIdx  int     `json:"-"`                  // raw container stream index
+	Codec      string  `json:"codec"`              // lowercase ffprobe codec_name
+	Language   string  `json:"language,omitempty"` // cleaned ISO tag when present
+	Title      string  `json:"title,omitempty"`    // cleaned title tag when present
+	Label      string  `json:"label"`              // unique disambiguated UI label
+	Default    bool    `json:"default,omitempty"`  // ffprobe disposition.default == 1
 	Channels   int     `json:"channels,omitempty"`
 	SampleRate int     `json:"sampleRate,omitempty"`
 	StartTime  float64 `json:"startTime,omitempty"`
