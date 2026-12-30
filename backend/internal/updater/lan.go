@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"vibesync/internal/version"
@@ -41,6 +42,7 @@ var (
 
 type peerTokenEntry struct {
 	token     string
+	boundIP   netip.Addr
 	expiresAt time.Time
 }
 
@@ -58,9 +60,17 @@ func randomPeerToken() string {
 // IssuePeerSession mints a short-lived, read-only, update-scoped token for an eligible LAN desktop peer.
 // This token grants ZERO room membership, ZERO movie access, and ZERO host/admin privileges.
 func (s *Service) IssuePeerSession() string {
+	return s.IssuePeerSessionForIP(netip.Addr{})
+}
+
+// IssuePeerSessionForIP mints an update-scoped token bound to the requesting peer's TCP IP address.
+func (s *Service) IssuePeerSessionForIP(boundIP netip.Addr) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	return s.issuePeerSessionLocked(boundIP, s.now())
+}
+
+func (s *Service) issuePeerSessionLocked(boundIP netip.Addr, now time.Time) string {
 	s.prunePeerTokensLocked(now)
 	if len(s.peerTokens) >= maxPeerTokens {
 		// Evict oldest expiring token to remain strictly bounded in RAM.
@@ -73,12 +83,20 @@ func (s *Service) IssuePeerSession() string {
 		s.peerTokens = append(s.peerTokens[:oldest], s.peerTokens[oldest+1:]...)
 	}
 	tok := randomPeerToken()
-	s.peerTokens = append(s.peerTokens, peerTokenEntry{token: tok, expiresAt: now.Add(peerTokenTTL)})
+	if boundIP.IsValid() {
+		boundIP = boundIP.Unmap()
+	}
+	s.peerTokens = append(s.peerTokens, peerTokenEntry{token: tok, boundIP: boundIP, expiresAt: now.Add(peerTokenTTL)})
 	return tok
 }
 
 // ValidPeerToken checks whether a bearer token is a currently valid update-scoped peer token.
 func (s *Service) ValidPeerToken(token string) bool {
+	return s.ValidPeerTokenForIP(token, netip.Addr{})
+}
+
+// ValidPeerTokenForIP enforces that IP-bound tokens can only be used from the issuing peer's TCP IP.
+func (s *Service) ValidPeerTokenForIP(token string, callerIP netip.Addr) bool {
 	if token == "" {
 		return false
 	}
@@ -86,8 +104,14 @@ func (s *Service) ValidPeerToken(token string) bool {
 	defer s.mu.Unlock()
 	now := s.now()
 	s.prunePeerTokensLocked(now)
+	if callerIP.IsValid() {
+		callerIP = callerIP.Unmap()
+	}
 	for _, entry := range s.peerTokens {
 		if len(entry.token) == len(token) && subtle.ConstantTimeCompare([]byte(entry.token), []byte(token)) == 1 {
+			if entry.boundIP.IsValid() && callerIP.IsValid() && entry.boundIP != callerIP {
+				return false
+			}
 			return true
 		}
 	}
@@ -199,7 +223,24 @@ func (s *Service) OpenPackageForPeer(packageID string) (*os.File, CachedPackage,
 		release()
 		return nil, CachedPackage{}, nil, err
 	}
-	return f, pkg, release, nil
+	s.mu.Lock()
+	s.packages.pin(packageID)
+	s.mu.Unlock()
+	var once sync.Once
+	releasePinned := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			var revMap map[string]Revocation
+			if s.cached != nil {
+				revMap = revocationMap(s.cached.Policy.Revocations)
+			}
+			s.packages.unpin(packageID, revMap)
+			s.refreshCacheStatsLocked()
+			s.mu.Unlock()
+			release()
+		})
+	}
+	return f, pkg, releasePinned, nil
 }
 
 // LANRateLimit returns the per-transfer streaming rate limit in bytes/sec (0 disables throttling).
@@ -208,6 +249,49 @@ func (s *Service) LANRateLimit() int64 {
 		return DefaultLANRateBytes
 	}
 	return s.lanRateBytes
+}
+
+// EvaluateHostCreateCompatibility checks whether this desktop host may create a NEW room
+// under trusted signed policy. Offline matching-version hosts are allowed cleanly; revoked
+// or outdated hosts behind a verified approved target return Blocked=true only when the
+// test-only MandatoryBlockEnabled flag is active (production default stays false).
+func (s *Service) EvaluateHostCreateCompatibility() (RoomCompatibility, *UpdateOffer) {
+	s.mu.Lock()
+	installed := s.installed
+	localVP := s.cached
+	status := s.status
+	revMap := map[string]Revocation{}
+	if localVP != nil {
+		revMap = revocationMap(localVP.Policy.Revocations)
+	}
+	required := normalizeVer(installed.AppVersion)
+	source := status.Source
+	if localVP != nil {
+		if target, ok := selectTarget(localVP.Policy, installed); ok {
+			if cmp, err := version.CompareSemVer(target.Version, required); err == nil && cmp > 0 {
+				required = normalizeVer(target.Version)
+			}
+		}
+	}
+	pkg, _, hasPkg := s.packages.latestMatching(installed.Channel, installed.Platform, installed.Arch, revMap)
+	s.mu.Unlock()
+
+	hostVer := normalizeVer(installed.AppVersion)
+	if _, isRev := revMap[hostVer]; isRev {
+		return s.mismatchWithOffer(required, hostVer, source, fmt.Sprintf("Cannot host a new room: installed v%s is revoked by publisher policy; upgrade to v%s.", hostVer, required), hasPkg, pkg)
+	}
+	if cmp, err := version.CompareSemVer(hostVer, required); err == nil && cmp < 0 {
+		reason := fmt.Sprintf("Update required before hosting a new room: installed v%s must upgrade to approved v%s.", hostVer, required)
+		return s.mismatchWithOffer(required, hostVer, source, reason, hasPkg, pkg)
+	}
+	return RoomCompatibility{
+		Compatible:            true,
+		RequiredVersion:       required,
+		InstalledVersion:      hostVer,
+		MandatoryBlockEnabled: s.mandatoryBlock,
+		Blocked:               false,
+		Source:                source,
+	}, nil
 }
 
 // EvaluateJoinCompatibility checks a native desktop join request against trusted signed
@@ -350,6 +434,49 @@ func (s *Service) mismatchWithOffer(required, peerVer string, source SourceKind,
 		Source:                source,
 		Reason:                reason,
 	}, offer
+}
+
+// FetchAndVerifyPeerManifest retrieves non-secret signed update metadata BEFORE room
+// admission or pairing and independently verifies its publisher signature.
+func (s *Service) FetchAndVerifyPeerManifest(ctx context.Context, peerBaseURL string) (PeerAdvertisement, *VerifiedPolicy, error) {
+	u, err := validateLANPeerBaseURL(peerBaseURL, s.allowInsecureLANTest())
+	if err != nil {
+		return PeerAdvertisement{}, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String()+"/api/update/peer/manifest", nil)
+	if err != nil {
+		return PeerAdvertisement{}, nil, err
+	}
+	res, err := s.lanClient().Do(req)
+	if err != nil {
+		return PeerAdvertisement{}, nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return PeerAdvertisement{}, nil, fmt.Errorf("peer manifest returned HTTP %d", res.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, MaxPolicyBytes*2))
+	if err != nil {
+		return PeerAdvertisement{}, nil, err
+	}
+	var adv PeerAdvertisement
+	if err := json.Unmarshal(raw, &adv); err != nil {
+		return PeerAdvertisement{}, nil, ErrInvalidPolicy
+	}
+	if adv.Policy == nil {
+		return adv, nil, ErrUntrustedPeerClaim
+	}
+	s.mu.Lock()
+	ts := s.trust
+	installed := s.installed
+	state := s.state
+	now := s.now()
+	s.mu.Unlock()
+	vp, err := ts.ValidatePeerAdvertisement(adv, installed, state, now)
+	if err != nil {
+		return adv, nil, err
+	}
+	return adv, vp, nil
 }
 
 // FetchAndVerifyPeerAdvert retrieves a peer's advertisement over authenticated HTTP

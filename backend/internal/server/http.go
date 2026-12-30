@@ -93,9 +93,14 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 	mux.HandleFunc("POST /api/update/cancel", a.updateCancel)
 	mux.HandleFunc("POST /api/update/install", a.updateInstall)
 	mux.HandleFunc("POST /api/update/peer/session", a.updatePeerSession)
+	mux.HandleFunc("GET /api/update/peer/manifest", a.updatePeerManifest)
 	mux.HandleFunc("GET /api/update/peer/advert", a.updatePeerAdvert)
 	mux.HandleFunc("GET /api/update/peer/package/{pkgId}", a.updatePeerPackage)
 	mux.HandleFunc("HEAD /api/update/peer/package/{pkgId}", a.updatePeerPackage)
+	mux.HandleFunc("POST /api/update/pair/request", a.updatePairRequest)
+	mux.HandleFunc("GET /api/update/pair/status", a.updatePairStatus)
+	mux.HandleFunc("GET /api/update/pair/pending", a.updatePairPending)
+	mux.HandleFunc("POST /api/update/pair/decide", a.updatePairDecide)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"service": "VibeSync", "status": "ok"})
 	})
@@ -121,7 +126,9 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 				category = "host-admin"
 			} else if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
 				category, maximum = "entry", 20
-			} else if strings.HasPrefix(r.URL.Path, "/api/update/peer/package/") {
+			} else if strings.HasPrefix(r.URL.Path, "/api/update/pair/request") {
+				category, maximum = "pair", 10
+			} else if strings.HasPrefix(r.URL.Path, "/api/update/peer/") {
 				category, maximum = "peer-update", 180
 			} else if strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/") {
 				// Separate media segment/playlist quota sized from measured 10-viewer shared-IP
@@ -260,6 +267,17 @@ func (a api) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, room.ErrAction)
 		return
 	}
+	if v2, ok := a.updater.(updaterMeshV2); ok {
+		compat, offer := v2.EvaluateHostCreateCompatibility()
+		if compat.Blocked {
+			respond(w, http.StatusUpgradeRequired, map[string]any{
+				"error":         compat.Reason,
+				"compatibility": compat,
+				"updateOffer":   offer,
+			})
+			return
+		}
+	}
 	token, err := a.rooms.Create(body.Name, *body.Approval)
 	if err != nil {
 		fail(w, 400, err)
@@ -309,7 +327,11 @@ func (a api) join(w http.ResponseWriter, r *http.Request) {
 			})
 			if compat.Blocked {
 				if offer != nil && offer.Available {
-					offer.PeerToken = mesh.IssuePeerSession()
+					if v2, ok := a.updater.(updaterMeshV2); ok {
+						offer.PeerToken = v2.IssuePeerSessionForIP(endpoint(r.RemoteAddr))
+					} else {
+						offer.PeerToken = mesh.IssuePeerSession()
+					}
 				}
 				respond(w, http.StatusUpgradeRequired, map[string]any{
 					"error":         compat.Reason,

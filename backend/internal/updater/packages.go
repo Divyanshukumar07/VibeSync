@@ -58,6 +58,7 @@ type packageCache struct {
 	dir      string
 	maxBytes int64
 	entries  map[string]CachedPackage
+	pins     map[string]int
 }
 
 func newPackageCache(updateDir string, maxBytes int64) *packageCache {
@@ -68,9 +69,35 @@ func newPackageCache(updateDir string, maxBytes int64) *packageCache {
 		dir:      PackagesDir(updateDir),
 		maxBytes: maxBytes,
 		entries:  make(map[string]CachedPackage),
+		pins:     make(map[string]int),
 	}
 	pc.load()
 	return pc
+}
+
+func (c *packageCache) pin(packageID string) {
+	if c == nil {
+		return
+	}
+	c.pins[packageID]++
+}
+
+func (c *packageCache) unpin(packageID string, revoked map[string]Revocation) {
+	if c == nil {
+		return
+	}
+	if n := c.pins[packageID]; n <= 1 {
+		delete(c.pins, packageID)
+		if e, ok := c.entries[packageID]; ok {
+			if _, isRev := revoked[normalizeVer(e.Version)]; isRev {
+				_ = os.Remove(filepath.Join(c.dir, e.FileName))
+				delete(c.entries, packageID)
+				_ = c.save()
+			}
+		}
+	} else {
+		c.pins[packageID] = n - 1
+	}
 }
 
 func (c *packageCache) load() {
@@ -289,7 +316,7 @@ func (c *packageCache) evictForSpace(needed int64, protectVersion, keepID string
 	}
 	var cands []candidate
 	for id, e := range c.entries {
-		if id == keepID || normalizeVer(e.Version) == normalizeVer(protectVersion) {
+		if id == keepID || c.pins[id] > 0 || normalizeVer(e.Version) == normalizeVer(protectVersion) {
 			continue
 		}
 		cands = append(cands, candidate{id: id, pkg: e})
@@ -302,10 +329,10 @@ func (c *packageCache) evictForSpace(needed int64, protectVersion, keepID string
 		_ = os.Remove(filepath.Join(c.dir, cand.pkg.FileName))
 		delete(c.entries, cand.id)
 	}
-	// If still over budget, allow evicting protected old version only when room is strictly required.
+	// If still over budget, allow evicting unpinned old version only when room is strictly required.
 	if c.totalBytesLocked()+needed > c.maxBytes {
 		for id, e := range c.entries {
-			if id == keepID {
+			if id == keepID || c.pins[id] > 0 {
 				continue
 			}
 			_ = os.Remove(filepath.Join(c.dir, e.FileName))
@@ -318,7 +345,8 @@ func (c *packageCache) evictForSpace(needed int64, protectVersion, keepID string
 	_ = c.save()
 }
 
-// purgeRevoked removes cached installers whose versions are revoked by publisher policy (SRS FR-231).
+// purgeRevoked removes unpinned cached installers whose versions are revoked by publisher policy (SRS FR-231).
+// Actively transferred (pinned) packages stop being advertised immediately and are deleted once the transfer finishes.
 func (c *packageCache) purgeRevoked(revocations []Revocation) int {
 	if c == nil || len(revocations) == 0 {
 		return 0
@@ -327,6 +355,9 @@ func (c *packageCache) purgeRevoked(revocations []Revocation) int {
 	removed := 0
 	for id, e := range c.entries {
 		if _, isRev := revMap[normalizeVer(e.Version)]; isRev {
+			if c.pins[id] > 0 {
+				continue
+			}
 			_ = os.Remove(filepath.Join(c.dir, e.FileName))
 			delete(c.entries, id)
 			removed++

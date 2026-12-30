@@ -9,6 +9,7 @@ import {
   shouldRenderDesktopUpdateUI,
   shouldShowUpdateBanner,
   type LANPeerSummary,
+  type PairRequestView,
   type UpdateStatusPayload,
 } from './updateUtils'
 
@@ -28,6 +29,7 @@ export function useDesktopUpdates() {
   const [checking, setChecking] = useState(false)
   const [scanningLan, setScanningLan] = useState(false)
   const [lanPeers, setLanPeers] = useState<LANPeerSummary[]>([])
+  const [pairRequests, setPairRequests] = useState<PairRequestView[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [dismissed, setDismissed] = useState('')
@@ -43,6 +45,41 @@ export function useDesktopUpdates() {
       // Never interrupt offline startup or movie playback.
     }
   }, [enabled])
+
+  const loadPairs = useCallback(async () => {
+    if (!enabled) return
+    try {
+      const res = await fetch('/api/desktop/update/pair/pending')
+      if (!res.ok) return
+      const data = await res.json() as { requests?: PairRequestView[] }
+      setPairRequests(data.requests || [])
+    } catch {
+      // Never interrupt offline playback.
+    }
+  }, [enabled])
+
+  const decidePair = useCallback(async (pairId: string, approve: boolean) => {
+    if (!enabled) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await fetch('/api/desktop/update/pair/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pairId, approve }),
+      })
+      if (!res.ok) {
+        setError('Could not update LAN sharing request.')
+        return
+      }
+      await loadPairs()
+      await load()
+    } catch {
+      setError('Could not update LAN sharing request.')
+    } finally {
+      setBusy(false)
+    }
+  }, [enabled, loadPairs, load])
 
   const checkNow = useCallback(async () => {
     if (!enabled) return
@@ -167,10 +204,19 @@ export function useDesktopUpdates() {
   useEffect(() => {
     if (!enabled) return
     void load()
+    void loadPairs()
     const onOnline = () => { void checkNow() }
     window.addEventListener('online', onOnline)
     return () => window.removeEventListener('online', onOnline)
-  }, [enabled, load, checkNow])
+  }, [enabled, load, loadPairs, checkNow])
+
+  // Refresh pending LAN pairing list when the backend reports waiting requests.
+  useEffect(() => {
+    if (!enabled || !(status?.pendingPairRequests && status.pendingPairRequests > 0)) return
+    void loadPairs()
+    const id = window.setInterval(() => { void loadPairs() }, 3000)
+    return () => window.clearInterval(id)
+  }, [enabled, status?.pendingPairRequests, loadPairs])
 
   // Poll gently while downloading or verifying so progress stays accurate.
   useEffect(() => {
@@ -187,12 +233,14 @@ export function useDesktopUpdates() {
     checking,
     scanningLan,
     lanPeers,
+    pairRequests,
     busy,
     error,
     showBanner: enabled && shouldShowUpdateBanner(status, dismissed),
     dismissBanner: () => { if (status?.targetVersion) setDismissed(status.targetVersion) },
     checkNow,
     discoverLan,
+    decidePair,
     stageUpdate,
     stageFromLan,
     cancelStage,
@@ -256,6 +304,14 @@ export function UpdateSettingsSection({ state }: { state: ReturnType<typeof useD
           <small>Discovered LAN desktop peers</small>
           <p className="settings-note">{state.lanPeers.map((p) => p.address).join(', ')}</p>
         </>}
+        {state.pairRequests.filter((r) => r.status === 'pending').map((req) => (
+          <div key={req.pairId} className="settings-note" style={{ marginTop: 8 }}>
+            <strong>LAN update share request:</strong> {req.peerName} ({req.remoteIp}) · v{req.appVersion}<br />
+            Verification code: <strong>{req.verifyCode}</strong>{' '}
+            <button type="button" disabled={state.busy} onClick={() => void state.decidePair(req.pairId, true)}>Allow Share (15m)</button>{' '}
+            <button type="button" disabled={state.busy} onClick={() => void state.decidePair(req.pairId, false)}>Deny</button>
+          </div>
+        ))}
         {(status.stageState === 'downloading' || status.stageState === 'verifying') && <>
           <small>{status.stageState === 'verifying' ? 'Verifying signature and digest' : 'Download progress'}</small>
           <progress max={100} value={progress.percent} aria-label="Update download progress" style={{ width: '100%' }} />

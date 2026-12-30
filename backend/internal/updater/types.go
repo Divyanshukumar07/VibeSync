@@ -285,6 +285,7 @@ type UpdateStatus struct {
 	CachedPackageBytes     int64             `json:"cachedPackageBytes"`
 	PackageCacheLimitBytes int64             `json:"packageCacheLimitBytes"`
 	CachedPackageVersion   string            `json:"cachedPackageVersion,omitempty"`
+	PendingPairRequests    int               `json:"pendingPairRequests"`
 	LANPeers               []LANPeerSummary  `json:"lanPeers,omitempty"`
 	VersionMismatch        string            `json:"versionMismatch,omitempty"`
 }

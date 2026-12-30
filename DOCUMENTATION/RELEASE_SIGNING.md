@@ -134,6 +134,26 @@ Implemented in Phase U3 (`FR-224..226`, `FR-228..230`, `FR-234`, `AC-129..131`, 
   - Offline devices sharing the same last-known approved version continue playing normally.
   - Mandatory blocking (`HTTP 426 Upgrade Required` with optional LAN `updateOffer`) remains **OFF by default** in production and is gated behind the test-only `-enforce-update-version` flag (only active when `testMode == "true"`) until production signing keys and physical two-PC tests complete.
 
+## Phase U4 — Before-Room Pairing, Host Enforcement & Production Readiness
+
+Implemented in Phase U4:
+
+- **Before-room discovery & explicit pairing (`backend/internal/updater/pairing.go`)**:
+  - `GET /api/update/peer/manifest` (private LAN IPv4 / loopback only, rate-limited) shares **only** non-secret signed policy metadata so peers can inspect publisher-signed update info **before** joining any room (never exposes room codes, participant names, or installer bytes).
+  - `POST /api/update/pair/request` registers a bounded request (max 8 pending, 2-minute TTL, `pair` rate limit 10/min) displaying a matching 6-digit verification code on both PCs.
+  - `GET /api/update/pair/pending` and `POST /api/update/pair/decide` require the local host owner/desktop session (`403` from LAN). Approving mints a short-lived (15 min), read-only, **IP-bound** update-only `peerToken`.
+  - `GET /api/update/pair/status` requires both the original requesting TCP IP and the matching 256-bit `requestSecret`.
+  - **Identity note**: client-reported `client: "desktop"` / `platform: "windows"` fields are **not** cryptographic proof of native binary identity; security relies on IP-bound pairing tokens, explicit local confirmation, Ed25519 publisher signatures, SHA-256 package digests, and optional Authenticode.
+- **IP-bound peer tokens**: `IssuePeerSessionForIP` / `ValidPeerTokenForIP` bind every update-transfer token (whether minted by pairing or room-join mismatch) to the requester's TCP source IP.
+- **Both-sides version check (`POST /api/create` and `POST /api/join`)**:
+  - `EvaluateHostCreateCompatibility()` mirrors `EvaluateJoinCompatibility()` on room creation (still gated behind the test-only `-enforce-update-version` flag in test builds; **OFF by default in production**).
+- **Active-transfer pinning (`backend/internal/updater/packages.go`)**:
+  - `OpenPackageForPeer` holds a pin refcount so `evictForSpace` never deletes an installer mid-transfer, and `purgeRevoked` hides/blocks revoked packages immediately while deferring file deletion until the last active reader finishes.
+- **Production release setup & physical validation**:
+  - Provision offline Ed25519 keys outside the repo with `go -C backend run ./cmd/vibesync-sign -init-key -key-id root-2026-1 -priv <outside-repo> -pub-out <pubkeys.json>`.
+  - Store `VIBESYNC_ED25519_KEY_B64`, `VIBESYNC_ED25519_KEY_ID`, and `VIBESYNC_PUBKEYS_JSON` (plus optional Authenticode `VIBESYNC_SIGN_PFX_B64` / `VIBESYNC_SIGN_PFX_PASSWORD`) in GitHub Environment `release` with required human reviewers.
+  - See [U4_LAN_AND_VM_TEST_PLAN.md](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/DOCUMENTATION/U4_LAN_AND_VM_TEST_PLAN.md) for the reproducible two-PC offline Wi-Fi and clean-Windows VM checklists.
+
 ## Remaining Phases Roadmap (SRS v2.7.3 Section 11.5)
 
 ### Phase 2 (U2) — Real Windows Signed Installer & Bootstrapper

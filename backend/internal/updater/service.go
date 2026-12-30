@@ -87,12 +87,13 @@ type Service struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu          sync.Mutex
-	state       LocalState
-	cached      *VerifiedPolicy
-	status      UpdateStatus
-	peerTokens  []peerTokenEntry
-	stagedEntry *ReleaseEntry
+	mu           sync.Mutex
+	state        LocalState
+	cached       *VerifiedPolicy
+	status       UpdateStatus
+	peerTokens   []peerTokenEntry
+	pairRequests []*pairRequest
+	stagedEntry  *ReleaseEntry
 	stagedPath  string
 	stageCancel context.CancelFunc
 	checking    bool
@@ -260,6 +261,17 @@ func (s *Service) refreshCacheStatsLocked() {
 	}
 }
 
+func (s *Service) refreshPairCountLocked() {
+	s.prunePairRequestsLocked(s.now())
+	count := 0
+	for _, pr := range s.pairRequests {
+		if pr.status == "pending" {
+			count++
+		}
+	}
+	s.status.PendingPairRequests = count
+}
+
 func (s *Service) refreshRoomLocked() {
 	if s.activeRoomFn == nil {
 		return
@@ -317,6 +329,7 @@ func (s *Service) Close() {
 func (s *Service) Status() UpdateStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshPairCountLocked()
 	s.refreshRoomLocked()
 	return s.status
 }

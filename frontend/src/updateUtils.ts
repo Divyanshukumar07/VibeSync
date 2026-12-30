@@ -37,6 +37,18 @@ export type InstallResultPayload = {
   timestamp?: string
 }
 
+export type PairRequestView = {
+  pairId: string
+  peerName: string
+  remoteIp: string
+  appVersion: string
+  platform: string
+  arch: string
+  verifyCode: string
+  status: 'pending' | 'approved' | 'denied'
+  expiresAt: string
+}
+
 export type LANPeerSummary = {
   address: string
   peerName?: string
@@ -98,6 +110,7 @@ export type UpdateStatusPayload = {
   cachedPackageBytes?: number
   packageCacheLimitBytes?: number
   cachedPackageVersion?: string
+  pendingPairRequests?: number
   lanPeers?: LANPeerSummary[]
   versionMismatch?: string
 }

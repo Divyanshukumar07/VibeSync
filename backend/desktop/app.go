@@ -90,8 +90,47 @@ func (d *Desktop) IssuePeerSession() string {
 	}
 	return d.updater.IssuePeerSession()
 }
+func (d *Desktop) IssuePeerSessionForIP(boundIP netip.Addr) string {
+	if d.updater == nil {
+		return ""
+	}
+	return d.updater.IssuePeerSessionForIP(boundIP)
+}
 func (d *Desktop) ValidPeerToken(token string) bool {
 	return d.updater != nil && d.updater.ValidPeerToken(token)
+}
+func (d *Desktop) ValidPeerTokenForIP(token string, callerIP netip.Addr) bool {
+	return d.updater != nil && d.updater.ValidPeerTokenForIP(token, callerIP)
+}
+func (d *Desktop) EvaluateHostCreateCompatibility() (updater.RoomCompatibility, *updater.UpdateOffer) {
+	if d.updater == nil {
+		return updater.RoomCompatibility{Compatible: true, RequiredVersion: version.Current().AppVersion}, nil
+	}
+	return d.updater.EvaluateHostCreateCompatibility()
+}
+func (d *Desktop) RequestPair(remoteIP netip.Addr, peerName, appVersion, platform, arch string) (updater.PairRequestReply, error) {
+	if d.updater == nil {
+		return updater.PairRequestReply{}, updater.ErrInstallDisabled
+	}
+	return d.updater.RequestPair(remoteIP, peerName, appVersion, platform, arch)
+}
+func (d *Desktop) PendingPairRequests() []updater.PairRequestView {
+	if d.updater == nil {
+		return nil
+	}
+	return d.updater.PendingPairRequests()
+}
+func (d *Desktop) DecidePairRequest(pairID string, approve bool) (updater.PairRequestView, error) {
+	if d.updater == nil {
+		return updater.PairRequestView{}, updater.ErrInstallDisabled
+	}
+	return d.updater.DecidePairRequest(pairID, approve)
+}
+func (d *Desktop) CheckPairStatus(remoteIP netip.Addr, pairID, secret string) (updater.PairStatusReply, error) {
+	if d.updater == nil {
+		return updater.PairStatusReply{}, updater.ErrInstallDisabled
+	}
+	return d.updater.CheckPairStatus(remoteIP, pairID, secret)
 }
 func (d *Desktop) PeerAdvertisement() updater.PeerAdvertisement {
 	if d.updater == nil {
@@ -246,10 +285,14 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.movie(w, r)
 		return
 	}
-	if r.URL.Path == "/api/desktop/update/status" && r.Method == "GET" {
+	if (r.URL.Path == "/api/desktop/update/status" || r.URL.Path == "/api/desktop/update/pair/pending") && r.Method == "GET" {
 		c, e := r.Cookie("vs_desktop")
 		if !loopback(r) || !sameOriginRead(r) || e != nil || !room.EqualSecret(c.Value, d.secret) {
 			problem(w, 403, "Desktop session unavailable.")
+			return
+		}
+		if r.URL.Path == "/api/desktop/update/pair/pending" {
+			writeJSON(w, http.StatusOK, map[string]any{"requests": d.PendingPairRequests()})
 			return
 		}
 		writeJSON(w, http.StatusOK, d.UpdateStatus())
@@ -303,6 +346,29 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusAccepted, st)
+		return
+	}
+	if route == "update/pair/pending" && r.Method == "GET" {
+		writeJSON(w, http.StatusOK, map[string]any{"requests": d.PendingPairRequests()})
+		return
+	}
+	if route == "update/pair/decide" && r.Method == "POST" {
+		var body struct {
+			PairID  string `json:"pairId"`
+			Approve bool   `json:"approve"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			problem(w, http.StatusBadRequest, "Invalid request.")
+			return
+		}
+		view, err := d.DecidePairRequest(body.PairID, body.Approve)
+		if err != nil {
+			problem(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
 		return
 	}
 	if route == "update/discover-lan" && r.Method == "POST" {

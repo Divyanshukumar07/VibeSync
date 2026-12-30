@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -37,6 +38,16 @@ type updaterMesh interface {
 	EvaluateJoinCompatibility(req updater.JoinClientInfo) (updater.RoomCompatibility, *updater.UpdateOffer)
 }
 
+type updaterMeshV2 interface {
+	IssuePeerSessionForIP(boundIP netip.Addr) string
+	ValidPeerTokenForIP(token string, callerIP netip.Addr) bool
+	EvaluateHostCreateCompatibility() (updater.RoomCompatibility, *updater.UpdateOffer)
+	RequestPair(remoteIP netip.Addr, peerName, appVersion, platform, arch string) (updater.PairRequestReply, error)
+	PendingPairRequests() []updater.PairRequestView
+	DecidePairRequest(pairID string, approve bool) (updater.PairRequestView, error)
+	CheckPairStatus(remoteIP netip.Addr, pairID, secret string) (updater.PairStatusReply, error)
+}
+
 // Updater endpoints require an authenticated local owner session or verified
 // desktop session (never plain localhost or LAN browser guests; SRS FR-234).
 func (a api) authorizedLocalUpdater(r *http.Request) bool {
@@ -62,7 +73,11 @@ func (a api) authorizedPeer(r *http.Request, m updaterMesh) bool {
 	if tok == "" {
 		return false
 	}
-	if m.ValidPeerToken(tok) {
+	if v2, ok := a.updater.(updaterMeshV2); ok {
+		if v2.ValidPeerTokenForIP(tok, endpoint(r.RemoteAddr)) {
+			return true
+		}
+	} else if m.ValidPeerToken(tok) {
 		return true
 	}
 	return a.rooms.IsAdmittedMember(tok)
@@ -181,7 +196,122 @@ func (a api) updatePeerSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, updater.ErrPeerUnauthorized)
 		return
 	}
-	respond(w, http.StatusCreated, map[string]string{"peerToken": mesh.IssuePeerSession()})
+	var tokOut string
+	if v2, ok := a.updater.(updaterMeshV2); ok {
+		tokOut = v2.IssuePeerSessionForIP(endpoint(r.RemoteAddr))
+	} else {
+		tokOut = mesh.IssuePeerSession()
+	}
+	respond(w, http.StatusCreated, map[string]string{"peerToken": tokOut})
+}
+
+// updatePeerManifest exposes ONLY non-secret signed policy metadata for before-room
+// discovery over private LAN IPv4 (no room codes, no participant names, no installer bytes).
+func (a api) updatePeerManifest(w http.ResponseWriter, r *http.Request) {
+	mesh, ok := a.updater.(updaterMesh)
+	if !ok {
+		fail(w, http.StatusNotImplemented, updater.ErrInstallDisabled)
+		return
+	}
+	adv := mesh.PeerAdvertisement()
+	respond(w, http.StatusOK, map[string]any{
+		"peerId":           adv.PeerID,
+		"peerName":         adv.PeerName,
+		"appVersion":       adv.AppVersion,
+		"protocolVersion":  adv.ProtocolVersion,
+		"platform":         adv.Platform,
+		"arch":             adv.Arch,
+		"policySequence":   adv.PolicySequence,
+		"packageId":        adv.PackageID,
+		"packageSizeBytes": adv.PackageSizeBytes,
+		"hasCachedAsset":   adv.HasCachedAsset,
+		"cachedVersion":    adv.CachedVersion,
+		"pairingRequired":  true,
+		"policy":           adv.Policy,
+	})
+}
+
+func (a api) updatePairRequest(w http.ResponseWriter, r *http.Request) {
+	v2, ok := a.updater.(updaterMeshV2)
+	if !ok {
+		fail(w, http.StatusNotImplemented, updater.ErrInstallDisabled)
+		return
+	}
+	var body struct {
+		PeerName   string `json:"peerName"`
+		AppVersion string `json:"appVersion"`
+		Platform   string `json:"platform"`
+		Arch       string `json:"arch"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	reply, err := v2.RequestPair(endpoint(r.RemoteAddr), body.PeerName, body.AppVersion, body.Platform, body.Arch)
+	if err != nil {
+		code := http.StatusForbidden
+		if errors.Is(err, updater.ErrPeerRateBusy) {
+			code = http.StatusTooManyRequests
+		}
+		fail(w, code, err)
+		return
+	}
+	respond(w, http.StatusCreated, reply)
+}
+
+func (a api) updatePairStatus(w http.ResponseWriter, r *http.Request) {
+	v2, ok := a.updater.(updaterMeshV2)
+	if !ok {
+		fail(w, http.StatusNotImplemented, updater.ErrInstallDisabled)
+		return
+	}
+	reply, err := v2.CheckPairStatus(endpoint(r.RemoteAddr), r.URL.Query().Get("id"), r.URL.Query().Get("secret"))
+	if err != nil {
+		code := http.StatusForbidden
+		if errors.Is(err, updater.ErrPairNotFound) {
+			code = http.StatusNotFound
+		}
+		fail(w, code, err)
+		return
+	}
+	respond(w, http.StatusOK, reply)
+}
+
+func (a api) updatePairPending(w http.ResponseWriter, r *http.Request) {
+	if !a.authorizedLocalUpdater(r) || !sameOriginRead(r) {
+		fail(w, http.StatusForbidden, room.ErrDenied)
+		return
+	}
+	v2, ok := a.updater.(updaterMeshV2)
+	if !ok {
+		respond(w, http.StatusOK, map[string]any{"requests": []any{}})
+		return
+	}
+	respond(w, http.StatusOK, map[string]any{"requests": v2.PendingPairRequests()})
+}
+
+func (a api) updatePairDecide(w http.ResponseWriter, r *http.Request) {
+	if !a.authorizedLocalUpdater(r) || !sameOrigin(r) {
+		fail(w, http.StatusForbidden, room.ErrDenied)
+		return
+	}
+	v2, ok := a.updater.(updaterMeshV2)
+	if !ok {
+		fail(w, http.StatusNotImplemented, updater.ErrInstallDisabled)
+		return
+	}
+	var body struct {
+		PairID  string `json:"pairId"`
+		Approve bool   `json:"approve"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	view, err := v2.DecidePairRequest(body.PairID, body.Approve)
+	if err != nil {
+		fail(w, http.StatusNotFound, err)
+		return
+	}
+	respond(w, http.StatusOK, view)
 }
 
 func (a api) updatePeerAdvert(w http.ResponseWriter, r *http.Request) {
