@@ -384,6 +384,12 @@ async function main() {
     const box = await holdBtn.boundingBox()
     const cx = box.x + box.width / 2, cy = box.y + box.height / 2
 
+    // 4a-guest. Guest cannot trigger host-only stop-movie over HTTP either (server-side enforcement).
+    const guestStopHttp = await guest.evaluate(async () =>
+      (await fetch('/api/admin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'stop-movie', id: 'forged' }) })).status
+    )
+    assert.equal(guestStopHttp, 403, `guest forged stop-movie must return 403, got ${guestStopHttp}`)
+
     // 4a. Short click shows hint and does not stop.
     await holdBtn.click()
     await host.locator('#stop-hint').waitFor({ state: 'visible', timeout: 2000 })
@@ -400,15 +406,14 @@ async function main() {
     assert.equal(await holdBtn.getAttribute('data-holding'), 'false')
     assert.equal(stopFrames.length, 0, '1s hold must not stop movie')
 
-    // 4c. Hold 2.85s then release -> cancel.
+    // 4c. Hold 2.9s then release -> cancel (no extra CDP call before mouse.up so release stays < 3000ms).
     await host.mouse.move(cx, cy)
     await host.mouse.down()
-    await wait(2850)
-    assert.equal(await holdBtn.getAttribute('data-holding'), 'true')
+    await wait(2900)
     await host.mouse.up()
     await wait(150)
     assert.equal(await holdBtn.getAttribute('data-holding'), 'false')
-    assert.equal(stopFrames.length, 0, '2.85s hold must not stop movie')
+    assert.equal(stopFrames.length, 0, '2.9s hold must not stop movie')
 
     // 4d. Hold ~1.5s -> screenshot partial progress, then drag outside to cancel!
     const box4d = await holdBtn.boundingBox()

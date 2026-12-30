@@ -1,6 +1,7 @@
 // Windows test build only. Use the Playwright paths documented for mkv-test.cjs.
 // Run with no arguments for four fresh rooms (100 cycles), or "edges" for transitions.
 const assert = require('node:assert/strict')
+const { selectSubOption } = require('../helpers/subtitleMenu.cjs')
 const { spawn } = require('node:child_process')
 const path = require('node:path')
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright')
@@ -132,7 +133,7 @@ async function run(round, edges) {
       await wait(1500)
       assert(compat.generation > generation && compat.offset <= 1233.7)
       await at(1233.7 - compat.offset)
-      await q.getByLabel('Movie subtitles').selectOption('emb:0')
+      await selectSubOption(q, 'emb:0')
       for (const [n, cue] of [[302,'FiveMin'], [4502,'SeventyFiveMin'], [10,'Intro']]) {
         await seek(n)
         await q.locator('.subtitle-cue').filter({ hasText: cue }).waitFor()

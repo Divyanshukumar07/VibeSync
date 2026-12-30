@@ -169,7 +169,7 @@ async function main() {
         await all(async p => {
           assert(!/Ready|Playing/.test(await p.locator('.movie-meta-line').innerText()))
           assert.equal(await p.locator('.movie video, .movie [aria-label="Play"], .movie [aria-label="Seek movie"]').count(), 0)
-          assert.equal(await button(p, 'Stop Movie').count(), p === host ? 1 : 0)
+          assert.equal(await p.getByTestId('hold-stop-btn').count(), p === host ? 1 : 0)
           assert.equal(await button(p, 'Choose Another Movie').count(), p === host ? 1 : 0)
           assert.equal(await button(p, 'Deafen').count(), 1)
         })
@@ -178,9 +178,10 @@ async function main() {
       }
       assert(metadata.every(m => m.width && !m.error), 'one or more clients could not open the movie')
       if (name === 'test5.mkv') {
-        await all(async (p, i) => {
-          if (metadata[i].subs) await p.getByLabel('Movie subtitles').waitFor()
-          else assert.match(await p.locator('.movie-meta-line').innerText(), /Embedded subtitles unavailable/)
+        await all(async p => {
+          // Since Milestone 3D.2B / Phase 3A, server-side extracted subtitles are exposed via the CC menu
+          // even when browsers cannot natively demux MKV subtitle tracks.
+          await p.getByTestId('cc-trigger').waitFor()
         })
       }
       if (process.env.VIBESYNC_MANAGE_ONLY === '1') continue

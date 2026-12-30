@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process')
 const pwPath = 'C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package'
 const { chromium } = require(pwPath)
 const root = path.resolve(__dirname, '..', '..')
-const shotDir = 'C:\\Users\\Divyanshu Kumar\\.gemini\\antigravity\\brain\\928821fe-9558-464d-a54c-b588e4673fa9\\scratch'
+const shotDir = path.join(root, 'tests', 'reports', 'shots', 'verify-3a2')
 fs.mkdirSync(shotDir, { recursive: true })
 
 const wait = ms => new Promise(r => setTimeout(r, ms))
@@ -94,7 +94,7 @@ async function main() {
     await mobile.goto(guestLink)
     await mobile.getByPlaceholder('Enter your name').fill('PhoneGuest')
     await btn(mobile, 'Join room').tap()
-    await mobile.getByText(/^In the room/).waitFor({ timeout: 5000 })
+    await mobile.locator('.room-status-pill').filter({ hasText: /^\d+ watching$/ }).waitFor({ timeout: 5000 })
 
     await runCase('Mobile touch guest: chat starts CLOSED, opens as bottom sheet, syncs both ways & unread dot', async () => {
       assert.equal(await chatPanel(mobile).count(), 0, 'mobile chat should start CLOSED')
@@ -118,7 +118,7 @@ async function main() {
       await dPage.goto(guestLink)
       await dPage.getByPlaceholder('Enter your name').fill('ResizeGuest')
       await btn(dPage, 'Join room').click()
-      await dPage.getByText(/^In the room/).waitFor({ timeout: 5000 })
+      await dPage.locator('.room-status-pill').filter({ hasText: /^\d+ watching$/ }).waitFor({ timeout: 5000 })
       assert(await chatPanel(dPage).isVisible(), 'desktop guest chat should start OPEN')
       await chatPanel(dPage).locator('.chat-text').filter({ hasText: 'phone-to-desktop-3A2' }).waitFor()
       await dPage.setViewportSize({ width: 390, height: 844 })
@@ -185,8 +185,17 @@ async function main() {
         body: movieBuf,
       }))
       await page.routeWebSocket('**/api/live', ws => {
-        ws.onMessage(() => {
-          const msg = {
+        ws.__playing = true
+        ws.__rev = 1
+        ws.onMessage(raw => {
+          let cmd = {}
+          try { cmd = JSON.parse(String(raw)) } catch {}
+          if (cmd.action === 'play') { ws.__playing = true; ws.__rev += 1 }
+          else if (cmd.action === 'pause') { ws.__playing = false; ws.__rev += 1 }
+          else if (cmd.action === 'toggle') { ws.__playing = !ws.__playing; ws.__rev += 1 }
+          else if (ws.__sentInit) { return }
+          ws.__sentInit = true
+          ws.send(JSON.stringify({
             status: 'admitted',
             self: 'host1',
             code: 'TEST1234',
@@ -194,20 +203,12 @@ async function main() {
             control: { allowed: true, everyone: false, overrides: {} },
             chat: { enabled: true, canSend: true, canReceive: true, overrides: {}, receiveBlocked: {} },
             movie: { id: 'fixture-1', name: 'movie.mp4', size: movieBuf.length, type: 'video/mp4' },
-            playback: { movieId: 'fixture-1', playing: true, position: 0, updatedAt: Date.now(), revision: 1 },
+            playback: { movieId: 'fixture-1', playing: ws.__playing, position: 0, updatedAt: Date.now(), revision: ws.__rev },
             serverTime: Date.now(),
             members: [{ id: 'host1', name: 'Host', host: true, online: true }],
             waiting: [],
             notifications: [],
-          }
-          if (!ws.__sentInit) {
-            ws.__sentInit = true
-            ws.send(JSON.stringify(msg))
-          } else {
-            // Mirror simple play/pause toggle for interactive check
-            ws.send(JSON.stringify({ ...msg, playback: { ...msg.playback, revision: 2, playing: !ws.__paused }, serverTime: Date.now() }))
-            ws.__paused = !ws.__paused
-          }
+          }))
         })
       })
       await page.goto('http://localhost:8796')
@@ -246,6 +247,12 @@ async function main() {
 
     await runCase('Mobile touch fullscreen: ~3s auto-hide, wake on tap, subsequent tap works, square button exits', async () => {
       const { ctx, page } = await setupMoviePage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+      // Ensure muted autoplay is genuinely running so `.playing` auto-hide activates.
+      await page.evaluate(async () => {
+        const v = document.querySelector('video')
+        if (v) { v.muted = true; await v.play().catch(() => {}) }
+      })
+      await page.waitForFunction(() => document.querySelector('.movie-screen')?.classList.contains('playing'), null, { timeout: 5000 })
       // Tap the fullscreen square button using touch!
       await page.getByRole('button', { name: 'Room fullscreen' }).tap()
       await page.waitForFunction(() => Boolean(document.fullscreenElement), null, { timeout: 5000 })

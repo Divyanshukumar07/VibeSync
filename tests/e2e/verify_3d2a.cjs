@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const { spawn, execFileSync } = require('node:child_process')
 const path = require('node:path')
+const { holdToStop } = require('../helpers/holdToStop.cjs')
 const fs = require('node:fs')
 
 const pwPath = 'C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package'
@@ -284,10 +285,9 @@ async function main() {
     assert(resumedAll.every(Boolean), `not all resumed: ${resumedAll}`)
     console.log('PAUSE_RESUME_3VIEWERS PASS')
 
-    // 2b. Stop Movie terminates FFmpeg
+    // 2b. Hold to Stop (3s continuous hold) terminates FFmpeg
     await Promise.all(pages.map(p => p.evaluate(() => window.__m?.close())))
-    await btn(host, 'Stop Movie').click()
-    await btn(host, 'Confirm Stop').click()
+    await holdToStop(host, 3250)
     await host.waitForFunction(() => !document.querySelector('.movie-meta-line strong'), null, { timeout: 10000 })
     await wait(500)
     assert.equal(getFFmpegStats().length, 0, 'FFmpeg still running after Stop Movie!')

@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process')
 const pwPath = 'C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package'
 const { chromium } = require(pwPath)
 const root = path.resolve(__dirname, '..', '..')
-const shotDir = 'C:\\Users\\Divyanshu Kumar\\.gemini\\antigravity\\brain\\928821fe-9558-464d-a54c-b588e4673fa9\\scratch'
+const shotDir = path.join(root, 'tests', 'reports', 'shots', 'verify-3a1')
 fs.mkdirSync(shotDir, { recursive: true })
 
 const wait = ms => new Promise(r => setTimeout(r, ms))
@@ -57,18 +57,28 @@ async function main() {
     await host.getByTestId('room-code').waitFor({ timeout: 5000 })
     const code = (await host.getByTestId('room-code').innerText()).trim()
 
-    await runCase('Compact room layout: code + Copy Code, no bulky dashboard, no duplicate launchers', async () => {
+    await runCase('Compact room layout: code + Copy Code inside header left of Local network, no bulky dashboard, no duplicate launchers', async () => {
       assert.equal(await host.locator('.columns').count(), 0, 'old expanded .columns dashboard still present')
-      assert(await btn(host, 'Copy Code').isVisible(), 'Copy Code missing')
+      assert.equal(await host.locator('.room-bar').count(), 0, 'old .room-bar row still present')
+      assert(await host.locator('header [data-testid="room-code"]').isVisible(), 'room code not inside header')
+      assert(await host.locator('header').getByRole('button', { name: 'Copy Code', exact: true }).isVisible(), 'Copy Code missing from header')
+      const codeLeftOfLan = await host.evaluate(() => {
+        const cr = document.querySelector('header .room-code-pill')?.getBoundingClientRect()
+        const lr = document.querySelector('header .lan')?.getBoundingClientRect()
+        return Boolean(cr && lr && (cr.right <= lr.left + 1 || cr.bottom <= lr.top + 4))
+      })
+      assert.equal(codeLeftOfLan, true, 'room code must sit left of Local network')
       assert.equal(await chatTrigger(host).count(), 1, 'duplicate chat launcher')
       assert.equal(await notifTrigger(host).count(), 1, 'duplicate notifications launcher')
       assert.equal(await settingsTrigger(host).count(), 1, 'duplicate settings launcher')
       assert(await host.getByRole('region', { name: 'Waiting for movie' }).isVisible(), 'no-movie stage missing')
       await host.screenshot({ path: path.join(shotDir, 'desktop_nomovie.png') })
-      return `code=${code}, single launcher set verified`
+      return `code=${code}, header placement & single launcher set verified`
     })
 
     await runCase('Hover never auto-opens chat or notifications', async () => {
+      // Desktop chat opens by default since Milestone 3A.2; close it before testing hover.
+      if (await chatPanel(host).isVisible().catch(() => false)) await btn(host, 'Close chat').click()
       await chatTrigger(host).hover()
       await wait(250)
       assert.equal(await chatPanel(host).count(), 0, 'chat auto-opened on hover')
@@ -93,14 +103,15 @@ async function main() {
       await p.getByRole('switch', { name: /Require approval/ }).waitFor()
       await p.getByRole('checkbox', { name: 'Everyone can control playback' }).waitFor()
       await p.getByRole('checkbox', { name: 'Everyone can send chat' }).waitFor()
-      await p.getByText('Voice and camera controls are planned for Milestones 3B and 3C.').waitFor()
+      await p.getByText('Voice uses direct LAN peer-to-peer WebRTC audio (no server forwarding).').waitFor()
+      await p.getByRole('checkbox', { name: 'Everyone can use microphone' }).waitFor()
       await btn(p, 'Open Logs').waitFor()
       await btn(p, 'Open Movie').waitFor()
       await p.getByRole('link', { name: 'Check this connection' }).waitFor()
-      // Verify zero fake mic/camera sliders or mute buttons
-      assert.equal(await p.locator('input[type="range"]').count(), 0, 'unexpected range slider in Settings')
+      // Verify zero fake camera controls or sliders.
+      assert.equal(await p.locator('.camera-strip button, .camera-strip input').count(), 0, 'unexpected camera controls')
       await host.screenshot({ path: path.join(shotDir, 'desktop_settings.png') })
-      return 'all real controls present, zero fake media sliders'
+      return 'all real controls present (incl. voice), zero fake camera controls'
     })
 
     const guestLink = await settingsPanel(host).getByLabel('Guest link').inputValue()
@@ -119,15 +130,17 @@ async function main() {
       await host.getByTestId('notification-unread').waitFor({ timeout: 5000 })
       await settingsTrigger(host).click()
       await settingsPanel(host).getByRole('button', { name: 'Accept' }).click()
-      await guest.getByText(/^In the room/).waitFor({ timeout: 5000 })
+      await guest.locator('.room-status-pill').filter({ hasText: /^\d+ watching$/ }).waitFor({ timeout: 5000 })
       assert(await host.evaluate(() => document.documentElement.classList.contains('native-fullscreen')), 'left fullscreen on approve')
       await btn(host, 'Close settings').click()
       return 'pending badge visible; accepted inside fullscreen'
     })
 
-    await runCase('Independent chat & notification unread dots + chat dragging in fullscreen', async () => {
-      // Guest opens chat and sends a message while host chat is closed
-      await chatTrigger(guest).click()
+    await runCase('Independent chat & notification unread dots + docked side chat in desktop fullscreen', async () => {
+      // Close desktop default-open chat so unread dot can be verified independently.
+      if (await chatPanel(host).isVisible().catch(() => false)) await btn(host, 'Close chat').click()
+      // Ensure guest chat is open (desktop guest starts open since Milestone 3A.2) before sending.
+      if (!(await chatPanel(guest).isVisible().catch(() => false))) await chatTrigger(guest).click()
       await sendChat(guest, 'hey host from 3A.1')
       await host.getByTestId('chat-unread').waitFor({ timeout: 5000 })
       // Open notifications (must NOT clear chat unread!)
@@ -135,20 +148,15 @@ async function main() {
       await notifPanel(host).waitFor()
       assert(await host.getByTestId('chat-unread').isVisible(), 'opening notifications cleared chat unread dot!')
       await btn(host, 'Close notifications').click()
-      // Open chat -> clears chat unread dot
+      // Open chat -> clears chat unread dot & docks cleanly right of watch-main in fullscreen
       await chatTrigger(host).click()
       await chatPanel(host).waitFor()
       await host.getByTestId('chat-unread').waitFor({ state: 'hidden', timeout: 5000 })
-      // Drag panel inside fullscreen and clamp
-      const hb = await chatPanel(host).locator('.chat-heading').boundingBox()
-      await host.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2)
-      await host.mouse.down()
-      await host.mouse.move(-200, -200, { steps: 4 })
-      await host.mouse.up()
-      const box = await chatPanel(host).boundingBox()
-      assert(box.x >= 0 && box.y >= 0, 'chat dragged off-screen')
+      const mainBox = await host.locator('.watch-main').boundingBox()
+      const chatBox = await chatPanel(host).boundingBox()
+      assert(chatBox.x >= mainBox.x + mainBox.width - 1, `chat overlapped main: main=${JSON.stringify(mainBox)} chat=${JSON.stringify(chatBox)}`)
       await host.screenshot({ path: path.join(shotDir, 'desktop_chat_fullscreen.png') })
-      return `independent dots OK, dragged to (${Math.round(box.x)},${Math.round(box.y)})`
+      return `independent dots OK, docked right at x=${Math.round(chatBox.x)}`
     })
 
     await runCase('Escape priority: closes Settings -> Notifications -> Chat before exiting fullscreen (even from BODY focus)', async () => {
@@ -210,7 +218,7 @@ async function main() {
       await settingsPanel(host).getByRole('button', { name: 'Accept' }).click()
       await btn(host, 'Close settings').click()
       // Check mobile room screenshot + Settings bottom sheet + Chat sheet
-      await mobile.getByText(/^In the room · 3 watching/).waitFor({ timeout: 5000 })
+      await mobile.locator('.room-status-pill').filter({ hasText: /^3 watching$/ }).waitFor({ timeout: 5000 })
       await mobile.screenshot({ path: path.join(shotDir, 'mobile_room.png') })
       await settingsTrigger(mobile).click()
       await settingsPanel(mobile).waitFor()

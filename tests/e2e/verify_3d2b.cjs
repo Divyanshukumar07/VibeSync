@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const { spawn, execFileSync } = require('node:child_process')
 const path = require('node:path')
+const { selectSubOption, getSubOptions } = require('../helpers/subtitleMenu.cjs')
 const fs = require('node:fs')
 
 const pwPath = 'C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package'
@@ -152,9 +153,9 @@ async function main() {
     console.log('UNAUTH_SUBTITLE_STATUS=403 PASS')
 
     // Independent subtitle selection: Host=SRT(emb:0), Chromium=ASS(emb:1), Chrome=off.
-    await host.getByLabel('Movie subtitles').selectOption('emb:0')
-    await pages[1].getByLabel('Movie subtitles').selectOption('emb:1')
-    await pages[2].getByLabel('Movie subtitles').selectOption('off')
+    await selectSubOption(host, 'emb:0')
+    await selectSubOption(pages[1], 'emb:1')
+    await selectSubOption(pages[2], 'off')
     await btn(host, 'Play').click()
 
     for (const tc of [
@@ -218,17 +219,17 @@ async function main() {
     assert.equal(cExt, 'FiveMin SRT Cue')
     assert.equal(gExt, 'External VTT FiveMin')
 
-    // Direct MKV embedded subtitle check (test5.mkv has audio index 8 before subtitle index 9 -> emb:6).
-    console.log('--- TEST 2: test5.mkv (direct MKV + embedded SubRip, 0 compat FFmpeg) ---')
+    // Multi-audio MKV (test5.mkv) uses shared-video HLS compatibility since Phase 3A (<= 1 FFmpeg worker)
+    // and exposes embedded SubRip at stream index 6 (audio index 8 before subtitle index 9 -> emb:6).
+    console.log('--- TEST 2: test5.mkv (multi-audio MKV + embedded SubRip, <= 1 compat FFmpeg) ---')
     await btn(host, 'Change Movie').click()
     selectFile(app.pid, path.join(tools, 'test5.mkv'))
     await Promise.all(pages.map(p => p.waitForFunction(() => document.querySelector('.movie-meta-line strong')?.textContent === 'test5.mkv', null, { timeout: 15000 })))
     await wait(500)
-    assert.equal(getFFmpegCount(), 0, 'compat FFmpeg should not run for direct test5.mkv')
-    const test5Options = await host.getByLabel('Movie subtitles').locator('option').evaluateAll(opts => opts.map(o => o.value))
+    assert(getFFmpegCount() <= 1, `expected at most 1 compat FFmpeg worker for test5.mkv, got ${getFFmpegCount()}`)
+    const test5Options = (await getSubOptions(host)).map(o => o.value)
     console.log('TEST5_SUB_OPTIONS:', test5Options)
     assert(test5Options.includes('emb:6'), `expected emb:6 on test5.mkv, got ${JSON.stringify(test5Options)}`)
-    assert(!(await host.locator('.movie-meta-line').innerText()).includes('compatibility'))
 
     // Direct MP4 regression.
     console.log('--- TEST 3: movie.mp4 (direct MP4 regression) ---')

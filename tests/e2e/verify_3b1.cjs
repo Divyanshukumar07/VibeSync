@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process')
 const pwPath = 'C:\\Users\\Divyanshu Kumar\\AppData\\Roaming\\Python\\Python314\\site-packages\\playwright\\driver\\package'
 const { chromium } = require(pwPath)
 const root = path.resolve(__dirname, '..', '..')
-const shotDir = 'C:\\Users\\Divyanshu Kumar\\.gemini\\antigravity\\brain\\928821fe-9558-464d-a54c-b588e4673fa9\\scratch'
+const shotDir = path.join(root, 'tests', 'reports', 'shots', 'verify-3b1')
 fs.mkdirSync(shotDir, { recursive: true })
 
 const wait = ms => new Promise(r => setTimeout(r, ms))
@@ -63,7 +63,7 @@ async function main() {
     await guest.goto(`http://localhost:8795/#join=${code}`)
     await guest.getByPlaceholder('Enter your name').fill('VoiceGuest')
     await btn(guest, 'Join room').click()
-    await guest.getByText(/^In the room/).waitFor({ timeout: 5000 })
+    await guest.locator('.room-status-pill').filter({ hasText: /^\d+ watching$/ }).waitFor({ timeout: 5000 })
     await settingsTrigger(guest).click()
 
     await runCase('Mic defaults OFF on join; listen-only guest receives real WebRTC audio (fake stream)', async () => {
@@ -145,7 +145,7 @@ async function main() {
       await lanPage.goto(lanLink)
       await lanPage.getByPlaceholder('Enter your name').fill('LanHttpGuest')
       await btn(lanPage, 'Join room').click()
-      await lanPage.getByText(/^In the room/).waitFor({ timeout: 5000 })
+      await lanPage.locator('.room-status-pill').filter({ hasText: /^\d+ watching$/ }).waitFor({ timeout: 5000 })
       await settingsTrigger(lanPage).click()
       await settingsPanel(lanPage).getByText(/Microphone capture requires HTTPS on LAN browsers/).waitFor({ timeout: 5000 })
       assert.equal(await lanPage.getByRole('button', { name: 'Microphone unavailable on HTTP LAN' }).isDisabled(), true)

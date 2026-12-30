@@ -1,12 +1,15 @@
 // Optional continuation of mkv-test.cjs with the same authenticated host and guests.
+// Updated for the compact player dock and continuous 3-second Hold to Stop interaction.
 const assert = require('node:assert/strict')
+const { holdToStop } = require('../helpers/holdToStop.cjs')
+
 module.exports = async function ({ pages, button, wait, all, pick }) {
   const [host, mobile, sender] = pages
   pages.forEach(p => p.setDefaultTimeout(15000))
-  const stop = button(host, 'Stop Movie')
-  const lock = button(host, 'Lock Stop Movie')
-  const unlock = button(host, 'Unlock Stop Movie')
-  const hint = host.getByText('Double-tap Stop to stop the movie.', { exact: true })
+  const stop = host.getByTestId('hold-stop-btn')
+  const lock = button(host, 'Lock Hold to Stop')
+  const unlock = button(host, 'Unlock Hold to Stop')
+  const hint = host.getByText('Hold for 3 seconds to stop the movie.', { exact: true })
   const select = async (action, file) => {
     const response = host.waitForResponse(r => r.url().endsWith('/api/desktop/open'))
     await button(host, action).dispatchEvent('click')
@@ -26,6 +29,8 @@ module.exports = async function ({ pages, button, wait, all, pick }) {
     await input.press('Enter')
     await host.getByText(text, { exact: true }).waitFor()
   }
+
+  // Narrow mobile viewport layout and browser fullscreen Escape check.
   await mobile.setViewportSize({ width: 360, height: 740 })
   await mobile.evaluate(() => {
     document.querySelector('.dock-time').textContent = '0:45:20 / 1:53:30'
@@ -38,7 +43,8 @@ module.exports = async function ({ pages, button, wait, all, pick }) {
   await mobile.waitForFunction(() => !document.fullscreenElement)
   await mobile.setViewportSize({ width: 1024, height: 760 })
   console.log('PASS narrow layout and browser fullscreen')
-  // The test injects a local oscillator and never accesses the real microphone.
+
+  // Synthetic voice stream (never accesses the real microphone).
   await sender.evaluate(() => {
     navigator.mediaDevices.getUserMedia = async () => {
       const ctx = window.testContext = new AudioContext()
@@ -63,13 +69,24 @@ module.exports = async function ({ pages, button, wait, all, pick }) {
     const el = document.querySelector('audio')
     if (el?.srcObject?.getAudioTracks()[0] !== window.voiceTrack || voiceTrack.readyState !== 'live' || el.paused || voiceTrack.muted) throw Error('voice track lost')
   })
+
   await openChat(sender)
   await openChat(host)
   await sendChat('before change')
   console.log('PASS synthetic voice and chat connected')
+
+  // Guests must never see Hold to Stop or trigger stop-movie server-side.
+  assert.equal(await mobile.getByTestId('hold-stop-btn').count(), 0)
+  const guestStopStatus = await mobile.evaluate(async () =>
+    (await fetch('/api/admin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'stop-movie', id: 'forged' }) })).status
+  )
+  assert.equal(guestStopStatus, 403, `expected 403 for guest stop-movie, got ${guestStopStatus}`)
+
+  // Short click shows hint and does not stop; lock disables hold; Cancel Change keeps playback intact.
   await stop.click()
-  await button(host, 'Cancel').click()
+  await hint.waitFor()
   await lock.click()
+  assert.equal(await stop.isDisabled(), true)
   const before = await host.evaluate(() => {
     const v = document.querySelector('video')
     return [v.currentSrc, v.currentTime]
@@ -80,63 +97,62 @@ module.exports = async function ({ pages, button, wait, all, pick }) {
     const v = document.querySelector('video')
     return [v.currentSrc, v.currentTime]
   }), before)
-  console.log('PASS normal confirmation cancel and native Change cancel')
+  console.log('PASS short-click hint, guest 403, manual lock, and native Change cancel')
+
+  // Error state preserves voice/chat, supports manual lock/unlock, early holds & keyboard cancel.
   await unlock.click()
-  await host.clock.install()
   await select('Change Movie', 'test1.mkv')
   await all(p => p.locator('.movie-problem').waitFor())
   await voiceStillLive()
   await sendChat('during error')
   await lock.waitFor()
-  await host.clock.fastForward(260000)
   await lock.click()
-  await unlock.click()
+  assert.equal(await stop.isDisabled(), true)
   await select('Choose Another Movie', '')
-  await lock.waitFor()
-  await host.clock.fastForward(41000)
-  await unlock.waitFor()
-  await stop.press('Enter')
+  assert.equal(await stop.isDisabled(), true)
+  await unlock.click()
+  await stop.focus()
+  await host.keyboard.down('Enter')
+  await wait(900)
+  assert.equal(await stop.getAttribute('data-holding'), 'true')
+  await host.keyboard.up('Enter')
   await hint.waitFor()
-  await host.clock.fastForward(4100)
-  await hint.waitFor({ state: 'hidden' })
-  await stop.click()
-  await hint.waitFor()
+  await holdToStop(host, 1000)
   await host.locator('.movie-problem').waitFor()
-  console.log('PASS picker cancellation, manual toggle, automatic lock, keyboard, expiry and single-click protection')
+  await holdToStop(host, 2900)
+  await host.locator('.movie-problem').waitFor()
+  console.log('PASS picker cancellation, manual lock, keyboard early release, 1s & 2.9s hold cancels')
+
+  // Switch to valid movie, verify fullscreen auto-hide, double-tap seek, and continuous 3s hold.
   await select('Choose Another Movie', 'movie.mp4')
   await all(p => p.waitForFunction(() => document.querySelector('video')?.readyState >= 2 && !document.querySelector('.movie-problem')))
   await lock.waitFor()
-  assert.equal(await hint.count(), 0)
   await voiceStillLive()
   assert(await host.getByText('before change', { exact: true }).isVisible())
   await button(host, 'Close chat').click()
   await button(host, 'Room fullscreen').click()
   await host.waitForFunction(() => document.documentElement.classList.contains('native-fullscreen'))
-  await lock.click()
   const screen = host.locator('.movie-surface')
   await screen.dblclick({ position: { x: (await screen.boundingBox()).width * 0.75, y: 60 }, delay: 35 })
   await all(p => p.waitForFunction(() => Math.abs(document.querySelector('video').currentTime - 5) < 0.25))
-  assert.equal(await hint.count(), 0)
   await button(host, 'Play').click()
   await host.mouse.move(180, 150)
   await host.waitForFunction(() => getComputedStyle(document.querySelector('.movie-controls')).opacity === '0')
   await host.mouse.move(201, 150)
   await button(host, 'Pause').click()
-  await stop.click()
-  await hint.waitFor()
-  await stop.click()
+  await holdToStop(host, 3250)
   await waiting()
   await voiceStillLive()
-  console.log('PASS fullscreen, auto-hide, locked double-tap seek, locked Stop, voice track continuity')
+  console.log('PASS fullscreen, auto-hide, double-tap seek, continuous 3s Hold to Stop, voice continuity')
+
   await host.keyboard.press('Escape')
   await host.waitForFunction(() => !document.documentElement.classList.contains('native-fullscreen'))
   await openChat(host)
   await sendChat('after stop')
   await select('Open Movie', 'test1.mkv')
   await host.locator('.movie-problem').waitFor()
-  await stop.click()
-  await button(host, 'Confirm Stop').click()
+  await holdToStop(host, 3250)
   await waiting()
   await voiceStillLive()
-  console.log('PASS chat across change and stop, unlocked confirmation from error state')
+  console.log('PASS chat across change and stop, Hold to Stop from error state')
 }
