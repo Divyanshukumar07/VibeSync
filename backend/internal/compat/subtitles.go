@@ -78,7 +78,7 @@ func (e *Engine) ProbeSubtitles(ctx context.Context, sourcePath string) ([]Subti
 		"-v", "error",
 		"-protocol_whitelist", "file",
 		"-select_streams", "s",
-		"-show_entries", "stream=index,codec_name:stream_tags=language,title",
+		"-show_entries", "stream=index,codec_name:stream_tags=language,language_ietf,title,LANGUAGE,LANGUAGE_IETF,TITLE",
 		"-of", "json",
 		sourcePath,
 	)
@@ -105,8 +105,15 @@ func (e *Engine) ProbeSubtitles(ctx context.Context, sourcePath string) ([]Subti
 		if !SupportedSubtitleCodecs[codec] || st.Index < 0 {
 			continue
 		}
-		lang := cleanTag(st.Tags["language"], 16)
-		title := cleanTag(st.Tags["title"], 64)
+		lang := cleanTag(lookupTagCI(st.Tags, "language_ietf", "language"), 16)
+		title := cleanTag(lookupTagCI(st.Tags, "title"), 64)
+		if isPromoOrGenericTitle(title) {
+			if name := resolveLanguageName(lang, ""); name != "" {
+				title = name
+			} else {
+				title = ""
+			}
+		}
 		tracks = append(tracks, SubtitleTrack{
 			Index:       len(tracks),
 			Language:    lang,

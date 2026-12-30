@@ -1004,11 +1004,10 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
           // In HLS/MSE compat mode, ignore transient empty-src errors; fatal errors come from hls.js.
           if (compatActive && !nativeHlsRef.current && e.currentTarget.readyState === 0) return
           mediaFailed(e.currentTarget.error?.code ?? 0)
-        }} /></div>}
+        }} />{!error && activeLines.length > 0 && <div className="subtitle-overlay" aria-live="off">
+          {activeLines.map((line, i) => <div key={i} className="subtitle-cue">{line}</div>)}
+        </div>}</div>}
       {seekFeedback && <div className={'seek-feedback ' + (seekFeedback.side < 0 ? 'left' : 'right')} aria-hidden="true">{seekFeedback.label}</div>}
-      {!error && activeLines.length > 0 && <div className="subtitle-overlay" aria-live="off">
-        {activeLines.map((line, i) => <div key={i} className="subtitle-cue">{line}</div>)}
-      </div>}
       {!error && zoomActive && <button
         type="button"
         className="zoom-reset-btn"
@@ -1149,6 +1148,23 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
           </div>}
           <div className="dock-secondary">
             {!error && <>
+              {isMultiAudio && session.host && roomAudio && <label className="dock-audio dock-audio-room">
+                <span>Audio for Everyone</span>
+                <select
+                  aria-label="Audio for Everyone"
+                  data-testid="player-room-audio-select"
+                  disabled={!!error}
+                  value={roomAudio.id}
+                  title={`Audio for Everyone: ${formatAudioTrackOption(roomAudio)}`}
+                  onChange={e => send({ action: 'default-audio', movieId: movie.id, id: e.target.value })}
+                >
+                  {audioTracks.map(t => (
+                    <option key={t.id} value={t.id}>
+                      {formatAudioTrackOption(t)}
+                    </option>
+                  ))}
+                </select>
+              </label>}
               {isMultiAudio && <label className="dock-audio">
                 <span>My Audio · {effectiveAudio.label}</span>
                 <select
@@ -1210,7 +1226,13 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
                 }}>
                 <option value="off">{subtitlesAllowed ? 'CC off' : 'CC disabled by host'}</option>
                 {captions.map((t, i) => <option key={`n${i}`} value={`native:${i}`}>{t.label || t.language || `CC ${i + 1}`}</option>)}
-                {embeddedSubs.map(t => <option key={`e${t.index}`} value={`emb:${t.index}`}>{[t.title || t.language || `Track ${t.index + 1}`, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')}</option>)}
+                {embeddedSubs.map((t, _, all) => {
+                  const base = t.title || t.language || `Track ${t.index + 1}`
+                  const dupCount = all.filter(o => (o.title || o.language || `Track ${o.index + 1}`) === base).length
+                  const dupOrd = dupCount > 1 ? all.slice(0, all.indexOf(t) + 1).filter(o => (o.title || o.language || `Track ${o.index + 1}`) === base).length : 0
+                  const name = dupCount > 1 ? `${base} #${dupOrd}` : base
+                  return <option key={`e${t.index}`} value={`emb:${t.index}`}>{[name, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')}</option>
+                })}
                 {localSub && <option value="local">{localSub.name}</option>}
                 <option value="load">Load SRT/VTT…</option>
               </select>

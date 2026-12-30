@@ -440,7 +440,7 @@ async function main() {
     const dupOpts = (await getRawSnapshot(g1)).options.filter(o => o.value)
     assert.equal(dupOpts.length, 3, `dup_nolang expected 3 tracks: ${JSON.stringify(dupOpts)}`)
     assert.notEqual(dupOpts[0].text, dupOpts[1].text, `duplicate labels must differ: ${JSON.stringify(dupOpts)}`)
-    assert(dupOpts[2].text.includes('Unknown'), `missing language must say Unknown: ${JSON.stringify(dupOpts)}`)
+    assert.equal(dupOpts[2].text, 'Audio Track 3 · AAC', `missing language fallback mismatch: ${JSON.stringify(dupOpts)}`)
     await host.getByRole('button', { name: 'Play', exact: true }).click()
     await wait(1500)
     const d0 = await measureAudio(g1, 440)

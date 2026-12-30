@@ -89,7 +89,7 @@ test('trackIdFromHlsUrl and findHlsAudioTrackIndex match by URL first for duplic
 
 test('formatAudioTrackOption and shouldReloadMasterForPolicy behave predictably', () => {
   assert.equal(formatAudioTrackOption(tracks[1]), 'Hindi')
-  assert.equal(formatAudioTrackOption({ id: 'a0', index: 0, codec: 'aac', label: '' }), 'Track 1')
+  assert.equal(formatAudioTrackOption({ id: 'a0', index: 0, codec: 'aac', label: '' }), 'Audio Track 1 · AAC')
   assert.equal(shouldReloadMasterForPolicy(false, true, true), true)
   assert.equal(shouldReloadMasterForPolicy(true, false, true), true)
   assert.equal(shouldReloadMasterForPolicy(false, false, true), false)

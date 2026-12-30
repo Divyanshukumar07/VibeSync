@@ -38,7 +38,7 @@ export function defaultAudioTrack(tracks: readonly AudioTrack[] | undefined, def
 }
 
 export function formatAudioTrackOption(track: AudioTrack): string {
-  return track.label || track.title || track.language || `Track ${track.index + 1}`
+  return track.label || track.title || track.language || `Audio Track ${track.index + 1} · ${track.codec.toUpperCase()}`
 }
 
 export type AudioChoice = { movieId: string; lock: number; id: string }

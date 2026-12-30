@@ -53,15 +53,16 @@ var SupportedAudioCodecs = map[string]bool{
 }
 
 type ProbeInfo struct {
-	Duration      float64
-	VideoCodec    string
-	AudioIndex    int
-	AudioCodec    string
-	AudioChannels int
-	BitrateBps    float64
-	AudioTracks   []AudioTrack
-	DefaultAudio  int
-	MultiAudio    bool
+	Duration        float64
+	FormatStartTime float64
+	VideoCodec      string
+	AudioIndex      int
+	AudioCodec      string
+	AudioChannels   int
+	BitrateBps      float64
+	AudioTracks     []AudioTrack
+	DefaultAudio    int
+	MultiAudio      bool
 }
 
 // Engine owns FFmpeg discovery, persistent cache configuration, OS lock ownership,
@@ -632,7 +633,7 @@ func (e *Engine) Probe(ctx context.Context, sourcePath string) (ProbeInfo, error
 	cmd := exec.CommandContext(pctx, e.ffprobe,
 		"-v", "error",
 		"-protocol_whitelist", "file",
-		"-show_entries", "format=duration,bit_rate:stream=index,codec_type,codec_name,channels,bit_rate",
+		"-show_entries", "format=duration,bit_rate,start_time:stream=index,codec_type,codec_name,channels,bit_rate",
 		"-of", "json",
 		sourcePath,
 	)
@@ -649,8 +650,9 @@ func (e *Engine) Probe(ctx context.Context, sourcePath string) (ProbeInfo, error
 	}
 	var parsed struct {
 		Format struct {
-			Duration string `json:"duration"`
-			BitRate  string `json:"bit_rate"`
+			Duration  string `json:"duration"`
+			BitRate   string `json:"bit_rate"`
+			StartTime string `json:"start_time"`
 		} `json:"format"`
 		Streams []struct {
 			Index     int    `json:"index"`
@@ -669,6 +671,9 @@ func (e *Engine) Probe(ctx context.Context, sourcePath string) (ProbeInfo, error
 	}
 	if br, err := strconv.ParseFloat(parsed.Format.BitRate, 64); err == nil && br > 0 && !math.IsNaN(br) && !math.IsInf(br, 0) {
 		info.BitrateBps = br
+	}
+	if st, err := strconv.ParseFloat(parsed.Format.StartTime, 64); err == nil && !math.IsNaN(st) && !math.IsInf(st, 0) {
+		info.FormatStartTime = st
 	}
 	audioOrd := 0
 	for _, st := range parsed.Streams {
@@ -699,6 +704,120 @@ func mergeCancel(a, b context.Context) (context.Context, context.CancelFunc) {
 		stop()
 		cancel()
 	}
+}
+
+// parseFrameMD5StartPTS extracts the raw source PTS (in seconds) of the first video
+// packet emitted by ffmpeg -copyts -frames:v 1 -f framemd5 pipe:1.
+func parseFrameMD5StartPTS(data []byte) (float64, bool) {
+	num, den := 1.0, 1000.0
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "#tb 0:") {
+			tb := strings.TrimSpace(strings.TrimPrefix(line, "#tb 0:"))
+			parts := strings.Split(tb, "/")
+			if len(parts) == 2 {
+				n, e1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+				d, e2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+				if e1 == nil && e2 == nil && n > 0 && d > 0 {
+					num, den = n, d
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "0,") {
+			fields := strings.Split(line, ",")
+			if len(fields) < 3 {
+				return 0, false
+			}
+			pts, err := strconv.ParseFloat(strings.TrimSpace(fields[2]), 64)
+			if err != nil || math.IsNaN(pts) || math.IsInf(pts, 0) || pts < 0 {
+				return 0, false
+			}
+			return pts * num / den, true
+		}
+	}
+	return 0, false
+}
+
+// probeActualSeekPTS runs the exact same FFmpeg input-seek demuxer flags used by runBatch
+// (with -copyts) to discover the true source PTS where playback begins. Real MKVs with
+// B-frames or non-zero start_time can snap -ss kf back by an entire GOP (2-10+ seconds).
+func (e *Engine) probeActualSeekPTS(ctx context.Context, sourcePath string, seekArg float64) (float64, bool) {
+	mergedCtx, mergedCancel := mergeCancel(ctx, e.rootCtx)
+	defer mergedCancel()
+	pctx, cancel := context.WithTimeout(mergedCtx, probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, e.ffmpeg,
+		"-hide_banner", "-nostdin", "-loglevel", "error",
+		"-protocol_whitelist", "file",
+		"-copyts",
+		"-noaccurate_seek", "-ss", fmt.Sprintf("%.6f", seekArg),
+		"-i", sourcePath,
+		"-map", "0:v:0",
+		"-c:v", "copy",
+		"-frames:v", "1",
+		"-f", "framemd5", "pipe:1",
+	)
+	hideWindow(cmd)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return 0, false
+	}
+	e.job.attach(cmd)
+	if err := cmd.Wait(); err != nil {
+		return 0, false
+	}
+	return parseFrameMD5StartPTS(out.Bytes())
+}
+
+// findSeekStart determines the -ss argument and exact zero-based movie timestamp
+// (rawPts - formatStartTime) matching FFmpeg's actual first output video packet.
+func (e *Engine) findSeekStart(ctx context.Context, sourcePath string, targetSec, formatStartTime float64) (seekArg, actualOffset float64, err error) {
+	if targetSec <= 0.1 {
+		return 0, 0, nil
+	}
+	if rawPts, ok := e.probeActualSeekPTS(ctx, sourcePath, targetSec); ok {
+		return targetSec, math.Max(0, rawPts-formatStartTime), nil
+	}
+	kf, kerr := e.findKeyframe(ctx, sourcePath, targetSec)
+	if kerr != nil {
+		return 0, 0, kerr
+	}
+	return kf, math.Max(0, kf-formatStartTime), nil
+}
+
+// findContinuationSeek selects a seekArg whose actual FFmpeg starting PTS avoids
+// jumping backwards over already-emitted segments while reporting the true offset.
+func (e *Engine) findContinuationSeek(ctx context.Context, sourcePath string, resumeFrom, formatStartTime, duration float64) (seekArg, actualOffset float64, ok bool) {
+	kf, found := e.findNextKeyframe(ctx, sourcePath, resumeFrom)
+	if !found {
+		return 0, 0, false
+	}
+	maxArg := duration - 0.25
+	var lastArg, lastOff float64
+	haveLast := false
+	for _, bump := range []float64{0, 0.5, 1.5, 3.0} {
+		cand := kf + bump
+		if duration > 0 && cand > maxArg {
+			if bump > 0 {
+				break
+			}
+			cand = kf
+		}
+		if rawPts, okProbe := e.probeActualSeekPTS(ctx, sourcePath, cand); okProbe {
+			off := math.Max(0, rawPts-formatStartTime)
+			lastArg, lastOff, haveLast = cand, off, true
+			if off >= resumeFrom-0.25 {
+				return cand, off, true
+			}
+		}
+	}
+	if haveLast {
+		return lastArg, lastOff, true
+	}
+	return kf, math.Max(0, kf-formatStartTime), true
 }
 
 // findKeyframe finds the latest video keyframe PTS <= targetSec using ffprobe packet flags.
@@ -1208,7 +1327,7 @@ func (s *Session) syncPlayback(ctx context.Context, position float64, force bool
 	}
 	s.mu.Unlock()
 
-	kf, err := s.engine.findKeyframe(ctx, s.sourcePath, position)
+	seekArg, kf, err := s.engine.findSeekStart(ctx, s.sourcePath, position, s.info.FormatStartTime)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1286,7 +1405,7 @@ func (s *Session) syncPlayback(ctx context.Context, position float64, force bool
 	s.active = g
 	s.playheadPos = position
 	s.playheadUpdatedAt = time.Now()
-	s.startBatchLocked(g, kf, 0, 1.5, 10.0)
+	s.startBatchLocked(g, seekArg, kf, 0, 1.5, 10.0)
 	s.evictLocked(false)
 	return g.id, g.offset, nil
 }
@@ -1309,7 +1428,7 @@ func (s *Session) recordWorkerFailureLocked(g *generation, reason string, pressu
 	g.nextRetryAt = time.Now().Add(backoff)
 }
 
-func (s *Session) startBatchLocked(g *generation, startOffset float64, batchID uint64, readRate float64, burstSec float64) {
+func (s *Session) startBatchLocked(g *generation, seekArg, startOffset float64, batchID uint64, readRate float64, burstSec float64) {
 	if s.closed || g.superseded || g.eof || g.workerRunning {
 		return
 	}
@@ -1345,7 +1464,7 @@ func (s *Session) startBatchLocked(g *generation, startOffset float64, batchID u
 			audioStartSeqs[i] = rs.nextSeq
 		}
 	}
-	go s.runBatch(ctx, g, tok, batchDir, batchID, startOffset, startSeq, audioStartSeqs, readRate, burstSec)
+	go s.runBatch(ctx, g, tok, batchDir, batchID, seekArg, startOffset, startSeq, audioStartSeqs, readRate, burstSec)
 }
 
 func (s *Session) runBatch(
@@ -1354,6 +1473,7 @@ func (s *Session) runBatch(
 	tok WorkerToken,
 	batchDir string,
 	batchID uint64,
+	seekArg float64,
 	startOffset float64,
 	startSeq uint64,
 	audioStartSeqs []uint64,
@@ -1379,10 +1499,10 @@ func (s *Session) runBatch(
 		"-hide_banner", "-nostdin", "-loglevel", "error",
 		"-protocol_whitelist", "file",
 	}
-	if startOffset > 0 {
-		// Lock video copy and AAC transcode to the same keyframe; without -noaccurate_seek,
-		// FFmpeg trims audio to -ss while dropping video back to the prior keyframe.
-		args = append(args, "-noaccurate_seek", "-ss", fmt.Sprintf("%.6f", startOffset))
+	if seekArg > 0 {
+		// Lock video copy and AAC transcode to the exact demuxer seek point verified by findSeekStart;
+		// startOffset carries the true emitted movie-relative PTS (rawPts - formatStartTime).
+		args = append(args, "-noaccurate_seek", "-ss", fmt.Sprintf("%.6f", seekArg))
 	}
 	if readRate < 1.05 {
 		readRate = 1.5
@@ -2061,7 +2181,7 @@ func (s *Session) runMaintenance() {
 
 	if needContinue {
 		ctx, cancel := context.WithTimeout(s.engine.rootCtx, probeTimeout)
-		kf, ok := s.engine.findNextKeyframe(ctx, srcPath, resumeFrom)
+		contSeekArg, kf, ok := s.engine.findContinuationSeek(ctx, srcPath, resumeFrom, s.info.FormatStartTime, s.info.Duration)
 		cancel()
 		s.mu.Lock()
 		if !s.closed && s.active == cur && cur != nil && !cur.workerRunning && !cur.superseded && !cur.eof {
@@ -2095,7 +2215,7 @@ func (s *Session) runMaintenance() {
 			b2 := ComputeBufferBudget(eff2, s.avgBps, cur.effTargetDurLocked(), lag)
 			canRetry2 := cur.state != WorkerFailed || (cur.crashCount <= maxCrashRetries && now2.After(cur.nextRetryAt))
 			if s.playing && !low2 && !b2.Infeasible && canRetry2 && ahead2 <= b2.ResumeLeadSeconds() && eff2-used2 >= resumeHeadroom {
-				s.startBatchLocked(cur, kf, cur.batchID+1, contRate, contBurst)
+				s.startBatchLocked(cur, contSeekArg, kf, cur.batchID+1, contRate, contBurst)
 			}
 		}
 		s.mu.Unlock()

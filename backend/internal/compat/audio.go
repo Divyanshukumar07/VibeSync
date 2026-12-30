@@ -55,7 +55,8 @@ var (
 		"deu": "German", "ger": "German", "de": "German",
 		"por": "Portuguese", "pt": "Portuguese",
 		"kor": "Korean", "ko": "Korean",
-		"zho": "Chinese", "chi": "Chinese", "zh": "Chinese",
+		"zho": "Chinese", "chi": "Chinese", "cmn": "Chinese", "zh": "Chinese",
+		"yue": "Cantonese",
 		"ara": "Arabic", "ar": "Arabic",
 		"rus": "Russian", "ru": "Russian",
 		"ita": "Italian", "it": "Italian",
@@ -68,12 +69,39 @@ var (
 		"urd": "Urdu", "ur": "Urdu",
 		"guj": "Gujarati", "gu": "Gujarati",
 		"pan": "Punjabi", "pa": "Punjabi",
+		"ori": "Odia", "ory": "Odia", "or": "Odia",
+		"asm": "Assamese", "as": "Assamese",
+		"nep": "Nepali", "ne": "Nepali",
+		"sin": "Sinhala", "si": "Sinhala",
 		"tur": "Turkish", "tr": "Turkish",
 		"tha": "Thai", "th": "Thai",
 		"vie": "Vietnamese", "vi": "Vietnamese",
 		"ind": "Indonesian", "id": "Indonesian",
+		"msa": "Malay", "may": "Malay", "ms": "Malay",
+		"fil": "Filipino", "tgl": "Tagalog", "tl": "Tagalog",
+		"pol": "Polish", "pl": "Polish",
+		"nld": "Dutch", "dut": "Dutch", "nl": "Dutch",
+		"swe": "Swedish", "sv": "Swedish",
+		"nor": "Norwegian", "nob": "Norwegian", "nno": "Norwegian", "no": "Norwegian",
+		"dan": "Danish", "da": "Danish",
+		"fin": "Finnish", "fi": "Finnish",
+		"ces": "Czech", "cze": "Czech", "cs": "Czech",
+		"ell": "Greek", "gre": "Greek", "el": "Greek",
+		"heb": "Hebrew", "he": "Hebrew",
+		"hun": "Hungarian", "hu": "Hungarian",
+		"ron": "Romanian", "rum": "Romanian", "ro": "Romanian",
+		"ukr": "Ukrainian", "uk": "Ukrainian",
+		"fas": "Persian", "per": "Persian", "fa": "Persian",
 		"und": "Unknown",
 	}
+	promoDomainRe = regexp.MustCompile(`(?i)(https?://|www\.|^[a-z0-9-]+(?:\.[a-z0-9-]+)+$)`)
+	genericTitleSet = map[string]bool{
+		"track": true, "audio": true, "default": true, "main": true,
+		"soundtrack": true, "stereo": true, "surround": true, "mono": true,
+		"unknown": true, "und": true, "english": false,
+	}
+	genericIndexedRe = regexp.MustCompile(`(?i)^(?:audio|track|stream|ch(?:annel)?)\s*#?\d+$`)
+	isoCodeRe        = regexp.MustCompile(`^[a-z]{2,3}$`)
 )
 
 // ParseAudioTrackAsset extracts the audio rendition index (0..7) for any a{k}.m3u8,
@@ -97,34 +125,92 @@ func SupportedMultiAudioCodec(codec string) bool {
 	return SupportedAudioCodecs[c]
 }
 
-func baseAudioLabel(t AudioTrack) string {
-	if t.Title != "" {
-		return t.Title
+func lookupTagCI(tags map[string]string, keys ...string) string {
+	for _, want := range keys {
+		for k, v := range tags {
+			if strings.EqualFold(k, want) {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
 	}
-	lang := strings.ToLower(strings.TrimSpace(t.Language))
-	if lang != "" && lang != "und" {
-		if name, ok := isoLangNames[lang]; ok {
+	return ""
+}
+
+func resolveLanguageName(lang, langIETF string) string {
+	for _, raw := range []string{langIETF, lang} {
+		tag := strings.ToLower(strings.TrimSpace(raw))
+		if tag == "" {
+			continue
+		}
+		if sep := strings.IndexAny(tag, "-_"); sep >= 0 {
+			tag = tag[:sep]
+		}
+		if tag == "" || tag == "und" || tag == "mul" || tag == "zxx" || tag == "unk" {
+			continue
+		}
+		if name, ok := isoLangNames[tag]; ok && name != "Unknown" {
 			return name
 		}
-		return strings.ToUpper(lang)
+		if isoCodeRe.MatchString(tag) {
+			return strings.ToUpper(tag)
+		}
 	}
-	return fmt.Sprintf("Track %d (Unknown)", t.Index+1)
+	return ""
+}
+
+func isPromoOrGenericTitle(title string) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return true
+	}
+	if promoDomainRe.MatchString(t) {
+		return true
+	}
+	lower := strings.ToLower(t)
+	if genericTitleSet[lower] || genericIndexedRe.MatchString(lower) {
+		return true
+	}
+	return false
+}
+
+func baseAudioLabel(t AudioTrack, duplicateTitle bool) string {
+	if name := resolveLanguageName(t.Language, ""); name != "" {
+		return name
+	}
+	if t.Title != "" && !isPromoOrGenericTitle(t.Title) && !duplicateTitle {
+		return t.Title
+	}
+	return fmt.Sprintf("Audio Track %d · %s", t.Index+1, strings.ToUpper(t.Codec))
 }
 
 func buildAudioLabels(tracks []AudioTrack) {
+	titleCounts := make(map[string]int, len(tracks))
+	for _, t := range tracks {
+		if key := strings.ToLower(strings.TrimSpace(t.Title)); key != "" {
+			titleCounts[key]++
+		}
+	}
 	counts := make(map[string]int, len(tracks))
 	bases := make([]string, len(tracks))
 	for i, t := range tracks {
-		b := baseAudioLabel(t)
+		dupTitle := len(tracks) >= 2 && titleCounts[strings.ToLower(strings.TrimSpace(t.Title))] > 1
+		b := baseAudioLabel(t, dupTitle)
 		bases[i] = b
 		counts[b]++
 	}
 	seen := make(map[string]int, len(tracks))
-	for i := range tracks {
+	for i, t := range tracks {
 		b := bases[i]
 		if counts[b] > 1 {
 			seen[b]++
-			tracks[i].Label = fmt.Sprintf("%s · %s #%d", b, strings.ToUpper(tracks[i].Codec), seen[b])
+			tk := strings.ToLower(strings.TrimSpace(t.Title))
+			if t.Title != "" && !isPromoOrGenericTitle(t.Title) && titleCounts[tk] == 1 {
+				tracks[i].Label = fmt.Sprintf("%s · %s", b, t.Title)
+			} else {
+				tracks[i].Label = fmt.Sprintf("%s · %s #%d", b, strings.ToUpper(t.Codec), seen[b])
+			}
 		} else {
 			tracks[i].Label = b
 		}
@@ -170,7 +256,7 @@ func (e *Engine) ProbeMedia(ctx context.Context, sourcePath string) (info ProbeI
 	cmd := exec.CommandContext(pctx, e.ffprobe,
 		"-v", "error",
 		"-protocol_whitelist", "file",
-		"-show_entries", "format=duration,bit_rate:stream=index,codec_type,codec_name,channels,sample_rate,start_time,bit_rate:stream_disposition=default:stream_tags=language,title",
+		"-show_entries", "format=duration,bit_rate,start_time:stream=index,codec_type,codec_name,channels,sample_rate,start_time,bit_rate:stream_disposition=default:stream_tags=language,language_ietf,title,LANGUAGE,LANGUAGE_IETF,TITLE",
 		"-of", "json",
 		sourcePath,
 	)
@@ -187,8 +273,9 @@ func (e *Engine) ProbeMedia(ctx context.Context, sourcePath string) (info ProbeI
 	}
 	var parsed struct {
 		Format struct {
-			Duration string `json:"duration"`
-			BitRate  string `json:"bit_rate"`
+			Duration  string `json:"duration"`
+			BitRate   string `json:"bit_rate"`
+			StartTime string `json:"start_time"`
 		} `json:"format"`
 		Streams []struct {
 			Index       int               `json:"index"`
@@ -212,6 +299,9 @@ func (e *Engine) ProbeMedia(ctx context.Context, sourcePath string) (info ProbeI
 	if br, perr := strconv.ParseFloat(parsed.Format.BitRate, 64); perr == nil && br > 0 && !math.IsNaN(br) && !math.IsInf(br, 0) {
 		info.BitrateBps = br
 	}
+	if st, perr := strconv.ParseFloat(parsed.Format.StartTime, 64); perr == nil && !math.IsNaN(st) && !math.IsInf(st, 0) {
+		info.FormatStartTime = st
+	}
 	audioOrd := 0
 	var allAudio []AudioTrack
 	for _, st := range parsed.Streams {
@@ -228,13 +318,16 @@ func (e *Engine) ProbeMedia(ctx context.Context, sourcePath string) (info ProbeI
 				startT = 0
 			}
 			isDef := st.Disposition["default"] == 1
+			langRaw := lookupTagCI(st.Tags, "language_ietf", "language")
+			lang := cleanTag(langRaw, 16)
+			title := cleanTag(lookupTagCI(st.Tags, "title"), 64)
 			tr := AudioTrack{
 				ID:         fmt.Sprintf("a%d", len(allAudio)),
 				Index:      audioOrd,
 				StreamIdx:  st.Index,
 				Codec:      codec,
-				Language:   cleanTag(st.Tags["language"], 16),
-				Title:      cleanTag(st.Tags["title"], 64),
+				Language:   lang,
+				Title:      title,
 				Default:    isDef,
 				Channels:   st.Channels,
 				SampleRate: sr,

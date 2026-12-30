@@ -3,6 +3,7 @@ package compat
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,16 +29,30 @@ func TestAudioLabelDisambiguationAndHelpers(t *testing.T) {
 		{ID: "a1", Index: 1, Codec: "aac", Language: "eng"},
 		{ID: "a2", Index: 2, Codec: "eac3", Language: "und"},
 		{ID: "a3", Index: 3, Codec: "ac3", Title: "Director Cut"},
+		{ID: "a4", Index: 4, Codec: "aac", Language: "hin", Title: "HDHub4u.Ag"},
+		{ID: "a5", Index: 5, Codec: "aac", Language: "ko-KR", Title: "HDHub4u.Ag"},
 	}
 	buildAudioLabels(tracks)
 	if tracks[0].Label != "English · AAC #1" || tracks[1].Label != "English · AAC #2" {
 		t.Fatalf("duplicate labels not disambiguated: %+v", tracks[:2])
 	}
-	if tracks[2].Label != "Track 3 (Unknown)" {
+	if tracks[2].Label != "Audio Track 3 · EAC3" {
 		t.Fatalf("unknown language label mismatch: %q", tracks[2].Label)
 	}
 	if tracks[3].Label != "Director Cut" {
 		t.Fatalf("title label mismatch: %q", tracks[3].Label)
+	}
+	if tracks[4].Label != "Hindi" || tracks[5].Label != "Korean" {
+		t.Fatalf("promo title overrode language metadata: %+v", tracks[4:6])
+	}
+	if got := resolveLanguageName("eng", "hi-IN"); got != "Hindi" {
+		t.Fatalf("resolveLanguageName should prefer language_ietf: got %q", got)
+	}
+	if !isPromoOrGenericTitle("HDHub4u.Ag") || isPromoOrGenericTitle("Director Cut") {
+		t.Fatal("isPromoOrGenericTitle classification mismatch")
+	}
+	if pts, ok := parseFrameMD5StartPTS([]byte("#tb 0: 1/1000\n0, 2596594, 2596677, 41, 58981, deadbeef\n")); !ok || pts < 2596.676 || pts > 2596.678 {
+		t.Fatalf("parseFrameMD5StartPTS failed: %v %v", pts, ok)
 	}
 	if !HasMultiAudioHint([]string{"V_MPEG4/ISO/AVC", "A_AAC", "A_AAC"}) {
 		t.Fatal("expected HasMultiAudioHint=true for 2 AAC tracks")
@@ -126,8 +141,8 @@ func TestMultiAudioProbeAndSharedVideoSession(t *testing.T) {
 	if dupInfo.AudioTracks[0].Label == dupInfo.AudioTracks[1].Label {
 		t.Fatalf("duplicate English tracks share identical label: %+v", dupInfo.AudioTracks)
 	}
-	if !strings.Contains(dupInfo.AudioTracks[2].Label, "Unknown") {
-		t.Fatalf("missing language track not labeled Unknown: %+v", dupInfo.AudioTracks[2])
+	if dupInfo.AudioTracks[2].Label != "Audio Track 3 · AAC" {
+		t.Fatalf("missing language track label mismatch: %+v", dupInfo.AudioTracks)
 	}
 
 	// 4. Long-GOP dual fixture.
@@ -211,5 +226,132 @@ func TestMultiAudioProbeAndSharedVideoSession(t *testing.T) {
 	}
 	if diff > 1024*1024 {
 		t.Fatalf("tracked cache diverged from disk: tracked=%d onDisk=%d diff=%d", tracked, onDisk, diff)
+	}
+}
+
+func TestDeterministicBFrameSeekAndPromoLabels(t *testing.T) {
+	eng := testOpenEngine(t)
+	defer eng.Close()
+	src := multilangFixture(t, "dual_longgop.mkv")
+	dir := t.TempDir()
+	srt := filepath.Join(dir, "cues.srt")
+	srtBody := "1\n00:00:02,000 --> 00:00:04,500\nCueStart\n\n2\n00:00:12,000 --> 00:00:14,500\nCueMid\n\n3\n00:00:20,000 --> 00:00:22,500\nCueEnd\n"
+	if err := os.WriteFile(srt, []byte(srtBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mkv := filepath.Join(dir, "bframe_promo.mkv")
+	cmd := exec.Command(eng.ffmpeg,
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-i", src,
+		"-i", srt,
+		"-map", "0:v:0", "-map", "0:a:0", "-map", "0:a:1", "-map", "1:s:0",
+		"-c:v", "copy",
+		"-c:a", "aac", "-b:a", "96k", "-ac", "2", "-ar", "48000",
+		"-c:s", "srt",
+		"-output_ts_offset", "0.120",
+		"-metadata:s:a:0", "language=hin", "-metadata:s:a:0", "title=HDHub4u.Ag",
+		"-metadata:s:a:1", "language=kor", "-metadata:s:a:1", "title=HDHub4u.Ag",
+		"-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=HDHub4u.Ag",
+		"-disposition:a:0", "default",
+		mkv,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("synthetic mkv failed: %v (%s)", err, string(out))
+	}
+	ctx := context.Background()
+	info, needsCompat, err := eng.ProbeMedia(ctx, mkv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needsCompat || !info.MultiAudio || len(info.AudioTracks) != 2 {
+		t.Fatalf("unexpected probe: needs=%v info=%+v", needsCompat, info)
+	}
+	if info.AudioTracks[0].Label != "Hindi" || info.AudioTracks[1].Label != "Korean" {
+		t.Fatalf("promo title leaked in audio labels: %+v", info.AudioTracks)
+	}
+	if info.FormatStartTime < 0.08 {
+		t.Fatalf("expected non-zero FormatStartTime, got %.6f", info.FormatStartTime)
+	}
+	subs, err := eng.ProbeSubtitles(ctx, mkv)
+	if err != nil || len(subs) != 1 || subs[0].Title != "English" {
+		t.Fatalf("expected clean English subtitle label, got %+v err=%v", subs, err)
+	}
+	sc := eng.NewSubtitleCache(mkv, subs)
+	defer sc.Close()
+	vtt, err := sc.GetWebVTT(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(vtt), "00:02.000 --> 00:04.500") || !strings.Contains(string(vtt), "00:12.000 --> 00:14.500") || !strings.Contains(string(vtt), "00:20.000 --> 00:22.500") {
+		t.Fatalf("unexpected shifted WebVTT timestamps:\n%s", string(vtt))
+	}
+	for _, target := range []float64{3.0, 12.5, 21.0} {
+		seekArg, actualOff, err := eng.findSeekStart(ctx, mkv, target, info.FormatStartTime)
+		if err != nil {
+			t.Fatalf("findSeekStart(%.1f): %v", target, err)
+		}
+		rawPts, ok := eng.probeActualSeekPTS(ctx, mkv, seekArg)
+		if !ok {
+			t.Fatalf("probeActualSeekPTS failed at %.1f", seekArg)
+		}
+		want := rawPts - info.FormatStartTime
+		if want < 0 {
+			want = 0
+		}
+		if diff := actualOff - want; diff < -0.01 || diff > 0.01 {
+			t.Fatalf("target=%.1f actualOff=%.3f want=%.3f", target, actualOff, want)
+		}
+	}
+}
+
+func TestSignalMetadataAndSeekAlignment(t *testing.T) {
+	eng := testOpenEngine(t)
+	defer eng.Close()
+	moviePath := `C:\Users\Divyanshu Kumar\Videos\SignalS02E01.mkv`
+	if _, err := os.Stat(moviePath); err != nil {
+		t.Skip("local SignalS02E01.mkv not present")
+	}
+	ctx := context.Background()
+	info, needsCompat, err := eng.ProbeMedia(ctx, moviePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needsCompat || !info.MultiAudio || len(info.AudioTracks) != 2 {
+		t.Fatalf("unexpected Signal probe: needs=%v info=%+v", needsCompat, info)
+	}
+	if info.AudioTracks[0].Label != "Hindi" || info.AudioTracks[1].Label != "Korean" {
+		t.Fatalf("expected Hindi/Korean labels without promo noise, got %+v", info.AudioTracks)
+	}
+	if info.FormatStartTime < 0.03 || info.FormatStartTime > 0.05 {
+		t.Fatalf("unexpected format start_time: %.6f", info.FormatStartTime)
+	}
+	subs, err := eng.ProbeSubtitles(ctx, moviePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 2 || subs[0].Title != "English" || subs[1].Title != "English" {
+		t.Fatalf("expected clean English subtitle labels without promo noise, got %+v", subs)
+	}
+	// Verify seek alignment across start, middle, and near-end where raw -ss kf jumped 2-10s back.
+	for _, target := range []float64{45, 600, 1200, 1800, 2600} {
+		seekArg, actualOff, err := eng.findSeekStart(ctx, moviePath, target, info.FormatStartTime)
+		if err != nil {
+			t.Fatalf("findSeekStart(%.0f): %v", target, err)
+		}
+		rawPts, ok := eng.probeActualSeekPTS(ctx, moviePath, seekArg)
+		if !ok {
+			t.Fatalf("probeActualSeekPTS(%.3f) failed", seekArg)
+		}
+		expectedOff := rawPts - info.FormatStartTime
+		if expectedOff < 0 {
+			expectedOff = 0
+		}
+		diff := actualOff - expectedOff
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 0.01 {
+			t.Fatalf("target=%.0f offset mismatch: actualOff=%.3f expectedOff=%.3f diff=%.3f", target, actualOff, expectedOff, diff)
+		}
 	}
 }
