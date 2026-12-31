@@ -12,6 +12,7 @@ import { ChatPanel, ChatTrigger, useChat } from './Chat'
 import { RoomSettingsPanel } from './RoomSettings'
 import { loadIndicatorPrefs, saveIndicatorPrefs, type IndicatorPrefs } from './indicator'
 import { useVoice, VoiceAudioElements, VoiceDockButtons, VoiceSettingsSection } from './Voice'
+import { CameraDockButton, CameraSettingsSection, CameraStrip, useCamera } from './Camera'
 import { UpdateBanner, UpdateSettingsSection, useDesktopUpdates } from './UpdateStatus'
 
 function Approval({ checked, change, disabled }: {
@@ -231,7 +232,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
   headerExitEl: HTMLDivElement | null
   updates: ReturnType<typeof useDesktopUpdates>
 }) {
-  const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal } = useLive(session)
+  const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal, cameraSignal, cameraAck, sendCameraState, sendCameraSignal } = useLive(session)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -244,6 +245,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
   const notificationState = useNotifications(view?.notifications)
   const chatState = useChat({ feed: chatFeed, chatAck, chatState: view?.chat, selfId: view?.self, sendChat })
   const voiceState = useVoice({ view, connected, sendVoiceState, sendVoiceSignal, voiceSignal, voiceAck })
+  const cameraState = useCamera({ view, connected, sendCameraState, sendCameraSignal, cameraSignal, cameraAck })
   const selectedAt = useMemo(() => Date.now(), [view?.movie?.id])
   const [logPath, setLogPath] = useState('')
   useEffect(() => {
@@ -365,16 +367,14 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
       onExitAction={exitAction}
       setError={setError}
       voiceSettingsSlot={<VoiceSettingsSection state={voiceState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
+      cameraSettingsSlot={<CameraSettingsSection state={cameraState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
       updateSettingsSlot={<UpdateSettingsSection state={updates} />}
       indicatorPrefs={indicatorPrefs}
       onIndicatorPrefsChange={updateIndicatorPrefs}
     />}
   </>
 
-  const cameraStrip = <section className="camera-strip" aria-label="Participant camera area">
-    <span className="camera-strip-label">Cameras</span>
-    <small>Reserved for participant facecams (Milestone 3C).</small>
-  </section>
+  const cameraStrip = <CameraStrip state={cameraState} />
 
   // Keep MoviePlayer mounted during brief WS blips so buffer, volume, subtitles,
   // and fullscreen survive reconnects; unmount immediately on closure/leave/auth loss.
@@ -417,7 +417,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
             send={sendPlayback}
             seekAck={seekAck}
             dockLaunchers={dockLaunchers}
-            dockMediaSlot={<VoiceDockButtons state={voiceState} connected={connected} />}
+            dockMediaSlot={<><VoiceDockButtons state={voiceState} connected={connected} /><CameraDockButton state={cameraState} connected={connected} /></>}
             quietIndicators={quietIndicators}
             indicatorPrefs={indicatorPrefs}
             onIndicatorPrefsChange={updateIndicatorPrefs}
@@ -429,7 +429,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
             </section>
             <div className="no-movie-dock">
               <span className="no-movie-dock-hint">{view.members?.length ?? 1} in room{pendingCount > 0 ? ` · ${pendingCount} waiting` : ''}</span>
-              <div className="dock-launchers"><VoiceDockButtons state={voiceState} connected={connected} />{dockLaunchers}</div>
+              <div className="dock-launchers"><VoiceDockButtons state={voiceState} connected={connected} /><CameraDockButton state={cameraState} connected={connected} />{dockLaunchers}</div>
             </div>
           </>}
           {cameraStrip}

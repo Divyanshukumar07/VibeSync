@@ -2,12 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { newerSnapshot, playbackClock, type Playback } from './Sync'
 import type { ChatMessage } from './chatUtils'
 import type { VoiceRole, VoiceSignal, VoiceState } from './voiceUtils'
+import type { CameraRole, CameraSignal, CameraState } from './cameraUtils'
 import type { MediaPermissions } from './mediaPermissions'
 import type { AudioTrack } from './audioTracks'
 
-export type { AudioTrack, ChatMessage, MediaPermissions, VoiceSignal, VoiceState }
+export type { AudioTrack, CameraSignal, CameraState, ChatMessage, MediaPermissions, VoiceSignal, VoiceState }
 export type VoiceAck = { id: string; accepted: boolean; error?: string }
 export type VoiceHandler = (signal: VoiceSignal, view: View) => void
+export type CameraAck = { id: string; accepted: boolean; error?: string }
+export type CameraHandler = (signal: CameraSignal, view: View) => void
 export type ChatState = {
   enabled: boolean
   canSend: boolean
@@ -73,6 +76,7 @@ export type View = {
   control?: { allowed: boolean; everyone: boolean; toggle?: boolean; overrides?: Record<string, boolean> }
   chat?: ChatState
   voice?: VoiceState
+  camera?: CameraState
   mediaPermissions?: MediaPermissions
   movie?: { id: string; name: string; size: number; type: string; tracks?: string[]; compat?: MovieCompat; subtitles?: SubtitleTrack[] }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
@@ -85,10 +89,10 @@ export type View = {
 
 export type PlaybackCommand =
   | { action: 'play' | 'pause' | 'toggle' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
-  | { action: 'control-all' | 'chat-all' | 'voice-all'; allowed: boolean }
+  | { action: 'control-all' | 'chat-all' | 'voice-all' | 'camera-all'; allowed: boolean }
   | { action: 'media-mode'; mode: MediaPermissions }
   | { action: 'default-audio'; movieId: string; id: string }
-  | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive'; id: string; allowed: boolean | null }
+  | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive' | 'camera-member' | 'camera-receive'; id: string; allowed: boolean | null }
   | { action: 'playback-error' }
 
 export type SeekAck = { id: string; accepted: boolean; revision: number }
@@ -149,6 +153,8 @@ export function useLive(session: Session) {
   // Signaling is an ordered event stream. A React state slot loses frames when renders batch.
   const voiceSignal = useRef<VoiceHandler | null>(null)
   const [voiceAck, setVoiceAck] = useState<VoiceAck>()
+  const cameraSignal = useRef<CameraHandler | null>(null)
+  const [cameraAck, setCameraAck] = useState<CameraAck>()
   const chatSeq = useRef(0)
   const active = useRef<WebSocket | null>(null)
   const latest = useRef<View | undefined>(undefined)
@@ -170,6 +176,16 @@ export function useLive(session: Session) {
   const sendVoiceSignal = useCallback((to: string, kind: VoiceSignal['kind'], role: VoiceRole, data?: unknown) => {
     if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
     active.current.send(JSON.stringify(data === undefined ? { action: 'voice-signal', to, kind, role } : { action: 'voice-signal', to, kind, role, data }))
+    return true
+  }, [])
+  const sendCameraState = useCallback((isActive: boolean, requestId?: string) => {
+    if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
+    active.current.send(JSON.stringify(requestId ? { action: 'camera-state', active: isActive, requestId } : { action: 'camera-state', active: isActive }))
+    return true
+  }, [])
+  const sendCameraSignal = useCallback((to: string, kind: CameraSignal['kind'], role: CameraRole, data?: unknown) => {
+    if (active.current?.readyState !== WebSocket.OPEN || latest.current?.status !== 'admitted') return false
+    active.current.send(JSON.stringify(data === undefined ? { action: 'camera-signal', to, kind, role } : { action: 'camera-signal', to, kind, role, data }))
     return true
   }, [])
   useEffect(() => {
@@ -202,6 +218,8 @@ export function useLive(session: Session) {
           chatMessages?: ChatMessage[]
           voiceAck?: VoiceAck
           voiceSignal?: VoiceSignal
+          cameraAck?: CameraAck
+          cameraSignal?: CameraSignal
         } = JSON.parse(event.data)
         if (message.clock) {
           if (message.clock === String(probes) && message.serverTime !== undefined) {
@@ -216,6 +234,13 @@ export function useLive(session: Session) {
         if (message.voiceSignal) {
           if (active.current === current && latest.current?.status === 'admitted') {
             voiceSignal.current?.(message.voiceSignal, latest.current)
+          }
+          return
+        }
+        if (message.cameraAck) { setCameraAck(message.cameraAck); return }
+        if (message.cameraSignal) {
+          if (active.current === current && latest.current?.status === 'admitted') {
+            cameraSignal.current?.(message.cameraSignal, latest.current)
           }
           return
         }
@@ -276,5 +301,5 @@ export function useLive(session: Session) {
       socket.close()
     }
   }, [session])
-  return { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal }
+  return { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal, cameraSignal, cameraAck, sendCameraState, sendCameraSignal }
 }

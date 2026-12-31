@@ -781,6 +781,33 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 				if upstream.WriteJSON(fwd) != nil {
 					return
 				}
+			case "camera-state":
+				if command.Active == nil {
+					continue
+				}
+				fwd := struct {
+					Action    string `json:"action"`
+					Active    *bool  `json:"active"`
+					RequestID string `json:"requestId,omitempty"`
+				}{Action: "camera-state", Active: command.Active, RequestID: command.RequestID}
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(fwd) != nil {
+					return
+				}
+			case "camera-signal":
+				// Never forward host-only camera permission actions or client-supplied sender identity.
+				fwd := struct {
+					Action    string          `json:"action"`
+					To        string          `json:"to"`
+					Kind      string          `json:"kind"`
+					Role      string          `json:"role,omitempty"`
+					Data      json.RawMessage `json:"data,omitempty"`
+					RequestID string          `json:"requestId,omitempty"`
+				}{Action: "camera-signal", To: command.To, Kind: command.Kind, Role: command.Role, Data: command.Data, RequestID: command.RequestID}
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(fwd) != nil {
+					return
+				}
 			}
 		}
 	}()

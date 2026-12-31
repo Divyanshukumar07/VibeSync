@@ -143,7 +143,7 @@ func main() {
 		Width: 1180, Height: 820, MinWidth: 400, MinHeight: 560,
 		BackgroundColour: application.NewRGB(12, 16, 16),
 		Permissions: map[application.PermissionType]application.Permission{
-			application.PermissionCamera:        application.PermissionDeny,
+			application.PermissionCamera:        application.PermissionDefault,
 			application.PermissionMicrophone:    application.PermissionDefault,
 			application.PermissionGeolocation:   application.PermissionDeny,
 			application.PermissionNotifications: application.PermissionDeny,

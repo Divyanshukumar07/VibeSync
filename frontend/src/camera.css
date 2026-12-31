@@ -1,0 +1,79 @@
+/* Camera C1 styling (Stage 3C foundation) */
+
+.dock-icon.camera-active {
+  border-color: var(--lime);
+  color: var(--lime);
+  background: #233320;
+}
+
+.camera-tiles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.camera-tile {
+  position: relative;
+  width: 144px;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0d1211;
+  border: 1px solid #2b3834;
+  flex: none;
+}
+
+.camera-tile video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.camera-tile.local video {
+  transform: scaleX(-1);
+}
+
+.camera-tile-label {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(8, 12, 11, 0.78);
+  color: #e6ece7;
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.camera-tile-label span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.camera-tile-status {
+  color: #9aa8a0;
+  flex: none;
+}
+
+.camera-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #24302d;
+}
+
+.camera-settings h4 {
+  margin: 0;
+  font-size: 13px;
+  color: #e6ece7;
+}

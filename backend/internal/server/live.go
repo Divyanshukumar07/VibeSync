@@ -77,6 +77,11 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		Accepted bool   `json:"accepted"`
 		Error    string `json:"error,omitempty"`
 	}
+	type cameraAcknowledgment struct {
+		ID       string `json:"id"`
+		Accepted bool   `json:"accepted"`
+		Error    string `json:"error,omitempty"`
+	}
 	type socketCommand struct {
 		RequestID string          `json:"requestId,omitempty"`
 		Action    string          `json:"action"`
@@ -96,6 +101,7 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 	clocks := make(chan string, 1)
 	chatAcks := make(chan chatAcknowledgment, 16)
 	voiceAcks := make(chan voiceAcknowledgment, 16)
+	cameraAcks := make(chan cameraAcknowledgment, 16)
 	refresh := func(string) error { return conn.SetReadDeadline(time.Now().Add(3 * heartbeat)) }
 	_ = refresh("")
 	conn.SetPongHandler(refresh)
@@ -159,6 +165,11 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				_ = a.limits.allow(ip, "voice-perm", 120, time.Now()) && sub.ApplyVoicePermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
+			case "camera-all", "camera-member", "camera-receive":
+				if !sub.IsHost() {
+					continue
+				}
+				_ = a.limits.allow(ip, "camera-perm", 120, time.Now()) && sub.ApplyCameraPermission(cmd.Action, cmd.ID, cmd.Allowed) == nil
 			case "default-audio":
 				if sub.IsHost() && a.limits.allow(ip, "default-audio", 120, time.Now()) {
 					_ = sub.ApplyDefaultAudio(cmd.MovieID, cmd.ID)
@@ -199,6 +210,42 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 				if !ack.Accepted && cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
 					select {
 					case voiceAcks <- ack:
+					case <-stop:
+						return
+					default:
+					}
+				}
+			case "camera-state":
+				ack := cameraAcknowledgment{ID: cmd.RequestID}
+				if cmd.Active == nil {
+					ack.Error = room.ErrAction.Error()
+				} else if !a.limits.allow(ip, "camera-state", 60, time.Now()) {
+					ack.Error = room.ErrCameraRate.Error()
+				} else if err := sub.SetCameraActive(*cmd.Active); err != nil {
+					ack.Error = err.Error()
+				} else {
+					ack.Accepted = true
+				}
+				if cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case cameraAcks <- ack:
+					case <-stop:
+						return
+					default:
+					}
+				}
+			case "camera-signal":
+				ack := cameraAcknowledgment{ID: cmd.RequestID}
+				if !a.limits.allow(ip, "camera-signal", 600, time.Now()) {
+					ack.Error = room.ErrCameraRate.Error()
+				} else if err := sub.RouteCameraSignal(cmd.To, cmd.Kind, cmd.Role, cmd.Data); err != nil {
+					ack.Error = err.Error()
+				} else {
+					ack.Accepted = true
+				}
+				if !ack.Accepted && cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case cameraAcks <- ack:
 					case <-stop:
 						return
 					default:
@@ -325,6 +372,20 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 			if conn.WriteJSON(struct {
 				VoiceSignal room.VoiceSignal `json:"voiceSignal"`
 			}{vsig}) != nil {
+				return
+			}
+		case cack := <-cameraAcks:
+			conn.SetWriteDeadline(time.Now().Add(timeout))
+			if conn.WriteJSON(struct {
+				CameraAck cameraAcknowledgment `json:"cameraAck"`
+			}{cack}) != nil {
+				return
+			}
+		case csig := <-sub.CameraSignals():
+			conn.SetWriteDeadline(time.Now().Add(timeout))
+			if conn.WriteJSON(struct {
+				CameraSignal room.CameraSignal `json:"cameraSignal"`
+			}{csig}) != nil {
 				return
 			}
 		case <-ticker.C:

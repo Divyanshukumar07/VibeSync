@@ -43,6 +43,7 @@ type View struct {
 	Control          *Control         `json:"control,omitempty"`
 	Chat             *ChatState       `json:"chat,omitempty"`
 	Voice            *VoiceState      `json:"voice,omitempty"`
+	Camera           *CameraState     `json:"camera,omitempty"`
 	MediaPermissions MediaPermissions `json:"mediaPermissions,omitempty"`
 	Movie            *Movie           `json:"movie,omitempty"`
 	Status           string           `json:"status"`
@@ -73,6 +74,10 @@ type participant struct {
 	micReceive      *bool
 	micActive       bool
 	voiceTimes      []time.Time
+	camSend         *bool
+	camReceive      *bool
+	camActive       bool
+	camTimes        []time.Time
 	lastPlayErrAt   time.Time
 	Member
 	token       string
@@ -94,6 +99,7 @@ type Store struct {
 	chatID          uint64
 	chatDisabled    bool
 	micDisabled     bool
+	camDisabled     bool
 	mediaMode       MediaPermissions
 	subs            []*Subscription
 	playback        Playback
@@ -288,6 +294,7 @@ func (s *Store) Admin(token string, c Command) error {
 		s.chatID = 0
 		s.chatDisabled = false
 		s.micDisabled = false
+		s.camDisabled = false
 		s.mediaMode = MediaSubtitlesOnly
 		s.subs = nil
 		s.playback = Playback{}
@@ -362,6 +369,7 @@ func (s *Store) CloseForShutdown() {
 	s.chatID = 0
 	s.chatDisabled = false
 	s.micDisabled = false
+	s.camDisabled = false
 	s.subs = nil
 	s.playback = Playback{}
 	s.controlEveryone = false
@@ -404,6 +412,7 @@ type Subscription struct {
 	chatInitialized bool // protected by store.mu
 	chatCursor      uint64
 	voiceSignals    chan VoiceSignal
+	cameraSignals   chan CameraSignal
 	store           *Store
 	person          *participant
 	once            sync.Once
@@ -449,7 +458,7 @@ func (s *Store) Subscribe(token string, host bool, devices ...Device) (*Subscrip
 				p.Online = true
 				s.notify()
 			}
-			sub := &Subscription{store: s, person: p, voiceSignals: make(chan VoiceSignal, voiceSignalBuffer)}
+			sub := &Subscription{store: s, person: p, voiceSignals: make(chan VoiceSignal, voiceSignalBuffer), cameraSignals: make(chan CameraSignal, cameraSignalBuffer)}
 			s.subs = append(s.subs, sub)
 			return sub, nil
 		}
@@ -470,6 +479,7 @@ func (sub *Subscription) Close() {
 		if p.connections == 0 && slices.Contains(s.people, p) {
 			p.Online = false
 			p.micActive = false
+			p.camActive = false
 			audience := ""
 			if p.status == "pending" {
 				audience = "host"
@@ -502,10 +512,14 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 	v.Control = &Control{Toggle: true, Allowed: s.canControl(p), Everyone: s.controlEveryone}
 	v.Chat = &ChatState{Enabled: !s.chatDisabled, CanSend: s.canChatSend(p), CanReceive: s.canChatReceive(p)}
 	v.Voice = &VoiceState{Enabled: !s.micDisabled, CanSend: s.canMicSend(p), CanReceive: s.canMicReceive(p)}
+	v.Camera = &CameraState{Enabled: !s.camDisabled, CanSend: s.canCamSend(p), CanReceive: s.canCamReceive(p)}
 	v.MediaPermissions = s.effectiveMediaMode()
 	for _, other := range s.people {
 		if other.status == "admitted" && other.Online && other.micActive && s.canMicSend(other) {
 			v.Voice.Active = append(v.Voice.Active, other.ID)
+		}
+		if other.status == "admitted" && other.Online && other.camActive && s.canCamSend(other) {
+			v.Camera.Active = append(v.Camera.Active, other.ID)
 		}
 	}
 	if p.Host {
@@ -514,6 +528,8 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 		v.Chat.ReceiveBlocked = make(map[string]bool)
 		v.Voice.Overrides = make(map[string]bool)
 		v.Voice.ReceiveBlocked = make(map[string]bool)
+		v.Camera.Overrides = make(map[string]bool)
+		v.Camera.ReceiveBlocked = make(map[string]bool)
 		for _, other := range s.people {
 			if other.control != nil {
 				v.Control.Overrides[other.ID] = *other.control
@@ -529,6 +545,12 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 			}
 			if other.micReceive != nil && !*other.micReceive {
 				v.Voice.ReceiveBlocked[other.ID] = true
+			}
+			if other.camSend != nil {
+				v.Camera.Overrides[other.ID] = *other.camSend
+			}
+			if other.camReceive != nil && !*other.camReceive {
+				v.Camera.ReceiveBlocked[other.ID] = true
 			}
 		}
 	}
