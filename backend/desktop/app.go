@@ -436,7 +436,25 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		addrs := discovery.FindUpdatePeers(r.Context())
 		out := make([]updater.LANPeerSummary, 0, len(addrs))
 		for _, addr := range addrs {
-			out = append(out, updater.LANPeerSummary{Address: addr, Available: false})
+			summary := updater.LANPeerSummary{Address: addr}
+			if d.updater != nil {
+				mctx, mcancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+				adv, _, merr := d.updater.FetchAndVerifyPeerManifest(mctx, "http://"+addr)
+				mcancel()
+				if merr != nil {
+					summary.Error = merr.Error()
+				} else {
+					summary.PeerName = adv.PeerName
+					summary.AppVersion = adv.AppVersion
+					summary.PolicySequence = adv.PolicySequence
+					summary.PackageID = adv.PackageID
+					summary.CachedVersion = adv.CachedVersion
+					summary.PackageSizeBytes = adv.PackageSizeBytes
+					summary.Verified = true
+					summary.Available = adv.HasCachedAsset
+				}
+			}
+			out = append(out, summary)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"peers": out})
 		return

@@ -149,14 +149,32 @@ Implemented in Phase U4:
   - `EvaluateHostCreateCompatibility()` mirrors `EvaluateJoinCompatibility()` on room creation (still gated behind the test-only `-enforce-update-version` flag in test builds; **OFF by default in production**).
 - **Active-transfer pinning (`backend/internal/updater/packages.go`)**:
   - `OpenPackageForPeer` holds a pin refcount so `evictForSpace` never deletes an installer mid-transfer, and `purgeRevoked` hides/blocks revoked packages immediately while deferring file deletion until the last active reader finishes.
-- **Production release setup & physical validation**:
-  - **Offline publisher signing key vs. GitHub Actions secrets**:
-    - *Offline key (recommended for root trust)*: the Ed25519 private key never enters GitHub servers or CI logs. CI builds the unsigned/Authenticode-signed **draft** installer and `SHA256SUMS.txt`; a maintainer downloads the draft artifact locally, verifies its hash, signs `vibesync-release-policy.json` offline using `backend/cmd/vibesync-sign`, and uploads only the signed policy JSON before clicking **Publish**. A compromised CI runner cannot mint arbitrary trusted releases.
-    - *GitHub Actions secret key (`VIBESYNC_ED25519_KEY_B64`)*: enables one-click automated draft signing in `.github/workflows/release.yml`, protected by the `release` environment with required human reviewers, at the cost of trusting GitHub's secret runtime during builds.
-    - *Recommended maintainable workflow*: keep `.github/workflows/release.yml` strictly `workflow_dispatch`-only (`confirm_release=PUBLISH_DRAFT`, draft output only), protect the `release` environment, and prefer **offline Ed25519 policy signing** for stable public releases once real publisher keys are provisioned.
-  - Generate offline keys outside the repo: `go -C backend run ./cmd/vibesync-sign -init-key -key-id root-2026-1 -priv <outside-repo> -pub-out <pubkeys.json>`.
-  - Local isolated release validation (uses TEST-ONLY keys outside the repo; never production credentials): `.\scripts\test-release\Run-LocalReleaseValidation.ps1`.
-  - GitHub Environment `release` secrets (only if using CI-assisted signing): `VIBESYNC_ED25519_KEY_B64`, `VIBESYNC_ED25519_KEY_ID`, `VIBESYNC_PUBKEYS_JSON` (plus optional Authenticode `VIBESYNC_SIGN_PFX_B64` / `VIBESYNC_SIGN_PFX_PASSWORD`).
+- **Production release setup & offline root key workflow**:
+  - **Chosen architecture: Offline Root Key** — no Ed25519 publisher private key is ever stored in the repository or GitHub Actions secrets.
+    1. CI ([release.yml](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/.github/workflows/release.yml), `workflow_dispatch` with `confirm_release=BUILD_DRAFT`) embeds **only** `VIBESYNC_PUBKEYS_JSON` (public keys only), builds `VibeSync-Setup-<ver>-windows-amd64.exe`, generates `SHA256SUMS.txt` and `unsigned-release-policy.json`, and uploads a **DRAFT** GitHub Release.
+    2. Maintainer downloads the draft release assets locally and signs offline via [Sign-DraftRelease.ps1](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/scripts/release/Sign-DraftRelease.ps1) (verifies `SHA256SUMS.txt` first, signs using the local private key outside the repo, and re-verifies with `vibesync-sign -verify` against the public key map).
+    3. Maintainer uploads **only** `vibesync-release-policy.json` to the draft release.
+    4. Maintainer runs [verify-release-policy.yml](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/.github/workflows/verify-release-policy.yml) to confirm every asset matches the signed policy and `SHA256SUMS.txt`.
+    5. Maintainer reviews and explicitly clicks **Publish release** on GitHub.
+  - **One-time offline key setup**: run [Init-OfflineSigningKey.ps1](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/scripts/release/Init-OfflineSigningKey.ps1) (`-KeyId root-2026-1`). Stores keys outside the repo with user-only ACL (`icacls`) and never prints private key contents.
+  - **Key & artifact handling matrix**:
+    | File | Backup Offline? | Safe to Share / Upload? | Never Do |
+    |---|---|---|---|
+    | `*.priv.b64` (Ed25519 private key) | **YES** (encrypted USB / vault) | **NO — NEVER** | Never commit, email, paste, or store in GitHub Actions secrets |
+    | `*.pubkeys.json` (public key map) | Keep copy | **YES** (embed in `VIBESYNC_PUBKEYS_JSON`) | Never substitute test keys into production builds |
+    | `vibesync-release-policy.json` | Optional | **YES** (upload to GitHub Draft Release) | Never edit manually after signing |
+    | `SHA256SUMS.txt` / installer `.exe` | Optional | **YES** (Draft/Published Release) | Never re-upload unsigned/unverified binaries |
+    | Authenticode `.pfx` + password | **YES** (offline vault) | Optional CI `release` env secret only | Never commit to Git |
+  - **Controlled Draft Online Update Test Plan (`0.1.0 -> 0.1.1`, isolated test-only key)**:
+    1. Generate a temporary test-only keypair (`Init-OfflineSigningKey.ps1 -KeyId test-2026-1 -VaultDir "$env:TEMP\vs-test-vault"`). Do **not** register test keys as production trust.
+    2. Build `0.1.0` locally embedding `test-2026-1.pubkeys.json`, install it in an isolated folder (e.g. `C:\VibeSyncTest`) with `HKCU\Software\VibeSync` backup, and note a test preference marker.
+    3. Trigger a `beta` / draft release run of `0.1.1` (using a test repository or isolated branch/channel config) embedding the same `test-2026-1.pubkeys.json`.
+    4. Download the draft assets, run `Sign-DraftRelease.ps1`, upload `vibesync-release-policy.json`, run `verify-release-policy.yml`, and publish only as a **prerelease/test** release on the test target.
+    5. Launch installed `0.1.0`, open **Settings → App updates**, click **Check for Updates** → confirm `0.1.1` is detected with verified signature.
+    6. Click **Update Now** → confirm download progress, SHA-256 verification, and staging.
+    7. Click **Install & Restart** → confirm `0.1.0` exits, detached `vibesync-updater.exe` installs `0.1.1`, probes `-version-json == 0.1.1`, preserves user settings/caches, retains the verified `0.1.1` package, and relaunches `0.1.1` automatically.
+    8. Delete test-only keys and test prerelease after verification.
+  - Local isolated release validation (no GitHub access needed): [Run-LocalReleaseValidation.ps1](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/scripts/test-release/Run-LocalReleaseValidation.ps1).
   - See [U4_LAN_AND_VM_TEST_PLAN.md](file:///c:/Users/Divyanshu%20Kumar/Documents/coding/VibeSync/DOCUMENTATION/U4_LAN_AND_VM_TEST_PLAN.md) for the reproducible two-PC offline Wi-Fi and clean-Windows VM checklists.
 
 ## Remaining Phases Roadmap (SRS v2.7.3 Section 11.5)

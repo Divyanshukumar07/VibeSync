@@ -1,0 +1,57 @@
+name: Verify Signed Release Policy (Pre-Publish Gate)
+
+# Run manually AFTER the maintainer signs unsigned-release-policy.json offline
+# and uploads vibesync-release-policy.json to the DRAFT GitHub Release.
+# Verifies every release asset matches the Ed25519-signed policy and SHA256SUMS.txt.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Draft release tag to verify (e.g. v0.1.1)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-draft-assets:
+    runs-on: windows-latest
+    environment: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Download draft release assets and verify against public key map
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBKEYS: ${{ vars.VIBESYNC_PUBKEYS_JSON || secrets.VIBESYNC_PUBKEYS_JSON }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if (-not $env:PUBKEYS) { throw 'Missing VIBESYNC_PUBKEYS_JSON.' }
+          if ($env:PUBKEYS -match 'PRIVATE|priv') { throw 'Refusing private key material.' }
+          $Work = Join-Path $env:RUNNER_TEMP 'verify-release'
+          New-Item -ItemType Directory -Force -Path $Work | Out-Null
+          gh release download $env:TAG --dir $Work --repo $env:GITHUB_REPOSITORY
+          $PubFile = Join-Path $Work 'pubkeys.json'
+          [IO.File]::WriteAllText($PubFile, $env:PUBKEYS, [Text.UTF8Encoding]::new($false))
+          $Policy = Join-Path $Work 'vibesync-release-policy.json'
+          if (-not (Test-Path -LiteralPath $Policy)) { throw 'Missing vibesync-release-policy.json on draft release.' }
+          $Installers = @(Get-ChildItem -LiteralPath $Work -Filter 'VibeSync-Setup-*.exe')
+          if ($Installers.Count -ne 1) { throw "Expected exactly 1 installer asset, found $($Installers.Count)." }
+          $Asset = $Installers[0]
+          $SumLine = (Get-Content -LiteralPath (Join-Path $Work 'SHA256SUMS.txt') -Raw).Trim()
+          $ActualHash = (Get-FileHash -LiteralPath $Asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not $SumLine.StartsWith("$ActualHash  $($Asset.Name)")) {
+            throw "SHA256SUMS mismatch for $($Asset.Name)"
+          }
+          go -C backend run ./cmd/vibesync-sign -verify -in $Policy -pub-in $PubFile -asset $Asset.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Signed policy verification FAILED!' }
+          Write-Host "PRE_PUBLISH_VERIFICATION_PASS tag=$env:TAG asset=$($Asset.Name)"

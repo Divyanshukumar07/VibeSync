@@ -233,4 +233,40 @@ func TestBeforeRoomManifestPairingAndHostCreateGate(t *testing.T) {
 	if oldRes.StatusCode != http.StatusUpgradeRequired {
 		t.Fatalf("outdated host create under enforcement expected 426, got %d", oldRes.StatusCode)
 	}
+
+	// 3. Client-side FetchAndVerifyPeerManifest + RequestRemotePair + PollRemotePair flow (single-host loopback).
+	clientPC := updater.Open(updater.Config{
+		Installed: version.Metadata{
+			AppVersion: "1.3.0", PolicySequence: 1, Channel: "stable",
+			Platform: "windows", Arch: "amd64", ProtocolVersion: "vibesync/1", MinCompatibleProtocol: "vibesync/1",
+		},
+		TrustStore: updater.TrustStore{
+			Keys:            map[string]ed25519.PublicKey{"root-1": pub},
+			AllowedAssetURL: func(*url.URL) bool { return true },
+		},
+		DownloadClient:       srv.Client(),
+		UpdateDir:            filepath.Join(t.TempDir(), "u13-client"),
+		AllowLANTestLoopback: true,
+		Now:                  func() time.Time { return now },
+	})
+	defer clientPC.Close()
+	mAdv, _, err := clientPC.FetchAndVerifyPeerManifest(context.Background(), srv.URL)
+	if err != nil || !mAdv.HasCachedAsset || mAdv.CachedVersion != "1.4.0" {
+		t.Fatalf("before-room manifest discovery failed: adv=%+v err=%v", mAdv, err)
+	}
+	remoteReq, err := clientPC.RequestRemotePair(context.Background(), srv.URL, "GuestLaptop")
+	if err != nil || len(remoteReq.VerifyCode) != 6 {
+		t.Fatalf("RequestRemotePair failed: %+v err=%v", remoteReq, err)
+	}
+	if _, err := host14.DecidePairRequest(remoteReq.PairID, true); err != nil {
+		t.Fatal(err)
+	}
+	polled, err := clientPC.PollRemotePair(context.Background(), srv.URL, remoteReq.PairID, remoteReq.RequestSecret)
+	if err != nil || polled.Status != "approved" || polled.PeerToken == "" {
+		t.Fatalf("PollRemotePair failed: %+v err=%v", polled, err)
+	}
+	stLAN, err := clientPC.StageFromLANPeer(context.Background(), srv.URL, polled.PeerToken, "HostPC")
+	if err != nil || stLAN.StageState != updater.StageStaged || stLAN.StagedVersion != "1.4.0" {
+		t.Fatalf("paired LAN download failed: st=%+v err=%v", stLAN, err)
+	}
 }

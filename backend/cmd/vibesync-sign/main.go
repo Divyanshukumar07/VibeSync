@@ -24,13 +24,73 @@ import (
 
 func main() {
 	initKey := flag.Bool("init-key", false, "generate a new Ed25519 signing keypair OUTSIDE the repository")
+	verifyMode := flag.Bool("verify", false, "verify a signed vibesync-release-policy.json against -pub-in and optional -asset")
 	keyID := flag.String("key-id", "", "publisher key ID (e.g. root-2026-1)")
-	privPath := flag.String("priv", "", "path to base64 Ed25519 private key file (or set VIBESYNC_ED25519_KEY_B64)")
+	privPath := flag.String("priv", "", "path to base64 Ed25519 private key file (never store inside repo)")
 	pubOut := flag.String("pub-out", "", "path to write base64 Ed25519 public key JSON map when using -init-key")
-	policyIn := flag.String("in", "", "unsigned ReleasePolicy JSON input")
-	assetPath := flag.String("asset", "", "optional installer file to compute and enforce SHA-256 + sizeBytes on the matching release")
+	pubIn := flag.String("pub-in", "", "path to public key JSON map when using -verify")
+	policyIn := flag.String("in", "", "unsigned ReleasePolicy JSON input (or signed policy JSON with -verify)")
+	assetPath := flag.String("asset", "", "optional installer file to compute/verify SHA-256 + sizeBytes")
 	outPath := flag.String("out", "", "signed vibesync-release-policy.json output path")
 	flag.Parse()
+
+	if *verifyMode {
+		if *policyIn == "" || *pubIn == "" {
+			fatalf("-verify requires -in and -pub-in")
+		}
+		pubRaw, err := os.ReadFile(*pubIn)
+		if err != nil {
+			fatalf("read public key map: %v", err)
+		}
+		pubRaw = bytes.TrimPrefix(pubRaw, []byte{0xef, 0xbb, 0xbf})
+		var encoded map[string]string
+		if err := json.Unmarshal(pubRaw, &encoded); err != nil {
+			fatalf("parse public key map: %v", err)
+		}
+		keys := make(map[string]ed25519.PublicKey, len(encoded))
+		for id, b64 := range encoded {
+			pub, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+			if id == "" || derr != nil || len(pub) != ed25519.PublicKeySize {
+				fatalf("invalid public key entry for %q", id)
+			}
+			keys[id] = ed25519.PublicKey(pub)
+		}
+		envRaw, err := os.ReadFile(*policyIn)
+		if err != nil {
+			fatalf("read signed policy: %v", err)
+		}
+		envRaw = bytes.TrimPrefix(envRaw, []byte{0xef, 0xbb, 0xbf})
+		var env updater.SignedPolicyEnvelope
+		if err := json.Unmarshal(envRaw, &env); err != nil {
+			fatalf("parse signed policy envelope: %v", err)
+		}
+		ts := updater.TrustStore{Keys: keys}
+		vp, err := ts.VerifyEnvelope(env, updater.LocalState{}, time.Now().UTC(), false)
+		if err != nil {
+			fatalf("policy verification FAILED: %v", err)
+		}
+		if *assetPath != "" {
+			hashHex, size, err := fileSHA256(*assetPath)
+			if err != nil {
+				fatalf("hash asset: %v", err)
+			}
+			base := filepath.Base(*assetPath)
+			matched := false
+			for _, rel := range vp.Policy.Releases {
+				if rel.Asset.Name == base {
+					if !strings.EqualFold(rel.Asset.SHA256, hashHex) || rel.Asset.SizeBytes != size {
+						fatalf("asset %q mismatch against signed policy (got sha256=%s size=%d, policy sha256=%s size=%d)", base, hashHex, size, rel.Asset.SHA256, rel.Asset.SizeBytes)
+					}
+					matched = true
+				}
+			}
+			if !matched {
+				fatalf("asset %q not present in signed policy", base)
+			}
+		}
+		fmt.Printf("VERIFIED policy keyId=%s seq=%d releases=%d revocations=%d\n", vp.KeyID, vp.Policy.Sequence, len(vp.Policy.Releases), len(vp.Policy.Revocations))
+		return
+	}
 
 	if *initKey {
 		if *keyID == "" || *privPath == "" || *pubOut == "" {
@@ -112,7 +172,9 @@ func main() {
 	if _, err := ts.VerifyEnvelope(env, updater.LocalState{}, time.Now().UTC(), false); err != nil {
 		fatalf("self-verification failed: %v", err)
 	}
-	outBytes, err := json.MarshalIndent(env, "", "  ")
+	// Use compact json.Marshal (NOT MarshalIndent) so json.RawMessage Payload keeps
+	// the exact signed byte sequence without indentation whitespace being injected.
+	outBytes, err := json.Marshal(env)
 	if err != nil {
 		fatalf("marshal envelope: %v", err)
 	}

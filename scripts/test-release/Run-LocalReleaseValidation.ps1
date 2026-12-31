@@ -50,10 +50,9 @@ $OldProc = $null
 $RestartedProc = $null
 try {
     Write-Host '=== 1. GENERATE ISOLATED TEST-ONLY ED25519 KEYPAIR (OUTSIDE REPO) ==='
-    $PrivPath = Join-Path $KeyDir 'test-only.priv.b64'
-    $PubPath = Join-Path $KeyDir 'test-only-pubkeys.json'
-    & $GoExe -C (Join-Path $Root 'backend') run ./cmd/vibesync-sign -init-key -key-id test-only-2026 -priv $PrivPath -pub-out $PubPath
-    if ($LASTEXITCODE -ne 0) { throw 'Test key generation failed' }
+    & (Join-Path $Root 'scripts\release\Init-OfflineSigningKey.ps1') -KeyId 'test-only-2026' -VaultDir $KeyDir -Force
+    $PrivPath = Join-Path $KeyDir 'test-only-2026.priv.b64'
+    $PubPath = Join-Path $KeyDir 'test-only-2026.pubkeys.json'
 
     Write-Host '=== 2. BUILD TWO VERSIONED TEST INSTALLERS (0.1.0 & 0.1.1) ==='
     & (Join-Path $Root 'scripts\build-installer.ps1') -Version '0.1.0' -PolicySequence '1' -PublicKeysFile $PubPath -OutputDir $OutDir
@@ -77,8 +76,14 @@ try {
         revocations = @()
     }
     [IO.File]::WriteAllText($UnsignedPol, ($Pol2 | ConvertTo-Json -Depth 6), $Utf8NoBom)
-    & $GoExe -C (Join-Path $Root 'backend') run ./cmd/vibesync-sign -key-id test-only-2026 -priv $PrivPath -in $UnsignedPol -asset $Inst011 -out $SignedPol
-    if ($LASTEXITCODE -ne 0) { throw 'Policy signing failed' }
+    & (Join-Path $Root 'scripts\release\Sign-DraftRelease.ps1') `
+        -KeyId 'test-only-2026' `
+        -PrivateKeyPath $PrivPath `
+        -PublicKeysFile $PubPath `
+        -InstallerPath $Inst011 `
+        -UnsignedPolicyPath $UnsignedPol `
+        -Sha256SumsPath (Join-Path $OutDir 'SHA256SUMS.txt') `
+        -OutPath $SignedPol
 
     $UnsignedRev = Join-Path $TestAbs 'unsigned-revoke-seq3.json'
     $SignedRev = Join-Path $OutDir 'vibesync-release-policy-revoke.json'

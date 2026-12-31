@@ -358,8 +358,13 @@ export function UpdateSettingsSection({ state }: { state: ReturnType<typeof useD
         {state.lanPeers.length > 0 && <>
           <small>Discovered LAN desktop peers</small>
           {state.lanPeers.map((p) => (
-            <div key={p.address} className="settings-note" style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 }}>
-              <span>{p.address}</span>
+            <div key={p.address} className="settings-note" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginTop: 4 }}>
+              <span>
+                {p.peerName ? `${p.peerName} (${p.address})` : p.address}
+                {p.verified
+                  ? ` · signed v${p.cachedVersion || p.appVersion || '?'}${p.available && p.packageSizeBytes ? ` (${formatUpdateSize(p.packageSizeBytes)})` : ''}`
+                  : p.error ? ` · unverified (${p.error})` : ''}
+              </span>
               <button type="button" disabled={state.busy} onClick={() => void state.requestRemotePair(p.address)}>Request Update Share</button>
             </div>
           ))}
