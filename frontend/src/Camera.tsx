@@ -852,6 +852,7 @@ function CameraFloatingTile({
   status: string
   state: CameraHookState
 }) {
+  const topReserve = state.isFullscreen ? 48 : 0
   const layout = ensureCameraTileLayout(
     state.prefs,
     peerId,
@@ -859,10 +860,18 @@ function CameraFloatingTile({
     state.bounds.width,
     state.bounds.height,
     state.bounds.bottomReserve,
+    topReserve,
   )
   const rect = clampCameraTileRect(layout, state.bounds.width, state.bounds.height, state.bounds.bottomReserve)
-  const dragRef = useRef<{ pointerId: number; startX: number; startY: number; origX: number; origY: number } | null>(null)
-  const resizeRef = useRef<{ pointerId: number; startX: number; startY: number; origW: number; origH: number } | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [resizing, setResizing] = useState(false)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.()
+    resizeCleanupRef.current?.()
+  }, [])
 
   const stopBubble = (event: { stopPropagation: () => void }) => {
     event.stopPropagation()
@@ -870,59 +879,81 @@ function CameraFloatingTile({
 
   const onDragStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     if ((event.target as HTMLElement).closest('button')) return
+    if (event.pointerType === 'mouse' && event.button !== 0) return
     event.stopPropagation()
     event.preventDefault()
-    event.currentTarget.setPointerCapture(event.pointerId)
+    dragCleanupRef.current?.()
+    const el = event.currentTarget
+    const layer = el.parentElement
+    const tileBox = el.getBoundingClientRect()
+    const layerBox = layer?.getBoundingClientRect()
+    const origX = layerBox ? tileBox.left - layerBox.left : rect.x
+    const origY = layerBox ? tileBox.top - layerBox.top : rect.y
+    const pointerId = event.pointerId
+    const startX = event.clientX
+    const startY = event.clientY
+    try { el.setPointerCapture(pointerId) } catch { /* window listeners keep drag alive */ }
+    setDragging(true)
     state.bringForward(peerId)
-    dragRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      origX: rect.x,
-      origY: rect.y,
-    }
-  }
 
-  const onDragMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const d = dragRef.current
-    if (!d || d.pointerId !== event.pointerId) return
-    event.stopPropagation()
-    state.moveTile(peerId, d.origX + (event.clientX - d.startX), d.origY + (event.clientY - d.startY))
-  }
-
-  const onDragEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (dragRef.current?.pointerId === event.pointerId) {
-      event.stopPropagation()
-      dragRef.current = null
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return
+      e.preventDefault()
+      state.moveTile(peerId, origX + (e.clientX - startX), origY + (e.clientY - startY))
     }
+    const finish = (e?: Event) => {
+      if (e instanceof PointerEvent && e.pointerId !== pointerId) return
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', finish)
+      el.removeEventListener('lostpointercapture', finish)
+      try { if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId) } catch {}
+      dragCleanupRef.current = null
+      setDragging(false)
+    }
+    dragCleanupRef.current = () => finish()
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+    el.addEventListener('lostpointercapture', finish)
   }
 
   const onResizeStart = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return
     event.stopPropagation()
     event.preventDefault()
-    event.currentTarget.setPointerCapture(event.pointerId)
+    resizeCleanupRef.current?.()
+    const el = event.currentTarget
+    const tileBox = el.parentElement?.getBoundingClientRect()
+    const origW = tileBox ? tileBox.width : rect.width
+    const origH = tileBox ? tileBox.height : rect.height
+    const pointerId = event.pointerId
+    const startX = event.clientX
+    const startY = event.clientY
+    try { el.setPointerCapture(pointerId) } catch { /* window listeners keep resize alive */ }
+    setResizing(true)
     state.bringForward(peerId)
-    resizeRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      origW: rect.width,
-      origH: rect.height,
-    }
-  }
 
-  const onResizeMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    const r = resizeRef.current
-    if (!r || r.pointerId !== event.pointerId) return
-    event.stopPropagation()
-    state.resizeTile(peerId, r.origW + (event.clientX - r.startX), r.origH + (event.clientY - r.startY))
-  }
-
-  const onResizeEnd = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (resizeRef.current?.pointerId === event.pointerId) {
-      event.stopPropagation()
-      resizeRef.current = null
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return
+      e.preventDefault()
+      state.resizeTile(peerId, origW + (e.clientX - startX), origH + (e.clientY - startY))
     }
+    const finish = (e?: Event) => {
+      if (e instanceof PointerEvent && e.pointerId !== pointerId) return
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', finish)
+      el.removeEventListener('lostpointercapture', finish)
+      try { if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId) } catch {}
+      resizeCleanupRef.current = null
+      setResizing(false)
+    }
+    resizeCleanupRef.current = () => finish()
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+    el.addEventListener('lostpointercapture', finish)
   }
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -936,14 +967,14 @@ function CameraFloatingTile({
   }
 
   return <div
-    className={'camera-tile camera-tile-floating' + (layout.pinned ? ' pinned' : '')}
+    className={'camera-tile camera-tile-floating' + (layout.pinned ? ' pinned' : '') + (dragging ? ' dragging' : '') + (resizing ? ' resizing' : '')}
     data-testid="camera-tile-remote"
     data-floating="true"
     data-peer-id={peerId}
     data-pinned={String(layout.pinned)}
     role="group"
     tabIndex={0}
-    aria-label={`${label} camera tile${layout.pinned ? ' (pinned)' : ''}. Arrow keys move, plus and minus resize.`}
+    aria-label={`${label} camera tile${layout.pinned ? ' (pinned)' : ''}. Drag to move, arrow keys move, plus and minus resize.`}
     style={{
       left: `${rect.x}px`,
       top: `${rect.y}px`,
@@ -952,7 +983,7 @@ function CameraFloatingTile({
       zIndex: layout.zIndex,
     }}
     onKeyDown={onKeyDown}
-    onPointerDown={e => { stopBubble(e); state.bringForward(peerId) }}
+    onPointerDown={onDragStart}
     onPointerUp={stopBubble}
     onClick={stopBubble}
     onDoubleClick={stopBubble}
@@ -961,12 +992,12 @@ function CameraFloatingTile({
     <div
       className="camera-tile-drag-bar"
       data-testid={`camera-drag-${peerId}`}
-      onPointerDown={onDragStart}
-      onPointerMove={onDragMove}
-      onPointerUp={onDragEnd}
-      onPointerCancel={onDragEnd}
+      title="Drag to move camera tile"
     >
-      <span className="camera-tile-grip-label"><bdi>{layout.pinned ? `★ ${label}` : label}</bdi></span>
+      <span className="camera-tile-grip-label">
+        <span className="camera-drag-dots" aria-hidden="true">⋮⋮</span>
+        <bdi>{layout.pinned ? `★ ${label}` : label}</bdi>
+      </span>
       <div className="camera-tile-actions">
         <button type="button" className="camera-tile-btn" aria-label={layout.pinned ? `Unpin ${label}` : `Pin ${label}`} aria-pressed={layout.pinned} title={layout.pinned ? 'Unpin camera' : 'Pin camera'} onClick={() => state.togglePin(peerId)}>★</button>
         <button type="button" className="camera-tile-btn" aria-label={`Bring ${label} forward`} title="Bring forward" onClick={() => state.bringForward(peerId)}>▲</button>
@@ -988,9 +1019,6 @@ function CameraFloatingTile({
       aria-label={`Resize ${label} camera tile`}
       title="Drag to resize"
       onPointerDown={onResizeStart}
-      onPointerMove={onResizeMove}
-      onPointerUp={onResizeEnd}
-      onPointerCancel={onResizeEnd}
       onClick={stopBubble}
     >
       ◢

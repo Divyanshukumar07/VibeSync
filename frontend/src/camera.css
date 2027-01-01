@@ -193,11 +193,13 @@
   background: rgba(34, 48, 32, 0.92);
 }
 
-/* Floating draggable & resizable camera layer mounted inside .watch-main (both windowed & fullscreen). */
+/* Floating draggable & resizable camera layer mounted inside .watch-main (both windowed & fullscreen).
+ * z-index 6 lifts floating cameras above .movie-overlay (1), .subtitle-overlay (4), and .movie-controls (5),
+ * while staying below .quiet-indicators (7), .cc-menu (40), chat sheet (205), notifications (206), and settings (210). */
 .camera-floating-layer {
   position: absolute;
   inset: 0;
-  z-index: 3;
+  z-index: 6;
   pointer-events: none;
   overflow: hidden;
 }
@@ -208,8 +210,15 @@
   pointer-events: auto;
   touch-action: none;
   user-select: none;
+  cursor: grab;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
   border-color: rgba(155, 237, 88, 0.35);
+}
+
+.camera-tile.camera-tile-floating.dragging {
+  cursor: grabbing;
+  border-color: var(--lime);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(155, 237, 88, 0.5);
 }
 
 .camera-tile.camera-tile-floating.pinned {
@@ -232,6 +241,7 @@
   z-index: 2;
 }
 
+.camera-tile.camera-tile-floating.dragging .camera-tile-drag-bar,
 .camera-tile-drag-bar:active {
   cursor: grabbing;
 }
@@ -239,8 +249,10 @@
 .camera-tile-grip-label {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 48%;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 58%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -252,9 +264,25 @@
   font-weight: 600;
 }
 
+.camera-drag-dots {
+  color: #9bed58;
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: -2px;
+  flex: none;
+}
+
 .camera-tile-floating .camera-tile-actions {
   position: static;
+  flex: none;
   flex-wrap: nowrap;
+  gap: 2px;
+}
+
+.camera-tile-floating .camera-tile-btn {
+  width: 20px;
+  height: 20px;
+  font-size: 10px;
 }
 
 .camera-tile-floating .camera-tile-label {

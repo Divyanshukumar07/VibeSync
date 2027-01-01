@@ -202,14 +202,16 @@ export function defaultCameraTileRect(
   containerHeight: number,
   bottomReserve = 0,
   margin = 10,
+  topReserve = 0,
 ): CameraTileRect {
   const safeW = Math.max(160, Number.isFinite(containerWidth) ? containerWidth : 640)
   const slot = Math.max(0, index)
   const col = slot % 2
   const row = Math.floor(slot / 2)
+  const startY = Math.max(margin, topReserve)
   const raw: CameraTileRect = {
     x: safeW - DEFAULT_CAMERA_TILE_WIDTH - margin - col * (DEFAULT_CAMERA_TILE_WIDTH + 10),
-    y: margin + row * (DEFAULT_CAMERA_TILE_HEIGHT + 10),
+    y: startY + row * (DEFAULT_CAMERA_TILE_HEIGHT + 10),
     width: DEFAULT_CAMERA_TILE_WIDTH,
     height: DEFAULT_CAMERA_TILE_HEIGHT,
   }
@@ -223,12 +225,13 @@ export function ensureCameraTileLayout(
   containerWidth: number,
   containerHeight: number,
   bottomReserve = 0,
+  topReserve = 0,
 ): CameraTileLayout {
   const existing = prefs.tiles[participantId]
   if (existing) {
     return { ...existing, ...clampCameraTileRect(existing, containerWidth, containerHeight, bottomReserve) }
   }
-  const rect = defaultCameraTileRect(index, containerWidth, containerHeight, bottomReserve)
+  const rect = defaultCameraTileRect(index, containerWidth, containerHeight, bottomReserve, 10, topReserve)
   return { participantId, pinned: false, zIndex: 0, ...rect }
 }
 

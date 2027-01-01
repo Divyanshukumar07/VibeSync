@@ -148,4 +148,11 @@ test('C2.3 drag, resize, bring-forward, dock, reset, and bottom-control clearanc
   assert.ok(tiny.x >= 8 && tiny.y >= 8)
   assert.ok(tiny.x + tiny.width <= 320 - 8)
   assert.ok(tiny.y + tiny.height <= 220 - 90 - 8)
+
+  // Fullscreen default spawn honors topReserve without preventing manual drag to top edge.
+  const freshPrefs = createDefaultCameraPreferences()
+  const fsSpawn = ensureCameraTileLayout(freshPrefs, 'fs1', 0, 1280, 720, 100, 48)
+  assert.equal(fsSpawn.y, 48)
+  const draggedTop = moveCameraTileBy(freshPrefs, 'fs1', 0, -200, 0, 1280, 720, 100)
+  assert.equal(draggedTop.tiles.fs1.y, 8)
 })
