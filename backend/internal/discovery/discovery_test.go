@@ -104,3 +104,34 @@ func TestHostnameHashPrivacyAndConflictDetection(t *testing.T) {
 		t.Fatalf("expected zero conflicts for different hostname, got %v", none)
 	}
 }
+
+func TestValidateHostReplyAdversarial(t *testing.T) {
+	nonce := "00112233445566778899aabbccddeeff"
+	hostHash := HashHostname("watch.example.com")
+	selfInst := HashInstallation("self-host")
+	forgedInst := HashInstallation("other-host")
+	lanPeer := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 50), Port: Port}
+
+	good := []byte(`{"kind":"host-reply","protocol":"vibesync/1","nonce":"` + nonce + `","port":8443,"instance":"` + forgedInst + `","hostHash":"` + hostHash + `"}`)
+	if got := validateHostReply(good, lanPeer, nonce, hostHash, selfInst); got != "192.168.1.50:8443" {
+		t.Fatalf("expected valid LAN host-reply, got %q", got)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		peer *net.UDPAddr
+	}{
+		{"replayed wrong nonce", []byte(`{"kind":"host-reply","protocol":"vibesync/1","nonce":"ff112233445566778899aabbccddeeff","port":8443,"instance":"` + forgedInst + `","hostHash":"` + hostHash + `"}`), lanPeer},
+		{"wrong hostHash", []byte(`{"kind":"host-reply","protocol":"vibesync/1","nonce":"` + nonce + `","port":8443,"instance":"` + forgedInst + `","hostHash":"` + HashHostname("evil.example.com") + `"}`), lanPeer},
+		{"non-hex instance", []byte(`{"kind":"host-reply","protocol":"vibesync/1","nonce":"` + nonce + `","port":8443,"instance":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","hostHash":"` + hostHash + `"}`), lanPeer},
+		{"self instance echo", []byte(`{"kind":"host-reply","protocol":"vibesync/1","nonce":"` + nonce + `","port":8443,"instance":"` + selfInst + `","hostHash":"` + hostHash + `"}`), lanPeer},
+		{"malformed JSON", []byte(`{not-json`), lanPeer},
+		{"spoofed public IP", good, &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: Port}},
+		{"spoofed loopback IP", good, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: Port}},
+		{"spoofed IPv6 loopback", good, &net.UDPAddr{IP: net.ParseIP("::1"), Port: Port}},
+	} {
+		if got := validateHostReply(tc.raw, tc.peer, nonce, hostHash, selfInst); got != "" {
+			t.Fatalf("%s: expected reject, got %q", tc.name, got)
+		}
+	}
+}

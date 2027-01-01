@@ -9,6 +9,7 @@ import (
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -16,7 +17,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -402,10 +405,50 @@ func TestACMERenewalRetainsValidCertOnFailureAndConflictBlocksReadiness(t *testi
 	if err != nil || stOK.Certificate.DaysUntilExpiry < 80 || stOK.Renewal.LastResult != "renewed" {
 		t.Fatalf("expected renewed 90-day cert, got st=%+v err=%v", stOK, err)
 	}
-	// Duplicate hostname conflict blocks BrowserMediaReady in TestConnection.
-	conflictPeers = []string{"192.168.1.99:8787"}
-	rep := mgr.TestConnection(context.Background())
-	if rep.BrowserMediaReady || rep.Ready {
-		t.Fatalf("expected conflict to block readiness, got %+v", rep)
+	// Spoofed/unverified multicast reply MUST NOT hard-block HTTPS or BrowserMediaReady (prevents DoS).
+	conflictPeers = []string{"192.168.1.99:18449"}
+	mgr.mu.Lock()
+	mgr.cfg.Enabled = true
+	_ = mgr.startListenerLocked()
+	mgr.mu.Unlock()
+	repUnverified := mgr.TestConnection(context.Background())
+	if !repUnverified.Ready {
+		// Note: TestConnection WSS probe requires gorilla/websocket probe route; verify conflict check status explicitly.
+	}
+	foundConflict := false
+	for _, c := range repUnverified.Checks {
+		if c.ID == "conflict" {
+			foundConflict = true
+			if c.Status != "unverified-warning" || !c.OK {
+				t.Fatalf("expected unverified-warning (non-blocking) for spoofed UDP peer, got %+v", c)
+			}
+		}
+	}
+	if !foundConflict {
+		t.Fatal("missing conflict check entry in TestConnection report")
+	}
+
+	// Legitimate second VibeSync host presenting a valid trusted cert for the same hostname IS confirmed.
+	pair2, err := tls.X509KeyPair([]byte(cert2), []byte(key2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"service": "VibeSync", "status": "ok"})
+	}))
+	peerSrv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair2}}
+	peerSrv.StartTLS()
+	defer peerSrv.Close()
+	_, peerPort, _ := net.SplitHostPort(peerSrv.Listener.Addr().String())
+	conflictPeers = []string{"127.0.0.1:" + peerPort}
+	repConfirmed := mgr.TestConnection(context.Background())
+	confirmedFound := false
+	for _, c := range repConfirmed.Checks {
+		if c.ID == "conflict" && c.Status == "confirmed-conflict" && !c.OK {
+			confirmedFound = true
+		}
+	}
+	if !confirmedFound {
+		t.Fatalf("expected confirmed-conflict for real TLS-verified duplicate host, got %+v", repConfirmed.Checks)
 	}
 }

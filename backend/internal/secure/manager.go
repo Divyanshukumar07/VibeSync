@@ -42,11 +42,15 @@ type InterfaceInfo struct {
 }
 
 // HostnameConflict records duplicate Secure HTTPS hostname detection on the LAN.
+// Multicast replies alone are unauthenticated advisory hints (UnverifiedPeers);
+// only peers presenting a valid trusted certificate for this hostname enter ConfirmedPeers.
 type HostnameConflict struct {
-	Detected      bool     `json:"detected"`
-	PeerAddresses []string `json:"peerAddresses,omitempty"`
-	CheckedAt     int64    `json:"checkedAt,omitempty"`
-	Message       string   `json:"message,omitempty"`
+	Detected        bool     `json:"detected"`
+	Confirmed       bool     `json:"confirmed"`
+	PeerAddresses   []string `json:"peerAddresses,omitempty"`
+	UnverifiedPeers []string `json:"unverifiedPeers,omitempty"`
+	CheckedAt       int64    `json:"checkedAt,omitempty"`
+	Message         string   `json:"message,omitempty"`
 }
 
 // ConfigUpdate carries optional updates from the host-only settings UI.
@@ -775,18 +779,33 @@ func (m *Manager) TestConnection(ctx context.Context) TestReport {
 		)
 	}
 
-	// Duplicate hostname conflict check over LAN multicast (never exposes plaintext hostname or private keys).
-	conflictPeers := []string{}
+	// Duplicate hostname conflict check over LAN multicast + independent TLS verification.
+	// Unauthenticated multicast replies NEVER hard-block BrowserMediaReady (prevents UDP spoof DoS).
+	rawConflictPeers := []string{}
 	if m.conflictProbeFn != nil {
-		conflictPeers = m.conflictProbeFn(ctx, discovery.HashHostname(cfg.Hostname), discovery.HashInstallation(cfg.InstallationID))
+		rawConflictPeers = m.conflictProbeFn(ctx, discovery.HashHostname(cfg.Hostname), discovery.HashInstallation(cfg.InstallationID))
 	}
+	confirmedPeers, unverifiedPeers := verifyConflictPeers(ctx, cfg.Hostname, activePort, expectedIPs, rawConflictPeers, roots)
 	conflict := HostnameConflict{
-		Detected:      len(conflictPeers) > 0,
-		PeerAddresses: conflictPeers,
-		CheckedAt:     now.UnixMilli(),
+		Detected:        len(confirmedPeers) > 0 || len(unverifiedPeers) > 0,
+		Confirmed:       len(confirmedPeers) > 0,
+		PeerAddresses:   confirmedPeers,
+		UnverifiedPeers: unverifiedPeers,
+		CheckedAt:       now.UnixMilli(),
 	}
-	if conflict.Detected {
-		conflict.Message = fmt.Sprintf("Another VibeSync installation (%s) is already advertising this hostname on the LAN. Use distinct hostnames or stop the other host; certificates are never auto-transferred.", strings.Join(conflictPeers, ", "))
+	conflictStatus := "ok"
+	conflictOK := true
+	conflictDetail := "No conflicting VibeSync host detected on this LAN."
+	if len(confirmedPeers) > 0 {
+		conflictOK = false
+		conflictStatus = "confirmed-conflict"
+		conflict.Message = fmt.Sprintf("Confirmed duplicate hostname: %s also presents a valid trusted certificate for %s. Resolve manually; certificates are never auto-transferred.", strings.Join(confirmedPeers, ", "), cfg.Hostname)
+		conflictDetail = conflict.Message
+	} else if len(unverifiedPeers) > 0 {
+		// Advisory warning only: spoofed multicast datagrams cannot disable legitimate HTTPS.
+		conflictStatus = "unverified-warning"
+		conflict.Message = fmt.Sprintf("Unverified LAN notice: %s answered for this hostname over multicast, but TLS verification did not confirm a real duplicate host. Legitimate HTTPS remains enabled.", strings.Join(unverifiedPeers, ", "))
+		conflictDetail = conflict.Message
 	}
 	m.mu.Lock()
 	m.lastConflict = conflict
@@ -794,15 +813,13 @@ func (m *Manager) TestConnection(ctx context.Context) TestReport {
 	rep.Checks = append(rep.Checks, ConnectionCheck{
 		ID:     "conflict",
 		Label:  "Duplicate hostname check",
-		OK:     !conflict.Detected,
-		Status: map[bool]string{true: "ok", false: "conflict"}[!conflict.Detected],
-		Detail: map[bool]string{
-			true:  "No conflicting VibeSync host detected on this LAN.",
-			false: conflict.Message,
-		}[!conflict.Detected],
+		OK:     conflictOK,
+		Status: conflictStatus,
+		Detail: conflictDetail,
 	})
 
-	mediaReady := certOK && httpsOK && wssOK && !conflict.Detected
+	// Do not disable legitimate HTTPS/media readiness solely due to unauthenticated multicast traffic.
+	mediaReady := certOK && httpsOK && wssOK
 	rep.Checks = append(rep.Checks, ConnectionCheck{
 		ID:     "media",
 		Label:  "Browser mic & camera",
@@ -810,13 +827,15 @@ func (m *Manager) TestConnection(ctx context.Context) TestReport {
 		Status: map[bool]string{true: "ready", false: "unavailable"}[mediaReady],
 		Detail: map[bool]string{
 			true:  "Trusted HTTPS/WSS origin verified. Guests still need to approve browser/OS permission prompts and host permissions.",
-			false: "Unavailable until trusted HTTPS, matching hostname, no conflict, and WSS checks pass. Offline LAN watch and chat remain available.",
+			false: "Unavailable until trusted HTTPS, matching hostname, and WSS checks pass. Offline LAN watch and chat remain available.",
 		}[mediaReady],
 	})
 	rep.Ready = mediaReady
 	rep.BrowserMediaReady = mediaReady
-	if conflict.Detected {
+	if len(confirmedPeers) > 0 {
 		rep.Summary = conflict.Message
+	} else if mediaReady && len(unverifiedPeers) > 0 {
+		rep.Summary = "Secure HTTPS and WSS are ready (with an unverified LAN multicast warning; see Duplicate hostname check)."
 	} else if mediaReady && !dnsMatchesLAN {
 		rep.Summary = "Local HTTPS/WSS passed, but DNS does not currently point to this PC's LAN IP. Guest devices may be unable to reach it (check router DNS-rebinding filter, dynamic IP, or hotspot subnet)."
 	} else if mediaReady {
@@ -825,6 +844,65 @@ func (m *Manager) TestConnection(ctx context.Context) TestReport {
 		rep.Summary = "Secure HTTPS is not ready yet. Offline LAN watching and text chat continue to work normally."
 	}
 	return rep
+}
+
+// verifyConflictPeers independently checks each multicast-reported address over verified TLS.
+// Only a peer that actually holds a trusted certificate for hostname and answers VibeSync /api/health
+// (and is not this host's own IP:port) is upgraded from unverified hint to confirmed conflict.
+func verifyConflictPeers(ctx context.Context, hostname string, selfPort int, selfIPs, candidates []string, roots *x509.CertPool) (confirmed, unverified []string) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	selfSet := map[string]bool{}
+	for _, ip := range selfIPs {
+		selfSet[ip] = true
+	}
+	limit := len(candidates)
+	if limit > 4 {
+		limit = 4
+	}
+	for _, addr := range candidates[:limit] {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			continue
+		}
+		if (selfSet[host] || host == "127.0.0.1") && portStr == strconv.Itoa(selfPort) {
+			continue
+		}
+		tcfg := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: hostname,
+			RootCAs:    roots,
+		}
+		client := &http.Client{
+			Timeout: 1500 * time.Millisecond,
+			Transport: &http.Transport{
+				Proxy:           nil,
+				TLSClientConfig: tcfg,
+				DialContext: func(c context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 1200 * time.Millisecond}).DialContext(c, "tcp4", addr)
+				},
+			},
+		}
+		req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+net.JoinHostPort(hostname, portStr)+"/api/health", nil)
+		res, err := client.Do(req)
+		if err != nil {
+			unverified = append(unverified, addr)
+			continue
+		}
+		var body struct {
+			Service string `json:"service"`
+			Status  string `json:"status"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&body)
+		_ = res.Body.Close()
+		if res.StatusCode == 200 && body.Service == "VibeSync" && body.Status == "ok" {
+			confirmed = append(confirmed, addr)
+		} else {
+			unverified = append(unverified, addr)
+		}
+	}
+	return confirmed, unverified
 }
 
 // PrivateIPv4Interfaces lists active private IPv4 interfaces (Wi-Fi, hotspot, Ethernet).

@@ -1,0 +1,397 @@
+{
+  "label": "bounded_65m",
+  "startedAt": "2027-01-01T05:10:14.495Z",
+  "endedAt": "2027-01-01T05:13:07.074Z",
+  "elapsedSec": 173,
+  "requestedMinutes": 2,
+  "full2To3HourStatus": "NOT VERIFIED (bounded run < 120 min)",
+  "movieFile": "av-eac3-65m.mkv",
+  "participants": "1 Windows WebView2 host + 2 synthetic Chromium guests (fake media devices)",
+  "cacheLimitMiB": 512,
+  "peakCacheBytes": 602112,
+  "leftoverCacheBytes": 491147,
+  "mediaFailures": 0,
+  "bytesTransferred": 2134928,
+  "maxSyncSpreadSec": 16.05,
+  "maxFFCount": 1,
+  "maxFFWsMB": 24.9,
+  "maxHostWsMB": 82.6,
+  "maxHostPrivMB": 70.3,
+  "hostCpuSec": 5.92,
+  "strayProcs": 0,
+  "errors": [],
+  "actions": [
+    {
+      "at": "2027-01-01T05:10:24.699Z",
+      "action": "cameras_live_2"
+    },
+    {
+      "at": "2027-01-01T05:10:54.804Z",
+      "action": "play_started"
+    },
+    {
+      "at": "2027-01-01T05:11:19.731Z",
+      "action": "hide_show_fullscreen_pause_resume"
+    },
+    {
+      "at": "2027-01-01T05:11:21.395Z",
+      "action": "guest2_reconnected_no_autostart"
+    }
+  ],
+  "samples": [
+    {
+      "at": "2027-01-01T05:11:14.812Z",
+      "elapsedSec": 62,
+      "sys": {
+        "freeMB": 5561,
+        "hostCpuSec": 3.23,
+        "hostWsMB": 82.1,
+        "hostPrivMB": 69.1,
+        "ffCount": 0,
+        "ffCpuSec": 0,
+        "ffWsMB": 0,
+        "wvCount": 19,
+        "wvWsMB": 1190.4,
+        "browserWsMB": 2180.1
+      },
+      "cache": {
+        "usedBytes": 528384,
+        "limitMiB": 512,
+        "turnovers": 6,
+        "workerState": "producing"
+      },
+      "syncSpreadSec": 0.02,
+      "host": {
+        "t": 21.45,
+        "duration": 64,
+        "paused": false,
+        "frames": 321,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 9,
+        "subCue": "",
+        "camsLive": 2,
+        "camsAllMuted": true
+      },
+      "g1": {
+        "t": 21.45,
+        "duration": 64,
+        "paused": false,
+        "frames": 321,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      },
+      "g2": {
+        "t": 21.47,
+        "duration": 64,
+        "paused": false,
+        "frames": 323,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      }
+    },
+    {
+      "at": "2027-01-01T05:11:41.401Z",
+      "elapsedSec": 88,
+      "sys": {
+        "freeMB": 5438,
+        "hostCpuSec": 3.86,
+        "hostWsMB": 82.3,
+        "hostPrivMB": 70,
+        "ffCount": 1,
+        "ffCpuSec": 0.69,
+        "ffWsMB": 24.1,
+        "wvCount": 19,
+        "wvWsMB": 1247.2,
+        "browserWsMB": 2208.1
+      },
+      "cache": {
+        "usedBytes": 487424,
+        "limitMiB": 512,
+        "turnovers": 18,
+        "workerState": "producing"
+      },
+      "syncSpreadSec": 16.04,
+      "host": {
+        "t": 46.03,
+        "duration": 74,
+        "paused": false,
+        "frames": 690,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 9,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      },
+      "g1": {
+        "t": 46.07,
+        "duration": 74,
+        "paused": false,
+        "frames": 688,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 0,
+        "camsAllMuted": true
+      },
+      "g2": {
+        "t": 30.03,
+        "duration": 58,
+        "paused": false,
+        "frames": 314,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 9,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      }
+    },
+    {
+      "at": "2027-01-01T05:12:02.198Z",
+      "elapsedSec": 109,
+      "sys": {
+        "freeMB": 5474,
+        "hostCpuSec": 4.62,
+        "hostWsMB": 82.6,
+        "hostPrivMB": 70.3,
+        "ffCount": 1,
+        "ffCpuSec": 2.44,
+        "ffWsMB": 24.6,
+        "wvCount": 19,
+        "wvWsMB": 1252.7,
+        "browserWsMB": 2148.1
+      },
+      "cache": {
+        "usedBytes": 569344,
+        "limitMiB": 512,
+        "turnovers": 29,
+        "workerState": "producing"
+      },
+      "syncSpreadSec": 16.05,
+      "host": {
+        "t": 66.84,
+        "duration": 106,
+        "paused": false,
+        "frames": 1002,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      },
+      "g1": {
+        "t": 66.89,
+        "duration": 108,
+        "paused": false,
+        "frames": 1000,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 0,
+        "camsAllMuted": true
+      },
+      "g2": {
+        "t": 50.84,
+        "duration": 92,
+        "paused": false,
+        "frames": 626,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      }
+    },
+    {
+      "at": "2027-01-01T05:12:23.015Z",
+      "elapsedSec": 130,
+      "sys": {
+        "freeMB": 5439,
+        "hostCpuSec": 5.16,
+        "hostWsMB": 82.6,
+        "hostPrivMB": 70.2,
+        "ffCount": 0,
+        "ffCpuSec": 0,
+        "ffWsMB": 0,
+        "wvCount": 19,
+        "wvWsMB": 1248,
+        "browserWsMB": 2198.4
+      },
+      "cache": {
+        "usedBytes": 499712,
+        "limitMiB": 512,
+        "turnovers": 39,
+        "workerState": "producing"
+      },
+      "syncSpreadSec": 16.05,
+      "host": {
+        "t": 87.91,
+        "duration": 120,
+        "paused": false,
+        "frames": 1318,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 9,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      },
+      "g1": {
+        "t": 87.96,
+        "duration": 120,
+        "paused": false,
+        "frames": 1316,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 0,
+        "camsAllMuted": true
+      },
+      "g2": {
+        "t": 71.91,
+        "duration": 104,
+        "paused": false,
+        "frames": 942,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      }
+    },
+    {
+      "at": "2027-01-01T05:12:44.083Z",
+      "elapsedSec": 150,
+      "sys": {
+        "freeMB": 5482,
+        "hostCpuSec": 5.42,
+        "hostWsMB": 82.5,
+        "hostPrivMB": 70,
+        "ffCount": 1,
+        "ffCpuSec": 1.31,
+        "ffWsMB": 24.5,
+        "wvCount": 19,
+        "wvWsMB": 1225.7,
+        "browserWsMB": 2183.6
+      },
+      "cache": {
+        "usedBytes": 503808,
+        "limitMiB": 512,
+        "turnovers": 50,
+        "workerState": "producing"
+      },
+      "syncSpreadSec": 16.05,
+      "host": {
+        "t": 108.72,
+        "duration": 142,
+        "paused": false,
+        "frames": 1630,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 9,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      },
+      "g1": {
+        "t": 108.76,
+        "duration": 140,
+        "paused": false,
+        "frames": 1628,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 0,
+        "camsAllMuted": true
+      },
+      "g2": {
+        "t": 92.71,
+        "duration": 124,
+        "paused": false,
+        "frames": 1254,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      }
+    },
+    {
+      "at": "2027-01-01T05:13:04.893Z",
+      "elapsedSec": 171,
+      "sys": {
+        "freeMB": 5633,
+        "hostCpuSec": 5.92,
+        "hostWsMB": 82.4,
+        "hostPrivMB": 69.9,
+        "ffCount": 1,
+        "ffCpuSec": 2.59,
+        "ffWsMB": 24.9,
+        "wvCount": 19,
+        "wvWsMB": 1215.5,
+        "browserWsMB": 2126.9
+      },
+      "cache": {
+        "usedBytes": 602112,
+        "limitMiB": 512,
+        "turnovers": 60,
+        "workerState": "producing"
+      },
+      "syncSpreadSec": 16.05,
+      "host": {
+        "t": 129.63,
+        "duration": 172,
+        "paused": false,
+        "frames": 1944,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 9,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      },
+      "g1": {
+        "t": 129.68,
+        "duration": 172,
+        "paused": false,
+        "frames": 1941,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 9,
+        "subCue": "",
+        "camsLive": 0,
+        "camsAllMuted": true
+      },
+      "g2": {
+        "t": 113.63,
+        "duration": 156,
+        "paused": false,
+        "frames": 1568,
+        "stalls": 0,
+        "stallMs": 0,
+        "jsHeapMB": 8,
+        "subCue": "",
+        "camsLive": 1,
+        "camsAllMuted": true
+      }
+    }
+  ]
+}

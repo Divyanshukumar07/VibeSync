@@ -1,13 +1,20 @@
-# VibeSync Secure HTTPS/WSS Real-Device Verification Checklist
+# VibeSync Secure HTTPS/WSS Real-Device Verification Checklist (Windows Host + POCO X7 Chrome)
 
-> **Current Status**: **NOT VERIFIED** on physical devices with a live publicly trusted domain/certificate. Automated unit/integration tests cover isolated ephemeral CA verification, WSS, Argon2id backups, conflict detection, and host/origin boundaries only.
+> **Current Status**: **NOT VERIFIED** on physical devices with a live publicly trusted domain/certificate. Automated unit/integration tests cover isolated ephemeral CA verification, WSS, Argon2id backups, spoof-resistant multicast conflict hints + TLS verification, and host/origin boundaries only.
 
 ## Prerequisites
-- One **Windows host laptop** running built `VibeSync.exe`.
-- One **Android Chrome phone** (or iPhone Safari) on the same Wi-Fi router or mobile hotspot.
-- One **user-owned domain/subdomain** (e.g., `watch.example.com`, no developer-owned domain) pointing its DNS `A` record to the host's private LAN IPv4 (check under `Settings > Advanced > Secure Guest Access` → Active LAN interfaces).
-- One **publicly trusted TLS certificate** (`fullchain.pem` + `privkey.pem`) issued via DNS-01 while online (no router port 80/443 forwarding required).
-- Do **not** disable browser security flags (`chrome://flags`) and do **not** install an untrusted root CA on guest phones.
+- One **Windows host laptop** running built `VibeSync.exe` (Windows Firewall allowed on Private network for the chosen HTTPS port; no router port 80/443 forwarding, no public tunnel, no cloud media relay).
+- One **POCO X7 running Android Chrome** on the same Wi-Fi router **or** mobile hotspot.
+- One **user-owned domain/subdomain** (e.g., `watch.example.com`, never a developer-owned domain) whose DNS `A` record points to the Windows PC's private LAN IPv4 (shown under `Settings > Advanced > Secure Guest Access` → Active LAN interfaces).
+- One **publicly trusted TLS certificate** (`fullchain.pem` + `privkey.pem`) issued via DNS-01 while online. Do **not** share private keys or API tokens in screenshots, chat, or logs.
+- Do **not** disable Chrome security flags (`chrome://flags`) and do **not** install an untrusted root CA on the POCO X7.
+
+## Quick Setup Steps (POCO X7 + Windows Host)
+1. **Verify host LAN IP**: Open `VibeSync.exe` → Create Room → `Secure HTTPS` → `Open Secure Guest Access Settings` → read **Active LAN interfaces** (note your Wi-Fi IP or hotspot subnet, e.g. `192.168.43.x`).
+2. **Point DNS `A` record**: At your DNS provider, point your owned subdomain to that private LAN IPv4 (lowest TTL if testing dynamic DHCP changes).
+3. **Import trusted cert**: Paste `fullchain.pem` and `privkey.pem` (write-only, protected by Windows DPAPI), click **Save & enable HTTPS**, then click **Test Connection**.
+4. **Confirm checks**: Verify TLS certificate = `trusted`, DNS matches local LAN IP, Duplicate hostname check = `ok` (or verify warning if another host answered multicast), HTTPS = `ok`, WSS = `ok`, and Browser mic & camera = `ready`.
+5. **Create room & join on POCO X7**: Select `Secure HTTPS`, create the room, open the `https://<your-domain>:<port>/#join=<CODE>` link on POCO X7 Chrome (keep the HTTP LAN fallback link handy).
 
 ## Test Matrix (A–K)
 

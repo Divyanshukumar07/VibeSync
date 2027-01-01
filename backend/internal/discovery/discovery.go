@@ -148,18 +148,20 @@ func StartSecure(port int, match func(string) bool, advert func() HostAdvert) (f
 				}
 				if query.Kind == "host-probe" {
 					if advert != nil && len(query.HostHash) == 32 {
-						adv := advert()
-						if adv.Active && adv.HostHash == query.HostHash && len(adv.InstHash) == 32 && adv.Port > 0 && adv.Port <= 65535 {
-							reply, _ := json.Marshal(packet{
-								Kind:     "host-reply",
-								Protocol: protocol,
-								Nonce:    query.Nonce,
-								Port:     adv.Port,
-								Instance: adv.InstHash,
-								HostHash: adv.HostHash,
-							})
-							c.SetWriteDeadline(time.Now().Add(time.Second))
-							_, _ = c.WriteToUDP(reply, peer)
+						if _, herr := hex.DecodeString(query.HostHash); herr == nil {
+							adv := advert()
+							if adv.Active && adv.HostHash == query.HostHash && len(adv.InstHash) == 32 && adv.Port > 0 && adv.Port <= 65535 {
+								reply, _ := json.Marshal(packet{
+									Kind:     "host-reply",
+									Protocol: protocol,
+									Nonce:    query.Nonce,
+									Port:     adv.Port,
+									Instance: adv.InstHash,
+									HostHash: adv.HostHash,
+								})
+								c.SetWriteDeadline(time.Now().Add(time.Second))
+								_, _ = c.WriteToUDP(reply, peer)
+							}
 						}
 					}
 					continue
@@ -341,10 +343,32 @@ func FindUpdatePeers(ctx context.Context) []string {
 	return out
 }
 
+func validHex32(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func validateHostReply(data []byte, peer *net.UDPAddr, nonce, hostHash, selfInstHash string) string {
+	var p packet
+	if !private(peer.IP) || json.Unmarshal(data, &p) != nil || p.Kind != "host-reply" ||
+		p.Protocol != protocol || p.Nonce != nonce || p.Code != "" ||
+		p.HostHash != hostHash || !validHex32(p.Instance) || p.Instance == selfInstHash ||
+		p.Port < 1 || p.Port > 65535 {
+		return ""
+	}
+	// Never trust an IP/URL embedded inside an unauthenticated UDP datagram.
+	return net.JoinHostPort(peer.IP.String(), strconv.Itoa(p.Port))
+}
+
 // FindHostnameConflicts probes private IPv4 multicast for another active VibeSync
 // installation claiming the same hashed Secure HTTPS hostname with a different installation ID.
+// Results are UNAUTHENTICATED hints only — callers must independently verify over TLS
+// before treating any reply as a confirmed collision (never hard-block HTTPS on UDP alone).
 func FindHostnameConflicts(ctx context.Context, hostHash, selfInstHash string) []string {
-	if len(hostHash) != 32 || len(selfInstHash) != 32 {
+	if !validHex32(hostHash) || !validHex32(selfInstHash) {
 		return nil
 	}
 	var nonce [16]byte
@@ -356,6 +380,7 @@ func FindHostnameConflicts(ctx context.Context, hostHash, selfInstHash string) [
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	conflicts := make(map[string]string)
+	const maxPacketsPerSocket = 64
 	for index, ip := range interfaces() {
 		iface, err := net.InterfaceByIndex(index)
 		if err != nil {
@@ -378,7 +403,7 @@ func FindHostnameConflicts(ctx context.Context, hostHash, selfInstHash string) [
 			defer stop()
 			_, _ = c.WriteToUDP(data, group)
 			buf := make([]byte, 513)
-			for {
+			for seen := 0; seen < maxPacketsPerSocket; seen++ {
 				n, peer, err := c.ReadFromUDP(buf)
 				if err != nil {
 					return
@@ -386,12 +411,10 @@ func FindHostnameConflicts(ctx context.Context, hostHash, selfInstHash string) [
 				if n > 512 {
 					continue
 				}
-				var reply packet
-				if json.Unmarshal(buf[:n], &reply) != nil || reply.Kind != "host-reply" || reply.HostHash != hostHash {
-					continue
-				}
-				addr := replyAddress(buf[:n], peer, request.Nonce)
-				if addr != "" && reply.Instance != selfInstHash {
+				addr := validateHostReply(buf[:n], peer, request.Nonce, hostHash, selfInstHash)
+				if addr != "" {
+					var reply packet
+					_ = json.Unmarshal(buf[:n], &reply)
 					mu.Lock()
 					if len(conflicts) < 16 {
 						conflicts[reply.Instance] = addr
