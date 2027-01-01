@@ -410,6 +410,9 @@ func TestOpenBrowserURLValidationAndAuth(t *testing.T) {
 		"http://192.168.1.10:8787/#join=WXYZ6789",
 		"http://192.168.1.40:9191/#join=ABCD2345",
 		"https://home.example.lan:8443/#join=ABCD2345",
+		"http://localhost:8787/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf",
+		"http://192.168.1.10:8787/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf",
+		"https://home.example.lan:8443/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf",
 	} {
 		got, err := d.validateBrowserURL(good)
 		if err != nil || got != good {
@@ -422,12 +425,17 @@ func TestOpenBrowserURLValidationAndAuth(t *testing.T) {
 		"javascript:alert(1)",
 		"file:///C:/Windows/System32/cmd.exe",
 		"https://evil.example.com:8443/#join=ABCD2345",
+		"https://evil.example.com:8443/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf",
 		"http://192.168.1.10:9999/#join=ABCD2345",
 		"http://8.8.8.8:8787/#join=ABCD2345",
 		"http://localhost:8787/?token=secret#join=ABCD2345",
 		"http://localhost:8787/?#join=ABCD2345",
 		"http://user@localhost:8787/#join=ABCD2345",
 		"http://localhost:8787/api/admin",
+		"http://localhost:8787/help/other.pdf",
+		"http://localhost:8787/help/../../etc/passwd",
+		"http://localhost:8787/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf?leak=1",
+		"http://localhost:8787/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf#frag",
 		"http://localhost:8787/#token=secret",
 		"http://localhost:8787/#join=SHORT",
 		"http://localhost:8787/#join=BAD01IO!",

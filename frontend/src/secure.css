@@ -58,6 +58,13 @@
   accent-color: var(--lime);
 }
 
+.help-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
 .help-dot {
   width: 22px;
   height: 22px;
@@ -84,13 +91,145 @@
 
 .help-popover {
   margin: 0;
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: 8px;
   background: #0d1312;
-  border: 1px solid #30403c;
-  color: #d6e2dc;
+  border: 1px solid #354742;
+  color: #dbe7e1;
   font-size: 12px;
   line-height: 1.45;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+}
+
+/* Out-of-flow floating popover prevents layout shifts that pushed ? out from under the cursor. */
+.help-popover-floating {
+  position: absolute;
+  top: calc(100% + 6px);
+  width: min(320px, calc(100vw - 24px));
+  z-index: 300;
+  text-align: left;
+  font-weight: 400;
+}
+
+.help-popover-floating.flip-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+/* Transparent hover bridge across the 6px gap so moving from ? into the box never closes it. */
+.help-popover-floating::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -10px;
+  height: 10px;
+}
+
+.help-popover-floating.flip-up::before {
+  top: auto;
+  bottom: -10px;
+}
+
+.mode-choice-guide,
+.secure-guide-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.domain-guide-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.domain-guide-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 29px;
+  border-radius: 7px;
+  border: 1px solid #364743;
+  background: #172220;
+  color: var(--lime);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.domain-guide-btn:hover,
+.domain-guide-btn:focus-visible {
+  background: #213127;
+  border-color: var(--lime);
+  color: #d6fb9c;
+}
+
+.secure-requirements {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #2b3a36;
+  background: #0f1615;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #d2e0da;
+  display: grid;
+  gap: 6px;
+}
+
+.secure-requirements strong {
+  color: #eef5f1;
+}
+
+.secure-requirements ol {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+}
+
+.secure-requirements small {
+  margin: 0;
+  color: #a9bbb3;
+  font-size: 11.5px;
+}
+
+.secure-lan-ips {
+  display: grid;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #2a3a35;
+  background: #101817;
+  font-size: 12px;
+  color: #d6e4de;
+}
+
+.secure-ip-chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(155, 237, 88, 0.14);
+  border: 1px solid rgba(155, 237, 88, 0.35);
+  color: var(--lime);
+  font-family: monospace;
+  font-size: 11.5px;
+}
+
+.secure-field-help {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #9bb0a7;
+}
+
+.secure-field-help code {
+  color: #d6e7df;
 }
 
 .mode-internet-note {

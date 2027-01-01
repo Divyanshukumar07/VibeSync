@@ -214,23 +214,33 @@ func (d *Desktop) allowed(r *http.Request) bool {
 		sameOriginRead(r)
 }
 
+const helpGuidePath = "/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf"
+
 func (d *Desktop) validateBrowserURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > 512 {
 		return "", errors.New("Invalid room URL.")
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.User != nil || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
-		return "", errors.New("Only clean local VibeSync room URLs without query secrets can be opened.")
+	if err != nil || u.User != nil || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" {
+		return "", errors.New("Only clean local VibeSync URLs without query secrets can be opened.")
 	}
-	if u.Fragment != "" {
-		if !strings.HasPrefix(u.Fragment, "join=") {
-			return "", errors.New("Invalid invite link fragment.")
+	if u.Path == helpGuidePath {
+		if u.Fragment != "" {
+			return "", errors.New("Invalid help guide URL.")
 		}
-		code := strings.TrimPrefix(u.Fragment, "join=")
-		if len(code) != 8 || strings.Trim(code, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789") != "" {
-			return "", errors.New("Invalid room code in invite link.")
+	} else if u.Path == "" || u.Path == "/" {
+		if u.Fragment != "" {
+			if !strings.HasPrefix(u.Fragment, "join=") {
+				return "", errors.New("Invalid invite link fragment.")
+			}
+			code := strings.TrimPrefix(u.Fragment, "join=")
+			if len(code) != 8 || strings.Trim(code, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789") != "" {
+				return "", errors.New("Invalid room code in invite link.")
+			}
 		}
+	} else {
+		return "", errors.New("Only clean local VibeSync room URLs or the built-in setup guide can be opened.")
 	}
 	origin := u.Scheme + "://" + u.Host
 	switch u.Scheme {

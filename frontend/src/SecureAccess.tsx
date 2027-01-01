@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { post } from './client'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { desktop, post } from './client'
 import {
   describeSecureReadiness,
   validateHostnameDraft,
@@ -9,6 +9,202 @@ import {
   type SecureTestReport,
 } from './secureUtils'
 import './secure.css'
+
+export const HELP_GUIDE_PATH = '/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf'
+
+export function DomainGuideButton({ className }: { className?: string }) {
+  const [openError, setOpenError] = useState('')
+  const icon = (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <polyline points="14 2 14 8 20 8" />
+      <line x1="8" y1="13" x2="16" y2="13" />
+      <line x1="8" y1="17" x2="13" y2="17" />
+    </svg>
+  )
+  const label = 'Domain & HTTPS Setup Guide (PDF)'
+  if (desktop) {
+    return <span className={'domain-guide-wrap' + (className ? ` ${className}` : '')}>
+      <button
+        type="button"
+        className="domain-guide-btn"
+        onClick={e => {
+          e.preventDefault()
+          e.stopPropagation()
+          setOpenError('')
+          const url = new URL(HELP_GUIDE_PATH, window.location.origin).href
+          void post('desktop/open-browser', { url }).catch(err => {
+            setOpenError(err instanceof Error ? err.message : 'Could not open the setup guide.')
+          })
+        }}
+      >
+        {icon}
+        <span>{label}</span>
+      </button>
+      {openError && <small className="error" role="alert">{openError}</small>}
+    </span>
+  }
+  return <span className={'domain-guide-wrap' + (className ? ` ${className}` : '')}>
+    <a
+      href={HELP_GUIDE_PATH}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="domain-guide-btn"
+      onClick={e => e.stopPropagation()}
+    >
+      {icon}
+      <span>{label}</span>
+    </a>
+  </span>
+}
+
+function HelpPopover({
+  label,
+  regionLabel,
+  pinned,
+  hovered,
+  onPinnedChange,
+  onHoveredChange,
+  children,
+}: {
+  label: string
+  regionLabel: string
+  pinned: boolean
+  hovered: boolean
+  onPinnedChange: (next: boolean) => void
+  onHoveredChange: (next: boolean) => void
+  children: ReactNode
+}) {
+  const id = useId()
+  const wrapRef = useRef<HTMLSpanElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  const leaveTimerRef = useRef<number | null>(null)
+  const [focused, setFocused] = useState(false)
+  const [offset, setOffset] = useState<{ left: number; flipUp: boolean }>({ left: 0, flipUp: false })
+  const open = pinned || hovered || focused
+
+  const cancelClose = useCallback(() => {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current)
+      leaveTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleClose = useCallback(() => {
+    cancelClose()
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = null
+      onHoveredChange(false)
+    }, 180)
+  }, [cancelClose, onHoveredChange])
+
+  useEffect(() => () => cancelClose(), [cancelClose])
+
+  // Keep floating popover strictly inside the viewport without shifting layout flow.
+  useLayoutEffect(() => {
+    if (!open || !wrapRef.current || !popRef.current) return
+    const updatePosition = () => {
+      if (!wrapRef.current || !popRef.current) return
+      const anchor = wrapRef.current.getBoundingClientRect()
+      const pop = popRef.current.getBoundingClientRect()
+      const pad = 12
+      const desiredLeft = anchor.right - pop.width
+      const minLeft = pad
+      const maxLeft = Math.max(pad, window.innerWidth - pop.width - pad)
+      const clampedScreenLeft = Math.min(maxLeft, Math.max(minLeft, desiredLeft))
+      const relLeft = Math.round(clampedScreenLeft - anchor.left)
+      const spaceBelow = window.innerHeight - anchor.bottom - pad
+      const spaceAbove = anchor.top - pad
+      const flipUp = spaceBelow < pop.height + 8 && spaceAbove > spaceBelow
+      setOffset(prev => (prev.left === relLeft && prev.flipUp === flipUp ? prev : { left: relLeft, flipUp }))
+    }
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', updatePosition, true)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', updatePosition, true)
+    }
+  }, [open])
+
+  // Dismiss on outside click or Escape (without closing parent dialog/fullscreen).
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        cancelClose()
+        onHoveredChange(false)
+        onPinnedChange(false)
+        setFocused(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        cancelClose()
+        onHoveredChange(false)
+        onPinnedChange(false)
+        setFocused(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [open, cancelClose, onHoveredChange, onPinnedChange])
+
+  return <span
+    ref={wrapRef}
+    className="help-wrap"
+    onPointerEnter={e => {
+      if (e.pointerType !== 'mouse') return
+      cancelClose()
+      onHoveredChange(true)
+    }}
+    onPointerLeave={e => {
+      if (e.pointerType !== 'mouse') return
+      scheduleClose()
+    }}
+    onBlur={e => {
+      if (!wrapRef.current?.contains(e.relatedTarget as Node | null)) {
+        setFocused(false)
+      }
+    }}
+  >
+    <button
+      type="button"
+      className="help-dot"
+      aria-label={label}
+      aria-expanded={open}
+      aria-controls={id}
+      onFocus={e => {
+        if (e.currentTarget.matches(':focus-visible')) setFocused(true)
+      }}
+      onClick={e => {
+        e.preventDefault()
+        e.stopPropagation()
+        cancelClose()
+        onHoveredChange(false)
+        setFocused(false)
+        onPinnedChange(!pinned)
+      }}
+    >?</button>
+    {open && <div
+      ref={popRef}
+      id={id}
+      role="region"
+      aria-label={regionLabel}
+      className={'help-popover help-popover-floating' + (offset.flipUp ? ' flip-up' : '')}
+      style={{ left: `${offset.left}px` }}
+      onClick={e => e.stopPropagation()}
+      onPointerDown={e => e.stopPropagation()}
+    >
+      {children}
+    </div>}
+  </span>
+}
 
 export function useSecureStatus(enabled: boolean) {
   const [status, setStatus] = useState<SecureStatus>()
@@ -49,11 +245,6 @@ export function ConnectionModePicker({
 }) {
   const [pinnedHelp, setPinnedHelp] = useState<ConnectionMode | null>(null)
   const [hoverHelp, setHoverHelp] = useState<ConnectionMode | null>(null)
-  const helpVisible = (mode: ConnectionMode) => pinnedHelp === mode || hoverHelp === mode
-  const toggleHelp = (mode: ConnectionMode) => {
-    setHoverHelp(null)
-    setPinnedHelp(cur => (cur === mode ? null : mode))
-  }
   const secureReady = Boolean(secureStatus?.ready)
 
   return <div className="mode-picker" role="radiogroup" aria-label="Room connection mode">
@@ -67,22 +258,17 @@ export function ConnectionModePicker({
             onChange={() => onChange('offline-lan')} />
           <span>Offline LAN</span>
         </label>
-        <button
-          type="button"
-          className="help-dot"
-          aria-label="Help for Offline LAN"
-          aria-expanded={helpVisible('offline-lan')}
-          title="Watch movies and text chat on the same Wi-Fi without internet or setup."
-          onPointerEnter={e => { if (e.pointerType === 'mouse') setHoverHelp('offline-lan') }}
-          onPointerLeave={e => { if (e.pointerType === 'mouse') setHoverHelp(cur => (cur === 'offline-lan' ? null : cur)) }}
-          onKeyUp={e => { if (e.key === 'Tab') setHoverHelp('offline-lan') }}
-          onBlur={() => setHoverHelp(cur => (cur === 'offline-lan' ? null : cur))}
-          onClick={e => { e.preventDefault(); e.stopPropagation(); toggleHelp('offline-lan') }}
-        >?</button>
+        <HelpPopover
+          label="Help for Offline LAN"
+          regionLabel="Offline LAN help"
+          pinned={pinnedHelp === 'offline-lan'}
+          hovered={hoverHelp === 'offline-lan'}
+          onPinnedChange={next => setPinnedHelp(next ? 'offline-lan' : (cur => (cur === 'offline-lan' ? null : cur)))}
+          onHoveredChange={next => setHoverHelp(next ? 'offline-lan' : (cur => (cur === 'offline-lan' ? null : cur)))}
+        >
+          Watch movies and text chat together on the same Wi-Fi, even without internet. Mic and camera sharing work between VibeSync app users. Browser guests can watch and chat, but cannot turn on their mic or camera.
+        </HelpPopover>
       </div>
-      {helpVisible('offline-lan') && <p className="help-popover" role="note">
-        Watch movies and text chat together on the same Wi-Fi, even without internet. Mic and camera sharing work between VibeSync app users. Browser guests can watch and chat, but cannot turn on their mic or camera.
-      </p>}
     </div>
 
     <div className={'mode-choice' + (value === 'secure-https' ? ' selected' : '')}>
@@ -92,22 +278,20 @@ export function ConnectionModePicker({
             onChange={() => onChange('secure-https')} />
           <span>Secure HTTPS</span>
         </label>
-        <button
-          type="button"
-          className="help-dot"
-          aria-label="Help for Secure HTTPS"
-          aria-expanded={helpVisible('secure-https')}
-          title="Allows mic and camera in supported browsers, including phones, when a trusted domain is ready."
-          onPointerEnter={e => { if (e.pointerType === 'mouse') setHoverHelp('secure-https') }}
-          onPointerLeave={e => { if (e.pointerType === 'mouse') setHoverHelp(cur => (cur === 'secure-https' ? null : cur)) }}
-          onKeyUp={e => { if (e.key === 'Tab') setHoverHelp('secure-https') }}
-          onBlur={() => setHoverHelp(cur => (cur === 'secure-https' ? null : cur))}
-          onClick={e => { e.preventDefault(); e.stopPropagation(); toggleHelp('secure-https') }}
-        >?</button>
+        <HelpPopover
+          label="Help for Secure HTTPS"
+          regionLabel="Secure HTTPS help"
+          pinned={pinnedHelp === 'secure-https'}
+          hovered={hoverHelp === 'secure-https'}
+          onPinnedChange={next => setPinnedHelp(next ? 'secure-https' : (cur => (cur === 'secure-https' ? null : cur)))}
+          onHoveredChange={next => setHoverHelp(next ? 'secure-https' : (cur => (cur === 'secure-https' ? null : cur)))}
+        >
+          Watch, chat, and use your mic and camera in supported browsers, including phones. Internet is normally needed to set up your domain and until everyone joins. After joining on the same Wi-Fi, movies, chat, and calls stay on your local network. Guests trying to join or rejoin after internet drops may need internet again, and network differences mean every device cannot be guaranteed offline.
+        </HelpPopover>
       </div>
-      {helpVisible('secure-https') && <p className="help-popover" role="note">
-        Watch, chat, and use your mic and camera in supported browsers, including phones. Internet is normally needed to set up your domain and until everyone joins. After joining on the same Wi-Fi, movies, chat, and calls stay on your local network. Guests trying to join or rejoin after internet drops may need internet again, and network differences mean every device cannot be guaranteed offline.
-      </p>}
+      <div className="mode-choice-guide">
+        <DomainGuideButton />
+      </div>
     </div>
 
     {value === 'secure-https' && !secureReady && <div className="mode-warning-box" role="status" data-testid="secure-not-ready">
@@ -136,6 +320,7 @@ export function SecureGuestAccessSection({
   const [privateKeyPem, setPrivateKeyPem] = useState('')
   const [dnsToken, setDnsToken] = useState('')
   const [helpOpen, setHelpOpen] = useState(false)
+  const [helpHover, setHelpHover] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -287,12 +472,33 @@ export function SecureGuestAccessSection({
   return <div className="secure-panel" data-testid="secure-access-panel">
     <div className="secure-title-row">
       <h4>Secure Guest Access (Optional)</h4>
-      <button type="button" className="help-dot" aria-label="Help for Secure Guest Access storage and backups" aria-expanded={helpOpen}
-        onClick={() => setHelpOpen(o => !o)}>?</button>
+      <HelpPopover
+        label="Help for Secure Guest Access storage and backups"
+        regionLabel="Secure Guest Access storage help"
+        pinned={helpOpen}
+        hovered={helpHover}
+        onPinnedChange={setHelpOpen}
+        onHoveredChange={setHelpHover}
+      >
+        Settings are stored only on this PC ({status?.storagePath || 'local app data'}). Secrets use {status?.storageNote || 'OS-protected storage'} and never appear in logs or shareable profiles. Deleting app data removes them unless you keep an offline encrypted backup. Shareable profiles contain only hostname/port metadata and grant no DNS or certificate control.
+      </HelpPopover>
     </div>
-    {helpOpen && <p className="help-popover" role="note">
-      Settings are stored only on this PC ({status?.storagePath || 'local app data'}). Secrets use {status?.storageNote || 'OS-protected storage'} and never appear in logs or shareable profiles. Deleting app data removes them unless you keep an offline encrypted backup. Shareable profiles contain only hostname/port metadata and grant no DNS or certificate control.
-    </p>}
+    <div className="secure-guide-row">
+      <DomainGuideButton />
+    </div>
+
+    <div className="secure-requirements" aria-label="HTTPS requirements">
+      <strong>What Secure HTTPS requires</strong>
+      <ol>
+        <li>A domain or subdomain you own.</li>
+        <li>DNS resolving to this Windows host&apos;s reachable LAN IP.</li>
+        <li>A valid publicly trusted certificate issued for that hostname.</li>
+        <li>The matching certificate private key.</li>
+      </ol>
+      <small>
+        Cloudflare DNS alone does not create a certificate for VibeSync. For Cloudflare A records, choose <strong>DNS only (gray cloud)</strong> for direct LAN access. Certificates are issued/renewed using a <strong>DNS-01 TXT challenge</strong> (manual import is supported today; VibeSync does not automatically modify DNS, firewall, or router settings).
+      </small>
+    </div>
 
     <div className="secure-badges">
       <div className="secure-badge-row"><strong>Watch &amp; Chat</strong><span className="secure-badge-ok">{badges.watchChat}</span></div>
@@ -302,9 +508,16 @@ export function SecureGuestAccessSection({
 
     {status?.savedLocally && <span className="secure-saved-pill" role="status">Saved locally on this installation ({status.osProtected ? 'Windows DPAPI protected' : '0600 file protected'})</span>}
     {status?.conflict?.detected && <p className="error" role="alert" data-testid="secure-conflict">{status.conflict.message}</p>}
-    {status?.interfaces && status.interfaces.length > 0 && <small className="settings-note">
-      Active LAN interfaces: {status.interfaces.map(i => `${i.name} (${i.ip})`).join(' · ')}
-    </small>}
+    {status?.interfaces && status.interfaces.length > 0 && (() => {
+      const wifiIfaces = status.interfaces.filter(i => i.preferredWiFi)
+      const otherIfaces = status.interfaces.filter(i => !i.preferredWiFi)
+      return <div className="secure-lan-ips" data-testid="secure-lan-ips">
+        {wifiIfaces.length > 0
+          ? <div><strong>Wi-Fi IP (use for LAN DNS):</strong> {wifiIfaces.map(i => <span key={i.ip} className="secure-ip-chip">{i.name}: {i.ip}</span>)}</div>
+          : <div><strong>No active Wi-Fi IP detected</strong> — check your network adapter before pointing DNS.</div>}
+        {otherIfaces.length > 0 && <small className="settings-note">Other/virtual adapters (verify before using): {otherIfaces.map(i => `${i.name} (${i.ip})`).join(' · ')}</small>}
+      </div>
+    })()}
     {status?.renewal?.manualSteps && <p className="settings-note" data-testid="secure-renewal-note">
       {status.renewal.automatedAvailable ? 'Automated ACME DNS-01 available.' : 'Manual DNS-01 issuance/renewal:'} {status.renewal.manualSteps}
       {status.renewal.lastError ? ` Last check: ${status.renewal.lastError}` : ''}
@@ -327,12 +540,15 @@ export function SecureGuestAccessSection({
       </label>
       <label>DNS note (optional)
         <input aria-label="DNS record note" placeholder="A record pointing to host private LAN IP" maxLength={240} value={dnsRecordNote} onChange={e => setDnsRecordNote(e.target.value)} />
+        <small className="secure-field-help">Informational only — does not create or update actual DNS records.</small>
       </label>
       <label>Certificate chain (PEM, write-only){status?.hasCertificate ? ' — saved' : ''}
-        <textarea aria-label="Certificate chain PEM" placeholder="Paste fullchain.pem (never shown back after save)" value={certChainPem} onChange={e => setCertChainPem(e.target.value)} />
+        <textarea aria-label="Certificate chain PEM" placeholder="Paste fullchain.cer / fullchain.pem (never shown back after save)" value={certChainPem} onChange={e => setCertChainPem(e.target.value)} />
+        <small className="secure-field-help">Paste the PEM full certificate chain issued for your hostname (e.g. <code>fullchain.cer</code> — public certificate chain).</small>
       </label>
       <label>Private key (PEM, write-only){status?.hasPrivateKey ? ' — saved securely' : ''}
-        <textarea aria-label="Private key PEM" placeholder="Paste privkey.pem (stored via OS protection, never logged)" value={privateKeyPem} onChange={e => setPrivateKeyPem(e.target.value)} />
+        <textarea aria-label="Private key PEM" placeholder="Paste cert.key / privkey.pem (stored via OS protection, never logged)" value={privateKeyPem} onChange={e => setPrivateKeyPem(e.target.value)} />
+        <small className="secure-field-help">Paste the matching PEM private key (e.g. <code>cert.key</code> — secret key). It is stored locally using OS protection and must never be shared.</small>
       </label>
       {providerMode === 'dns01-cloudflare' && <label>Least-privilege DNS API token (write-only){status?.hasDnsToken ? ' — saved securely' : ''}
         <input aria-label="DNS API token" type="password" autoComplete="off" placeholder="Optional scoped DNS token (never shown back)" value={dnsToken} onChange={e => setDnsToken(e.target.value)} />

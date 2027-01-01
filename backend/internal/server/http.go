@@ -129,7 +129,14 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		mux.Handle("/api/desktop/", desktop[0])
 	}
 	mux.Handle("/api/", http.NotFoundHandler())
-	mux.Handle("/", web)
+	const helpGuidePath = "/help/VibeSync_Domain_HTTPS_Setup_Guide.pdf"
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == helpGuidePath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			w.Header().Set("Content-Type", "application/pdf")
+			w.Header().Set("Content-Disposition", `inline; filename="VibeSync_Domain_HTTPS_Setup_Guide.pdf"`)
+		}
+		web.ServeHTTP(w, r)
+	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
