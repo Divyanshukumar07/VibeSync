@@ -305,8 +305,8 @@ func (r *movieReader) Read(p []byte) (int, error) {
 	if cp := r.s.movie.Compat; cp != nil && cp.AudioLock != r.audioLock {
 		return 0, ErrDenied
 	}
-	if len(p) > 32768 {
-		p = p[:32768]
+	if len(p) > 131072 {
+		p = p[:131072]
 	}
 	n, e := r.s.movie.file.ReadAt(p, r.offset)
 	r.offset += int64(n)

@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"vibesync/internal/room"
 	"vibesync/internal/secure"
@@ -116,7 +118,12 @@ func (a api) secureRenew(w http.ResponseWriter, r *http.Request) {
 		fail(w, 501, secure.ErrNotConfigured)
 		return
 	}
-	st, err := a.secure.AttemptRenewal(r.Context())
+	// Extend write deadline beyond HTTPServer's 15s default and bind to app lifecycle
+	// so browser tab refreshes cannot abort an in-flight ACME renewal mid-order.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(4 * time.Minute))
+	ctx, cancel := context.WithTimeout(a.secure.LifecycleContext(), 3*time.Minute+30*time.Second)
+	defer cancel()
+	st, err := a.secure.AttemptRenewal(ctx)
 	if err != nil {
 		respond(w, 400, map[string]any{"error": err.Error(), "status": st})
 		return
@@ -137,7 +144,10 @@ func (a api) secureVerifyCloudflare(w http.ResponseWriter, r *http.Request) {
 	if !decodeWithLimit(w, r, &req, 8192) {
 		return
 	}
-	res, err := a.secure.VerifyCloudflare(r.Context(), req)
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, err := a.secure.VerifyCloudflare(ctx, req)
 	if err != nil {
 		respond(w, 400, map[string]any{"error": err.Error(), "result": res})
 		return
@@ -158,7 +168,12 @@ func (a api) secureProvision(w http.ResponseWriter, r *http.Request) {
 	if !decodeWithLimit(w, r, &req, 8192) {
 		return
 	}
-	st, err := a.secure.ProvisionAndEnableHTTPS(r.Context(), req)
+	// Extend write deadline beyond HTTPServer's 15s default and detach from transient client
+	// HTTP disconnects while still honoring app shutdown via LifecycleContext().
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(4 * time.Minute))
+	ctx, cancel := context.WithTimeout(a.secure.LifecycleContext(), 3*time.Minute+30*time.Second)
+	defer cancel()
+	st, err := a.secure.ProvisionAndEnableHTTPS(ctx, req)
 	if err != nil {
 		respond(w, 400, map[string]any{"error": err.Error(), "status": st})
 		return
@@ -175,7 +190,10 @@ func (a api) secureTest(w http.ResponseWriter, r *http.Request) {
 		fail(w, 501, secure.ErrNotConfigured)
 		return
 	}
-	respond(w, 200, a.secure.TestConnection(r.Context()))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	respond(w, 200, a.secure.TestConnection(ctx))
 }
 
 func (a api) secureClear(w http.ResponseWriter, r *http.Request) {

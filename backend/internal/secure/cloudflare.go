@@ -20,6 +20,7 @@ import (
 const (
 	defaultCloudflareAPIBase = "https://api.cloudflare.com/client/v4"
 	cfHTTPTimeout            = 15 * time.Second
+	cfCleanupTimeout         = 15 * time.Second
 	maxCFResponseBytes       = 256 * 1024
 	cfTXTComment             = "vibesync-acme-dns01"
 	cfMaxRetries             = 3
@@ -155,7 +156,10 @@ func (p *CloudflareProvider) PresentTXT(ctx context.Context, fqdn, value string)
 	p.created[key] = append(p.created[key], recID)
 	p.mu.Unlock()
 	return func(cleanCtx context.Context) {
-		_ = p.deleteRecordByID(cleanCtx, recID)
+		// Detach from caller cancellation so cleanup still deletes this exact record after timeouts/aborts.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(cleanCtx), cfCleanupTimeout)
+		defer cancel()
+		_ = p.deleteRecordByID(dctx, recID)
 		p.mu.Lock()
 		stack := p.created[key]
 		for i := len(stack) - 1; i >= 0; i-- {
@@ -212,8 +216,12 @@ func (p *CloudflareProvider) Present(ctx context.Context, domain, _ string, keyA
 
 // CleanUp deletes ONLY the exact TXT record created by the matching Present() call.
 // Concurrent challenges and duplicate TXT values remain isolated via per-key ID stacks.
+// It uses a fresh bounded context detached from caller cancellation so failed/canceled
+// provisioning attempts do not strand orphaned _acme-challenge TXT records.
 func (p *CloudflareProvider) CleanUp(ctx context.Context, domain, _ string, keyAuth string) error {
-	info := dns01.GetChallengeInfo(ctx, domain, keyAuth)
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfCleanupTimeout)
+	defer cancel()
+	info := dns01.GetChallengeInfo(cleanCtx, domain, keyAuth)
 	recordName := strings.ToLower(dns01.UnFqdn(info.EffectiveFQDN))
 	if err := p.validateChallengeTarget(domain, recordName); err != nil {
 		return err
@@ -232,10 +240,10 @@ func (p *CloudflareProvider) CleanUp(ctx context.Context, domain, _ string, keyA
 	p.mu.Unlock()
 
 	if recID != "" {
-		return p.deleteRecordByID(ctx, recID)
+		return p.deleteRecordByID(cleanCtx, recID)
 	}
 	// Fallback strictly scoped to VibeSync-owned comment + exact name + exact content.
-	return p.deleteOwnedTXTFallback(ctx, recordName, info.Value)
+	return p.deleteOwnedTXTFallback(cleanCtx, recordName, info.Value)
 }
 
 // VerifyAccess checks token validity and Zone ID DNS access using ONLY

@@ -39,6 +39,20 @@ export type SecureStatus = {
     stage?: string
     message?: string
   }
+  dnsDiagnostics?: {
+    fqdn?: string
+    elapsedMs: number
+    summary: string
+    checkedAt: number
+    checks: {
+      resolver: string
+      family: string
+      role: string
+      ok: boolean
+      elapsedMs: number
+      detail: string
+    }[]
+  }
   hasCertificate: boolean
   hasPrivateKey: boolean
   hasDnsToken: boolean

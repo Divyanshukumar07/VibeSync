@@ -270,6 +270,24 @@
   flex: none;
 }
 
+.secure-dns-diag {
+  border-radius: 9px;
+  border: 1px solid #283432;
+  background: #0d1312;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  color: #c8d7d0;
+}
+
+.secure-dns-diag summary {
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.secure-dns-diag .secure-checks {
+  margin-top: 7px;
+}
+
 .secure-advanced-pem {
   border-radius: 9px;
   border: 1px solid #283432;

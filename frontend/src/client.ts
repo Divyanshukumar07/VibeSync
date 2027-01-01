@@ -127,12 +127,12 @@ export function clearGuest() {
   try { sessionStorage.removeItem(guestKey); sessionStorage.removeItem('vibesync.remote') } catch { /* Storage may have been disabled. */ }
 }
 
-export async function post<T = void>(route: string, body: object = {}): Promise<T> {
+export async function post<T = void>(route: string, body: object = {}, timeoutMs = 8000): Promise<T> {
   const res = await fetch('/api/' + route, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   const data = res.status === 204 ? undefined : await res.json()
   if (!res.ok) throw new Error(data?.error ?? 'Request failed.')

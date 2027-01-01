@@ -4,7 +4,8 @@ import { correction, targetPosition, type Playback } from './Sync'
 import { toggleFullscreen } from './fullscreen'
 import { createSurfacePointerTracker, createTapArbitrator } from './gestures'
 import { inspectSupport, movieError, movieInfo, movieTime, recommendation, type PlaybackCheck } from './movie'
-import { canPlayNativeHls, chooseHlsEngine, compatPlaylistUrl, loadHlsConstructor, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from './compat'
+import { canPlayNativeHls, chooseHlsEngine, compatPlaylistUrl, leadingBufferGapTarget, loadHlsConstructor, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from './compat'
+import { DEFAULT_SEEK_HOLD_MS, applySeekAck, clampSeekPosition, shouldHoldAlign, shouldReleaseSeekHold, type ScrubDrag, type SeekHold } from './scrub'
 import { computeBufferedRanges, serializeBufferedRanges, type BufferedRange } from './buffered'
 import { clampIndicatorPosition, isDragMovement, resolveIndicatorPosition, toIndicatorRatios, type IndicatorPosition, type IndicatorPrefs } from './indicator'
 import {
@@ -178,7 +179,9 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   const seekTimer = useRef<number>(0)
   const feedbackTimer = useRef<number>(0)
   const dragging = useRef(false)
-  const pending = useRef<{ id: string; position: number } | null>(null)
+  const dragState = useRef<ScrubDrag | null>(null)
+  const seekInputRef = useRef<HTMLInputElement>(null)
+  const pending = useRef<SeekHold | null>(null)
   const lastPointer = useRef<{ x: number; y: number } | null>(null)
   const [intervalSeconds, setIntervalSeconds] = useState(5)
   const [preview, setPreview] = useState<number>()
@@ -479,33 +482,63 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     tapArbitrator.current?.cancel()
     if (allowed) send({ action, movieId: movie.id, position })
   }
+  function releaseSeekCapture(pointerId?: number) {
+    const el = seekInputRef.current
+    if (!el || pointerId === undefined) return
+    try {
+      if (el.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId)
+    } catch { /* Pointer may already be released or detached during unmount. */ }
+  }
+  function clearSeekHold() {
+    pending.current = null
+    window.clearTimeout(seekTimer.current)
+    if (!dragging.current) setPreview(undefined)
+  }
   function cancelSeek() {
+    const activePointer = dragState.current?.pointerId
+    dragState.current = null
     dragging.current = false
     pending.current = null
     window.clearTimeout(seekTimer.current)
+    releaseSeekCapture(activePointer)
     setPreview(undefined)
   }
   function commitSeek(position: number) {
     tapArbitrator.current?.cancel()
+    const activePointer = dragState.current?.pointerId
+    dragState.current = null
     dragging.current = false
+    releaseSeekCapture(activePointer)
     window.clearTimeout(seekTimer.current)
+    const clamped = clampSeekPosition(position, displayDuration)
     if (!allowed || !Number.isFinite(position)) { cancelSeek(); return }
     const id = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
-    pending.current = { id, position }
-    setPreview(position)
-    if (!send({ action: 'seek', movieId: movie.id, position, requestId: id })) { cancelSeek(); return }
-    // Drop the optimistic marker if the connection or an older server fails to acknowledge.
-    seekTimer.current = window.setTimeout(cancelSeek, 3000)
+    pending.current = { id, position: clamped, startedAt: performance.now(), acked: false }
+    setPreview(clamped)
+    if (!send({ action: 'seek', movieId: movie.id, position: clamped, requestId: id })) { cancelSeek(); return }
+    // Drop the optimistic hold only if the server or media element never settles.
+    seekTimer.current = window.setTimeout(() => {
+      if (pending.current?.id === id) clearSeekHold()
+    }, DEFAULT_SEEK_HOLD_MS)
   }
   useEffect(() => {
     if (!allowed) { cancelSeek(); return }
-    if (!pending.current || seekAck?.id !== pending.current.id) return
-    if (!seekAck.accepted || playback.revision >= seekAck.revision) {
-      pending.current = null
-      window.clearTimeout(seekTimer.current)
-      if (!dragging.current) setPreview(undefined)
-    }
+    const next = applySeekAck(pending.current, seekAck)
+    if (next === null) return
+    if (next === 'cancel') { cancelSeek(); return }
+    pending.current = next
   }, [allowed, playback.revision, seekAck])
+  useEffect(() => {
+    if (!displayDuration) cancelSeek()
+  }, [displayDuration])
+  useEffect(() => () => {
+    const activePointer = dragState.current?.pointerId
+    dragState.current = null
+    dragging.current = false
+    pending.current = null
+    window.clearTimeout(seekTimer.current)
+    releaseSeekCapture(activePointer)
+  }, [])
   useEffect(() => {
     tapArbitrator.current?.cancel()
   }, [allowed, movie.id, playback.revision])
@@ -536,20 +569,42 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
         autoplayBlocked.current = false
         setBlocked(false)
       }
+      if (dragging.current) return
+      const hold = pending.current
+      if (hold && hold.acked && hold.ackRevision !== undefined && (playback.seekRevision ?? 0) > hold.ackRevision) {
+        clearSeekHold()
+      } else if (hold && performance.now() - hold.startedAt >= DEFAULT_SEEK_HOLD_MS) {
+        clearSeekHold()
+      } else if (shouldHoldAlign(hold, playback.revision)) {
+        return
+      }
       if (v.readyState === 0 || (movie.tracks && !v.videoWidth)) return
-      if (dragging.current || pending.current) return
       const effectiveDuration = compatDuration || v.duration
       const target = targetPosition(playback, performance.now() + clockOffset, effectiveDuration)
       const offset = compatOffsetRef.current
+      const compatWaiting = Boolean(
+        compatActive && (
+          (compatGen > 0 && attachedGenRef.current !== compatGen) ||
+          target < offset ||
+          (Number.isFinite(v.duration) && v.duration > 0 && toLocalTime(target, offset) > v.duration + 0.05)
+        ),
+      )
       // Wait for the server's new compat generation when a distant seek jumps outside the cached window.
-      if (compatActive && target < offset) return
+      if (compatWaiting) return
       const localTarget = toLocalTime(target, offset)
-      if (compatActive && Number.isFinite(v.duration) && v.duration > 0 && localTarget > v.duration + 0.05) return
       const atEnd = Number.isFinite(effectiveDuration) && effectiveDuration > 0 && target >= effectiveDuration - 0.05
       const shouldPlay = playback.playing && !atEnd
       if (!shouldPlay) { v.pause(); v.playbackRate = 1 }
       const operation = mediaSeek.current
-      if (v.seeking) return
+      if (v.seeking) {
+        // Recover from small B-frame/AAC-priming leading gaps (e.g. ct=4.0 vs buffered=[4.058..])
+        // that stall paused or slow mobile MSE seeks at HAVE_METADATA ("Syncing...").
+        if (compatActive && v.readyState < 2 && v.buffered.length > 0) {
+          const snap = leadingBufferGapTarget(v.currentTime, v.buffered, 0.5, true)
+          if (snap !== null) v.currentTime = snap
+        }
+        return
+      }
       // Only complete a seek we issued, and only after presentable data arrives.
       // An internal MSE seek can settle somewhere else.
       if (operation && v.readyState >= 2) {
@@ -563,14 +618,39 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
       const changed = applied.current !== playback.revision
       if (!changed && shouldPlay && v.readyState < 3) return
       const adjust = correction(localTarget - v.currentTime, shouldPlay, changed, (playback.seekRevision ?? 0) > Math.max(0, applied.current))
+      // Never seek backwards out of a decoded leading edge back into a B-frame/AAC-priming hole
+      // (prevents paused 4.000 <-> 4.088+ ping-pong when localTarget precedes the first IDR frame).
+      const intoLeadingHole = compatActive && !shouldPlay && v.buffered.length > 0 &&
+        localTarget < v.buffered.start(0) + 0.2 && v.currentTime >= v.buffered.start(0) &&
+        v.currentTime - localTarget <= 0.25
       // Let a recovering decoder present data before another background seek.
       // A new command always takes precedence.
       const deferred = !changed && shouldPlay && recovering.current
-      if (adjust.seek && !deferred) {
+      if (adjust.seek && !deferred && !intoLeadingHole) {
         mediaSeek.current = { revision: playback.revision, target: localTarget }
         v.currentTime = localTarget
-      } else if (!adjust.seek && v.readyState >= 2) {
+      } else if ((!adjust.seek || intoLeadingHole) && v.readyState >= 2) {
         applied.current = playback.revision
+      }
+      if (pending.current) {
+        const sourceTime = toSourceTime(v.currentTime, offset)
+        const decision = shouldReleaseSeekHold({
+          hold: pending.current,
+          playbackRevision: playback.revision,
+          playbackSeekRevision: playback.seekRevision ?? 0,
+          sourceTime,
+          expectedTarget: target,
+          effectiveDuration,
+          videoSeeking: v.seeking,
+          readyState: v.readyState,
+          compatWaiting,
+          appliedMatchesRevision: applied.current === playback.revision,
+          nowMs: performance.now(),
+        })
+        if (decision !== 'keep') {
+          if (decision === 'release-at-video') setTime(sourceTime)
+          clearSeekHold()
+        }
       }
       v.playbackRate = deferred ? 1 : adjust.rate
       if (atEnd && playback.playing && session.host && endedRevision.current !== playback.revision) {
@@ -758,6 +838,11 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
           attachedGenRef.current = compatGen
           compatOffsetRef.current = sourceBaseFromFragment(f0?.start, f0?.programDateTime, attachedFallbackOffsetRef.current)
           syncBuffered()
+        })
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          if (cancelled || video.current !== v || !v.seeking || v.readyState >= 2 || v.buffered.length === 0) return
+          const snap = leadingBufferGapTarget(v.currentTime, v.buffered, 0.5, true)
+          if (snap !== null) v.currentTime = snap
         })
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (cancelled || desiredAudioRef.current.audioPolicyKey !== audioPolicyKey) return
@@ -1174,12 +1259,43 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
             ))}
             <span className="seek-played-fill" style={{ width: `${playedPct}%` }} />
           </div>
-          <input aria-label="Seek movie" disabled={!allowed || !displayDuration} type="range" min="0" max={Number.isFinite(displayDuration) ? displayDuration : 0} step="0.1" value={preview ?? time}
-            onPointerDown={e => { tapArbitrator.current?.cancel(); window.clearTimeout(seekTimer.current); dragging.current = true; setPreview(Number(e.currentTarget.value)); e.currentTarget.setPointerCapture(e.pointerId) }}
-            onPointerUp={e => { if (dragging.current) commitSeek(Number(e.currentTarget.value)) }}
-            onPointerCancel={cancelSeek}
-            onLostPointerCapture={() => { if (dragging.current) cancelSeek() }}
-            onChange={e => { const position = Number(e.target.value); if (dragging.current) setPreview(position); else commitSeek(position) }} />
+          <input ref={seekInputRef} aria-label="Seek movie" disabled={!allowed || !displayDuration} type="range" min="0" max={Number.isFinite(displayDuration) ? displayDuration : 0} step="0.1" value={preview ?? time}
+            onPointerDown={e => {
+              if (e.pointerType === 'mouse' && e.button !== 0) return
+              if (dragState.current && dragState.current.pointerId !== e.pointerId) return
+              tapArbitrator.current?.cancel()
+              activity()
+              pending.current = null
+              window.clearTimeout(seekTimer.current)
+              const startValue = clampSeekPosition(Number(e.currentTarget.value), displayDuration)
+              dragging.current = true
+              dragState.current = { pointerId: e.pointerId, value: startValue }
+              setPreview(startValue)
+              try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch { /* Ignore synthetic or released pointer. */ }
+            }}
+            onPointerUp={e => {
+              if (!dragging.current || dragState.current?.pointerId !== e.pointerId) return
+              const finalValue = clampSeekPosition(Number(e.currentTarget.value), displayDuration)
+              activity()
+              commitSeek(finalValue)
+            }}
+            onPointerCancel={e => {
+              if (dragState.current && dragState.current.pointerId !== e.pointerId) return
+              cancelSeek()
+            }}
+            onLostPointerCapture={e => {
+              if (dragging.current && dragState.current?.pointerId === e.pointerId) cancelSeek()
+            }}
+            onChange={e => {
+              const position = clampSeekPosition(Number(e.currentTarget.value), displayDuration)
+              if (dragging.current) {
+                if (dragState.current) dragState.current.value = position
+                activity()
+                setPreview(position)
+              } else {
+                commitSeek(position)
+              }
+            }} />
         </div>}
         <div className="dock-row-primary">
           {!error && <div className="dock-transport">

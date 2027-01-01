@@ -47,6 +47,7 @@ type ACMEIssueRequest struct {
 	Provider          challenge.Provider
 	RedactToken       string
 	OnProgress        func(stage, message string)
+	OnDNSDiagnostics  func(DNSDiagnostics)
 }
 
 // ACMEIssueResult returns PEM material + persistent ACME account/cert URLs (never logged).
@@ -69,7 +70,9 @@ type LegoOptions struct {
 	DirectoryURL        string // Optional override (defaults to Let's Encrypt Prod/Staging by req.Staging).
 	HTTPClient          *http.Client
 	DNSOptions          []dns01.ChallengeOption
+	DNSCheckConfig      DNSCheckConfig
 	PropagationTimeout  time.Duration
+	PollingInterval     time.Duration
 }
 
 // LegoACMEAdapter integrates github.com/go-acme/lego/v5 directly in-process (no CLI subprocess).
@@ -77,7 +80,9 @@ type LegoACMEAdapter struct {
 	dirURL             string
 	httpClient         *http.Client
 	dnsOptions         []dns01.ChallengeOption
+	dnsCheckCfg        DNSCheckConfig
 	propagationTimeout time.Duration
+	pollingInterval    time.Duration
 }
 
 // NewLegoACMEAdapter constructs the production/staging Let's Encrypt adapter.
@@ -86,12 +91,34 @@ func NewLegoACMEAdapter(opts LegoOptions) *LegoACMEAdapter {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	propTimeout := opts.PropagationTimeout
+	if propTimeout <= 0 {
+		propTimeout = defaultPropagationTimeout
+	}
+	pollInt := opts.PollingInterval
+	if pollInt <= 0 {
+		pollInt = defaultPollingInterval
+	}
 	return &LegoACMEAdapter{
 		dirURL:             strings.TrimSpace(opts.DirectoryURL),
 		httpClient:         client,
 		dnsOptions:         append([]dns01.ChallengeOption(nil), opts.DNSOptions...),
-		propagationTimeout: opts.PropagationTimeout,
+		dnsCheckCfg:        opts.DNSCheckConfig,
+		propagationTimeout: propTimeout,
+		pollingInterval:    pollInt,
 	}
+}
+
+// timeoutProvider wraps any challenge.Provider so lego/v5 uses our explicit Windows-safe
+// DNS-01 propagation timeout and polling interval instead of the rigid 60s/2s default.
+type timeoutProvider struct {
+	challenge.Provider
+	timeout  time.Duration
+	interval time.Duration
+}
+
+func (p timeoutProvider) Timeout() (time.Duration, time.Duration) {
+	return p.timeout, p.interval
 }
 
 type legoUser struct {
@@ -180,12 +207,38 @@ func (a *LegoACMEAdapter) IssueOrRenew(ctx context.Context, req ACMEIssueRequest
 		return ACMEIssueResult{}, redactSecrets(err.Error(), req.RedactToken, acctKeyPEM)
 	}
 
-	dnsOpts := append([]dns01.ChallengeOption(nil), a.dnsOptions...)
-	dnsOpts = append(dnsOpts, dns01.WrapPreCheck(func(c context.Context, domain, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
-		report(StageWaitingProp, "Waiting for DNS propagation…")
-		return check(c, fqdn, value)
-	}))
-	if err := client.Challenge.SetDNS01Provider(req.Provider, dnsOpts...); err != nil {
+	// Default production pre-check verifies BOTH IPv4/IPv6 recursive DNS (tolerating IPv6-unreachable
+	// IPv4-only networks) AND every authoritative nameserver, records per-resolver timings,
+	// and stops lego's wait.For loop immediately on context cancellation.
+	// Explicit caller a.dnsOptions are appended afterward so isolated tests can override when needed.
+	dnsOpts := []dns01.ChallengeOption{
+		dns01.WrapPreCheck(func(c context.Context, domain, fqdn, value string, _ dns01.PreCheckFunc) (bool, error) {
+			if err := c.Err(); err != nil {
+				// Returning stop=true forces lego's wait.For to abort immediately instead of spinning until timeout.
+				return true, err
+			}
+			report(StageWaitingProp, "Waiting for DNS propagation…")
+			ok, diag, perr := CheckDNSPropagation(c, fqdn, value, a.dnsCheckCfg)
+			if req.OnDNSDiagnostics != nil {
+				req.OnDNSDiagnostics(diag)
+			}
+			if c.Err() != nil {
+				return true, c.Err()
+			}
+			if ok {
+				return true, nil
+			}
+			report(StageWaitingProp, diag.Summary)
+			return false, perr
+		}),
+	}
+	dnsOpts = append(dnsOpts, a.dnsOptions...)
+	prov := challenge.Provider(timeoutProvider{
+		Provider: req.Provider,
+		timeout:  a.propagationTimeout,
+		interval: a.pollingInterval,
+	})
+	if err := client.Challenge.SetDNS01Provider(prov, dnsOpts...); err != nil {
 		return ACMEIssueResult{}, redactSecrets(err.Error(), req.RedactToken, acctKeyPEM)
 	}
 
@@ -223,7 +276,7 @@ func (a *LegoACMEAdapter) IssueOrRenew(ctx context.Context, req ACMEIssueRequest
 		if rerr == nil && renewedRes != nil && len(renewedRes.Certificate) > 0 {
 			res = renewedRes
 			renewed = true
-		} else if isCFAuthOrPermissionError(rerr) || errors.Is(rerr, ErrCFRateLimited) || errors.Is(rerr, ErrCFUnavailable) || errors.Is(rerr, ErrCFZoneNotFound) || ctx.Err() != nil {
+		} else if isCFAuthOrPermissionError(rerr) || errors.Is(rerr, ErrCFRateLimited) || errors.Is(rerr, ErrCFUnavailable) || errors.Is(rerr, ErrCFZoneNotFound) || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) || ctx.Err() != nil || strings.Contains(strings.ToLower(rerr.Error()), "dns01:") {
 			return ACMEIssueResult{}, redactSecrets(rerr.Error(), req.RedactToken, acctKeyPEM)
 		}
 	}

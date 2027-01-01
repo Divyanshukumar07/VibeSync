@@ -62,7 +62,7 @@ func (a api) movie(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", m.Type)
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeContent(&movieWriter{w, r}, r, m.Name, time.Time{}, reader)
+	http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, m.Name, time.Time{}, reader)
 }
 
 func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +106,7 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-VibeSync-Generation", strconv.FormatUint(snap.Generation, 10))
 		w.Header().Set("X-VibeSync-Window-Start", fmt.Sprintf("%.3f", snap.WindowStart))
 		w.WriteHeader(200)
-		_, _ = (&movieWriter{w, r}).Write(body)
+		_, _ = (&movieWriter{ResponseWriter: w, request: r}).Write(body)
 		return
 	}
 	handle, err := a.rooms.AcquireCompatAsset(token, r.PathValue("id"), r.PathValue("gen"), asset)
@@ -117,7 +117,7 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 	defer handle.Close()
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeContent(&movieWriter{w, r}, r, asset, time.Time{}, handle.File)
+	http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, asset, time.Time{}, handle.File)
 }
 
 func writeCompatErr(w http.ResponseWriter, err error) {
@@ -181,20 +181,25 @@ func (a api) movieSubtitle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(200)
-	_, _ = (&movieWriter{w, r}).Write(data)
+	_, _ = (&movieWriter{ResponseWriter: w, request: r}).Write(data)
 }
 
-// Refresh a bounded write deadline for each chunk; large movies must not inherit
-// the ordinary API's 15-second total response deadline.
+// Refresh a bounded write deadline at most once per second for large streams;
+// movies must not inherit the ordinary API's 15-second total response deadline,
+// and throttling avoids tens of thousands of SetWriteDeadline syscalls per GiB.
 type movieWriter struct {
 	http.ResponseWriter
-	request *http.Request
+	request     *http.Request
+	lastRefresh time.Time
 }
 
 func (w *movieWriter) Write(p []byte) (int, error) {
 	if err := w.request.Context().Err(); err != nil {
 		return 0, err
 	}
-	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if w.lastRefresh.IsZero() || time.Since(w.lastRefresh) >= time.Second {
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(15 * time.Second))
+		w.lastRefresh = time.Now()
+	}
 	return w.ResponseWriter.Write(p)
 }

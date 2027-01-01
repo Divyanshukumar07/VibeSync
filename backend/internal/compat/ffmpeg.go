@@ -30,6 +30,7 @@ const (
 	segmentSeconds     = 2
 	probeTimeout       = 6 * time.Second
 	readyTimeout       = 12 * time.Second
+	readyTargetWait    = 1800 * time.Millisecond
 	pauseStopGrace     = 8 * time.Second
 	maxCrashRetries    = 3
 	minPublishedSegs   = 3
@@ -965,12 +966,14 @@ func (r *renditionStream) effTargetDurLocked() int {
 }
 
 type generation struct {
-	id          uint64
-	dir         string
-	offset      float64 // initial source-relative keyframe start timestamp
-	windowStart float64 // source-relative start of first currently published segment
-	windowEnd   float64 // source-relative end of last currently published segment
-	maxDuration float64 // furthest source coverage relative to offset
+	id           uint64
+	dir          string
+	offset       float64   // initial source-relative keyframe start timestamp
+	targetPos    float64   // authoritative seek target that spawned this generation
+	firstReadyAt time.Time // timestamp when first segment became published
+	windowStart  float64   // source-relative start of first currently published segment
+	windowEnd    float64   // source-relative end of last currently published segment
+	maxDuration  float64   // furthest source coverage relative to offset
 
 	state          WorkerState
 	workerID       uint64
@@ -1383,6 +1386,7 @@ func (s *Session) syncPlayback(ctx context.Context, position float64, force bool
 		id:             id,
 		dir:            dir,
 		offset:         kf,
+		targetPos:      position,
 		windowStart:    kf,
 		windowEnd:      kf,
 		state:          WorkerStarting,
@@ -2037,6 +2041,9 @@ func (s *Session) scanAndIngestBatch(g *generation, tok WorkerToken, batchDir st
 		g.cleanupBatchLeftoversLocked(batchDir, batchID, false)
 	}
 	if added {
+		if g.firstReadyAt.IsZero() {
+			g.firstReadyAt = time.Now()
+		}
 		if g.state == WorkerStarting {
 			g.state = WorkerProducing
 		}
@@ -2519,6 +2526,27 @@ func (s *Session) OpenManifest(ctx context.Context, genToken string) (ManifestSn
 	return s.OpenAssetManifest(ctx, genToken, "index.m3u8", AudioPolicy{AllowAlternate: true, DefaultIndex: s.info.DefaultAudio})
 }
 
+// targetReadyLocked ensures the first playlist returned after a keyframe-aligned seek
+// already covers g.targetPos (plus a small margin) so hls.js fetches the target segment
+// immediately instead of sleeping ~1.6-2s between playlist polls. Falls back cleanly
+// after readyTargetWait so slow encodings never stall or return 503.
+func (g *generation) targetReadyLocked(now time.Time, hasPub bool, winEnd float64) (bool, time.Duration) {
+	if !hasPub {
+		return false, 0
+	}
+	if g.eof || g.targetPos <= g.offset+0.5 || winEnd >= g.targetPos+0.25 {
+		return true, 0
+	}
+	if g.firstReadyAt.IsZero() {
+		return false, readyTargetWait
+	}
+	elapsed := now.Sub(g.firstReadyAt)
+	if elapsed >= readyTargetWait {
+		return true, 0
+	}
+	return false, readyTargetWait - elapsed
+}
+
 // OpenAssetManifest serves index.m3u8 (master playlist for multi-audio, sliding media
 // playlist for legacy single-audio), video.m3u8, or a{k}.m3u8 with strict host policy gating.
 func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string, policy AudioPolicy) (ManifestSnapshot, error) {
@@ -2567,13 +2595,20 @@ func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string,
 			}
 			return ManifestSnapshot{}, ErrNotFound
 		}
+		now := time.Now()
+		var targetWait time.Duration
 		if g.multiAudio {
 			switch {
 			case asset == "index.m3u8":
 				def := policy.DefaultIndex
-				defReady := def >= 0 && def < len(g.audio) && len(g.audio[def].published) > 0
-				if len(g.published) > 0 && defReady {
-					g.lastRead = time.Now()
+				hasDef := def >= 0 && def < len(g.audio)
+				vReady, vw := g.targetReadyLocked(now, len(g.published) > 0, g.windowEnd)
+				aReady, aw := false, time.Duration(0)
+				if hasDef {
+					aReady, aw = g.targetReadyLocked(now, len(g.audio[def].published) > 0, g.audio[def].windowEnd)
+				}
+				if vReady && aReady {
+					g.lastRead = now
 					snap := renderMasterPlaylist(s.info.AudioTracks, def, policy.AllowAlternate, s.avgBps)
 					snap.Generation = g.id
 					snap.WindowStart = g.windowStart
@@ -2582,30 +2617,41 @@ func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string,
 					s.mu.Unlock()
 					return snap, nil
 				}
+				targetWait = max(vw, aw)
 			case asset == "video.m3u8":
-				if len(g.published) > 0 {
-					g.lastRead = time.Now()
+				vReady, vw := g.targetReadyLocked(now, len(g.published) > 0, g.windowEnd)
+				if vReady {
+					g.lastRead = now
 					snap := renderSlidingPlaylist(g.published, g.evictedDiscontinuities, g.effTargetDurLocked(), g.eof)
 					snap.Generation = g.id
 					s.mu.Unlock()
 					return snap, nil
 				}
+				targetWait = vw
 			default:
-				if audioIdx < len(g.audio) && len(g.audio[audioIdx].published) > 0 {
-					g.lastRead = time.Now()
+				if audioIdx < len(g.audio) {
 					rs := g.audio[audioIdx]
-					snap := renderSlidingPlaylist(rs.published, rs.evictedDiscontinuities, rs.effTargetDurLocked(), g.eof)
-					snap.Generation = g.id
-					s.mu.Unlock()
-					return snap, nil
+					aReady, aw := g.targetReadyLocked(now, len(rs.published) > 0, rs.windowEnd)
+					if aReady {
+						g.lastRead = now
+						snap := renderSlidingPlaylist(rs.published, rs.evictedDiscontinuities, rs.effTargetDurLocked(), g.eof)
+						snap.Generation = g.id
+						s.mu.Unlock()
+						return snap, nil
+					}
+					targetWait = aw
 				}
 			}
-		} else if len(g.published) > 0 {
-			g.lastRead = time.Now()
-			snap := renderSlidingPlaylist(g.published, g.evictedDiscontinuities, segmentSeconds, g.eof)
-			snap.Generation = g.id
-			s.mu.Unlock()
-			return snap, nil
+		} else {
+			ready, waitDur := g.targetReadyLocked(now, len(g.published) > 0, g.windowEnd)
+			if ready {
+				g.lastRead = now
+				snap := renderSlidingPlaylist(g.published, g.evictedDiscontinuities, segmentSeconds, g.eof)
+				snap.Generation = g.id
+				s.mu.Unlock()
+				return snap, nil
+			}
+			targetWait = waitDur
 		}
 		if g.superseded {
 			s.mu.Unlock()
@@ -2626,6 +2672,9 @@ func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string,
 		if rem <= 0 {
 			return ManifestSnapshot{}, ErrNotReady
 		}
+		if targetWait > 0 && targetWait < rem {
+			rem = targetWait
+		}
 		timer := time.NewTimer(rem)
 		select {
 		case <-ch:
@@ -2634,6 +2683,9 @@ func (s *Session) OpenAssetManifest(ctx context.Context, genToken, asset string,
 			timer.Stop()
 			return ManifestSnapshot{}, ctx.Err()
 		case <-timer.C:
+			if targetWait > 0 && time.Until(deadline) > 0 {
+				continue
+			}
 			return ManifestSnapshot{}, ErrNotReady
 		}
 	}

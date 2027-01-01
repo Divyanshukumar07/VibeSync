@@ -75,6 +75,40 @@ export function chooseHlsEngine(hlsSupported: boolean, nativeHls: boolean): 'hls
   return 'none'
 }
 
+/**
+ * Detect a small leading MSE timestamp gap (e.g. 58-80ms B-frame or AAC-priming shift
+ * in fMP4 HLS segments) where a paused or seeking video element stalls at readyState=1
+ * just before buffered.start(i) OR inside the audio-only leading edge before the first
+ * video IDR frame (ct_offset). Returns a safe target inside that buffered range, or null.
+ */
+export function leadingBufferGapTarget(
+  currentTime: number,
+  buffered: Pick<TimeRanges, 'length' | 'start' | 'end'>,
+  maxGap = 0.5,
+  leadEdgeNudge = false,
+): number | null {
+  if (!Number.isFinite(currentTime) || buffered.length <= 0) return null
+  let candidate: number | null = null
+  for (let i = 0; i < buffered.length; i++) {
+    const start = buffered.start(i)
+    const end = buffered.end(i)
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue
+    if (currentTime >= start - 0.001 && currentTime <= end) {
+      // Only step past audio-only leading B-frame padding (e.g. audio=4.058, video I-frame=4.080)
+      // when caller explicitly confirms video is still stuck at seeking + readyState < 2.
+      if (leadEdgeNudge && currentTime - start < 0.25 && end > currentTime + 0.04) {
+        return Math.min(end, Math.max(currentTime + 0.04, start + 0.03))
+      }
+      return null
+    }
+    const gap = start - currentTime
+    if (gap > 0.001 && gap <= maxGap && (candidate === null || start < candidate)) {
+      candidate = Math.min(end, start + 0.03)
+    }
+  }
+  return candidate
+}
+
 export async function loadHlsConstructor() {
   const mod = await import('hls.js')
   return mod.default

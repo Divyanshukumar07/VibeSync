@@ -305,6 +305,9 @@ func (m *Manager) ProvisionAndEnableHTTPS(ctx context.Context, req ProvisionRequ
 
 	// Step 2–4: Issue (or renew) certificate via embedded lego/v5.
 	m.setSetupProgress(true, StageCreatingDNS, "Creating DNS challenge…")
+	m.mu.Lock()
+	m.lastDNSDiag = nil
+	m.mu.Unlock()
 	issueCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	// Reset account URL when switching between staging and production directories.
@@ -327,6 +330,13 @@ func (m *Manager) ProvisionAndEnableHTTPS(ctx context.Context, req ProvisionRequ
 		RedactToken:     tok,
 		OnProgress: func(stage, msg string) {
 			m.setSetupProgress(true, stage, msg)
+		},
+		OnDNSDiagnostics: func(diag DNSDiagnostics) {
+			m.mu.Lock()
+			cp := diag
+			cp.Checks = append([]DNSResolverCheck(nil), diag.Checks...)
+			m.lastDNSDiag = &cp
+			m.mu.Unlock()
 		},
 	})
 	if err != nil {
@@ -472,6 +482,13 @@ func (m *Manager) AttemptRenewal(ctx context.Context) (Status, error) {
 				ExistingCertURL: cfg.ACMECertURL,
 				Provider:        prov,
 				RedactToken:     sec.DNSToken,
+				OnDNSDiagnostics: func(diag DNSDiagnostics) {
+					m.mu.Lock()
+					cp := diag
+					cp.Checks = append([]DNSResolverCheck(nil), diag.Checks...)
+					m.lastDNSDiag = &cp
+					m.mu.Unlock()
+				},
 			})
 			if err == nil {
 				certPEM, keyPEM = issued.CertChainPEM, issued.PrivateKeyPEM

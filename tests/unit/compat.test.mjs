@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { chooseHlsEngine, compatPlaylistUrl, PROGRAM_DATE_EPOCH_MS, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from '../../frontend/src/compat.ts'
+import { chooseHlsEngine, compatPlaylistUrl, leadingBufferGapTarget, PROGRAM_DATE_EPOCH_MS, shouldUseCompat, sourceBaseFromFragment, toLocalTime, toSourceTime } from '../../frontend/src/compat.ts'
 
 test('sourceBaseFromFragment derives source origin and falls back cleanly without PDT', () => {
   assert.equal(sourceBaseFromFragment(8, PROGRAM_DATE_EPOCH_MS + 8000, 99), 0)
@@ -40,4 +40,28 @@ test('shouldUseCompat preserves direct playback unless audio needs compatibility
   assert.equal(shouldUseCompat(avail, 'unknown', 'missing-audio'), true)
   assert.equal(shouldUseCompat(unavail, 'audio', 'initial'), false)
   assert.equal(shouldUseCompat(undefined, 'audio', 'missing-audio'), false)
+})
+
+test('leadingBufferGapTarget snaps small B-frame/AAC-priming seek gaps without jumping large holes', () => {
+  const mkRanges = pairs => ({
+    length: pairs.length,
+    start: i => pairs[i][0],
+    end: i => pairs[i][1],
+  })
+  // Exact Adbhut regression: ct=4.000 while buffered starts at 4.058 (audio) and video I-frame at 4.080.
+  const gapSnap = leadingBufferGapTarget(4.0, mkRanges([[4.058, 20.058]]))
+  assert(gapSnap !== null && Math.abs(gapSnap - 4.088) < 1e-9)
+  // Audio-only leading edge nudge when explicitly requested while stuck at readyState < 2.
+  const edgeSnap = leadingBufferGapTarget(4.063, mkRanges([[4.058, 20.058]]), 0.5, true)
+  assert(edgeSnap !== null && Math.abs(edgeSnap - 4.103) < 1e-9)
+  // Without explicit nudge, already inside buffered range -> null (no redundant seek).
+  assert.equal(leadingBufferGapTarget(4.058, mkRanges([[4.058, 20.058]])), null)
+  assert.equal(leadingBufferGapTarget(10.0, mkRanges([[4.058, 20.058]]), 0.5, true), null)
+  // Large gap (> 0.5s) ignored so missing segments wait honestly.
+  assert.equal(leadingBufferGapTarget(4.0, mkRanges([[6.0, 12.0]])), null)
+  // Empty ranges -> null.
+  assert.equal(leadingBufferGapTarget(4.0, mkRanges([])), null)
+  // Multiple ranges picks the closest valid leading range.
+  const multi = leadingBufferGapTarget(10.0, mkRanges([[0, 5], [10.06, 14]]))
+  assert(multi !== null && Math.abs(multi - 10.09) < 1e-9)
 })

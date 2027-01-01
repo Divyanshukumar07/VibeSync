@@ -2,6 +2,7 @@ package compat
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -387,5 +388,64 @@ func TestDTSProbeAcceptedAndIndependentSegments(t *testing.T) {
 	}
 	if !strings.Contains(string(snap.Body), "#EXT-X-INDEPENDENT-SEGMENTS") {
 		t.Fatalf("missing EXT-X-INDEPENDENT-SEGMENTS in playlist:\n%s", string(snap.Body))
+	}
+}
+
+func TestTargetReadyLockedAndRandomForwardBackwardSeeks(t *testing.T) {
+	// 1. Unit check: targetReadyLocked holds premature playlist until targetPos is covered,
+	//    then falls back cleanly after readyTargetWait or EOF.
+	now := time.Now()
+	g := &generation{offset: 596, targetPos: 600, firstReadyAt: now}
+	ready, waitDur := g.targetReadyLocked(now, true, 598)
+	if ready || waitDur <= 0 || waitDur > readyTargetWait {
+		t.Fatalf("expected wait when windowEnd=598 < targetPos=600, got ready=%v wait=%v", ready, waitDur)
+	}
+	if ok, _ := g.targetReadyLocked(now, true, 600.25); !ok {
+		t.Fatal("expected ready once windowEnd reaches targetPos + 0.25")
+	}
+	if ok, _ := g.targetReadyLocked(now.Add(readyTargetWait), true, 598); !ok {
+		t.Fatal("expected ready fallback after readyTargetWait elapses")
+	}
+	g.eof = true
+	if ok, _ := g.targetReadyLocked(now, true, 598); !ok {
+		t.Fatal("expected ready immediately on EOF")
+	}
+
+	// 2. Integration check: random forward/backward seeks on 65m E-AC-3 MKV fixture.
+	fix, err := filepath.Abs(filepath.Join("..", "..", "..", ".tools", "avsync", "av-eac3-65m.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(fix); err != nil {
+		t.Skip("av-eac3-65m.mkv fixture missing")
+	}
+	eng := testOpenEngine(t)
+	defer eng.Close()
+	info, err := eng.Probe(context.Background(), fix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := eng.StartSession("testrandseek0001", fix, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	positions := []float64{600, 2100, 3000, 240, 3500, 12}
+	var prevGen uint64
+	for _, pos := range positions {
+		gen, off, serr := sess.SyncPlayback(pos, false)
+		if serr != nil {
+			t.Fatalf("seek to %.1fs failed: %v", pos, serr)
+		}
+		if gen == prevGen || off > pos+0.5 || pos-off > 20 {
+			t.Fatalf("unexpected gen/offset for seek %.1fs: prev=%d gen=%d off=%.3f", pos, prevGen, gen, off)
+		}
+		prevGen = gen
+		snap, merr := sess.OpenManifest(context.Background(), fmt.Sprintf("g%d", gen))
+		if merr != nil {
+			t.Fatalf("manifest for g%d (pos=%.1f) failed: %v", gen, pos, merr)
+		}
+		if snap.WindowEnd < pos && !snap.EOF {
+			t.Fatalf("first manifest for g%d did not cover target pos=%.1f (window=%.2f..%.2f)", gen, pos, snap.WindowStart, snap.WindowEnd)
+		}
 	}
 }

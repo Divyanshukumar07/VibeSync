@@ -386,7 +386,7 @@ export function SecureGuestAccessSection({
         hostname: hostname.trim(),
         cloudflareZoneId: zoneId.trim(),
         dnsToken: dnsToken.trim(),
-      })
+      }, 35_000)
       setVerifyResult(res)
       setNotice(res.message)
     } catch (err) {
@@ -421,7 +421,7 @@ export function SecureGuestAccessSection({
         dnsToken: dnsToken.trim(),
         acmeEmail: email.trim(),
         acmeStaging: staging,
-      })
+      }, 240_000)
       onStatusChange(next)
       setDnsToken('')
       setNotice(staging ? 'Staging certificate issued and enabled (not trusted by browsers).' : 'Certificate issued and Secure HTTPS enabled.')
@@ -484,7 +484,7 @@ export function SecureGuestAccessSection({
   async function testConnection() {
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = await post<SecureTestReport>('secure/test')
+      const res = await post<SecureTestReport>('secure/test', {}, 35_000)
       setReport(res)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Connection test failed.')
@@ -665,6 +665,23 @@ export function SecureGuestAccessSection({
       })}
     </ol>}
 
+    {status?.dnsDiagnostics && status.dnsDiagnostics.checks.length > 0 && (
+      <details className="secure-dns-diag" data-testid="secure-dns-diagnostics">
+        <summary>DNS check details ({status.dnsDiagnostics.elapsedMs} ms) — {status.dnsDiagnostics.summary}</summary>
+        <ul className="secure-checks">
+          {status.dnsDiagnostics.checks.map((c, i) => (
+            <li key={`${c.role}-${c.resolver}-${i}`} className={'secure-check ' + (c.ok ? 'ok' : 'fail')}>
+              <div className="secure-check-head">
+                <span>{c.role} · {c.resolver} ({c.family})</span>
+                <span>{c.ok ? 'ok' : 'wait'} · {c.elapsedMs} ms</span>
+              </div>
+              <small>{c.detail}</small>
+            </li>
+          ))}
+        </ul>
+      </details>
+    )}
+
     <div className="secure-actions">
       <button type="button" disabled={busy} onClick={() => void verifyCloudflare()}>Verify Cloudflare</button>
       <button type="button" className="primary" disabled={busy} onClick={() => void provisionHTTPS()}>
@@ -675,7 +692,7 @@ export function SecureGuestAccessSection({
       <button type="button" disabled={busy} onClick={() => void testConnection()}>Test Connection</button>
       {status?.configured && <button type="button" disabled={busy} onClick={() => {
         setBusy(true); setError(''); setNotice('')
-        void post<SecureStatus>('secure/renew')
+        void post<SecureStatus>('secure/renew', {}, 240_000)
           .then(next => { onStatusChange(next); setNotice('Certificate renewed and reloaded safely.') })
           .catch(err => setError(err instanceof Error ? err.message : 'Renewal unavailable; existing certificate retained.'))
           .finally(() => setBusy(false))

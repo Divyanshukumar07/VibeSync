@@ -99,6 +99,7 @@ type Status struct {
 	HasACMEAccount    bool             `json:"hasAcmeAccount,omitempty"`
 	TokenInvalid      bool             `json:"tokenInvalid,omitempty"`
 	SetupProgress     SetupProgress    `json:"setupProgress"`
+	DNSDiagnostics    *DNSDiagnostics  `json:"dnsDiagnostics,omitempty"`
 	HTTPSAddresses    []string         `json:"httpsAddresses"`
 	Interfaces        []InterfaceInfo  `json:"interfaces,omitempty"`
 	Certificate       CertReport       `json:"certificate"`
@@ -156,6 +157,9 @@ type Manager struct {
 	schedCtx             context.Context
 	schedCancel          context.CancelFunc
 	schedWG              sync.WaitGroup
+	lifeCtx              context.Context
+	lifeCancel           context.CancelFunc
+	lastDNSDiag          *DNSDiagnostics
 	lastRenewalAttemptAt int64
 	lastRenewalResult    string
 	lastRenewalError     string
@@ -198,6 +202,7 @@ func Open(opts Options) *Manager {
 	if opts.RenewalBackoffMax <= 0 {
 		opts.RenewalBackoffMax = 24 * time.Hour
 	}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		dir:                  opts.Dir,
 		logger:               opts.Logger,
@@ -213,6 +218,8 @@ func Open(opts Options) *Manager {
 		renewalCheckInterval: opts.RenewalCheckInterval,
 		renewalBackoffBase:   opts.RenewalBackoffBase,
 		renewalBackoffMax:    opts.RenewalBackoffMax,
+		lifeCtx:              lifeCtx,
+		lifeCancel:           lifeCancel,
 		nowFn:                opts.NowFn,
 		cfg:                  defaultConfig(),
 	}
@@ -258,11 +265,32 @@ func (m *Manager) HostAdvert() discovery.HostAdvert {
 	}
 }
 
+// LifecycleContext is canceled only when the Manager closes (app shutdown),
+// allowing long-running ACME provisioning/renewal HTTP requests to finish cleanly
+// even if a browser tab reloads mid-order.
+func (m *Manager) LifecycleContext() context.Context {
+	if m == nil {
+		return context.Background()
+	}
+	m.mu.Lock()
+	ctx := m.lifeCtx
+	m.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func (m *Manager) Close() {
 	m.mu.Lock()
 	cancel := m.schedCancel
 	m.schedCancel = nil
+	lifeCancel := m.lifeCancel
+	m.lifeCancel = nil
 	m.mu.Unlock()
+	if lifeCancel != nil {
+		lifeCancel()
+	}
 	if cancel != nil {
 		cancel()
 		m.schedWG.Wait()
@@ -556,6 +584,7 @@ func (m *Manager) Clear(clearSecrets bool) (Status, error) {
 		m.lastRenewalError = ""
 		m.setupStage = StageIdle
 		m.setupMessage = ""
+		m.lastDNSDiag = nil
 		if err := saveSecretsFile(m.dir, Secrets{}); err != nil {
 			return m.statusLocked(), err
 		}
@@ -667,6 +696,14 @@ func (m *Manager) statusLocked() Status {
 		ACMEStaging:       m.cfg.ACMEStaging,
 		TokenInvalid:      m.tokenInvalid,
 		SetupProgress:     SetupProgress{Busy: m.setupBusy, Stage: m.setupStage, Message: m.setupMessage},
+		DNSDiagnostics: func() *DNSDiagnostics {
+			if m.lastDNSDiag == nil {
+				return nil
+			}
+			cp := *m.lastDNSDiag
+			cp.Checks = append([]DNSResolverCheck(nil), m.lastDNSDiag.Checks...)
+			return &cp
+		}(),
 		OSProtected:       osProtectedStorage,
 		StorageNote:       storageProtectionNote,
 		StoragePath:       m.dir,
