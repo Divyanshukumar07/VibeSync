@@ -59,6 +59,7 @@ body:has(.room) .brand img {
 
 /* Fullscreen target wraps movie, side chat, camera boundary, notifications, and settings. */
 .watch-shell {
+  position: relative;
   width: 100%;
   min-width: 0;
 }
@@ -72,6 +73,7 @@ body:has(.room) .brand img {
 }
 
 .watch-main {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 10px;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
 import type { CameraAck, CameraHandler, Member, PlaybackCommand, View } from './client'
 import {
   cameraErrorMessage,
@@ -10,6 +10,28 @@ import {
   type CameraRole,
   type CameraSignal,
 } from './cameraUtils'
+import {
+  bringCameraTileForward,
+  clampCameraTileRect,
+  createDefaultCameraPreferences,
+  dockCameraTile,
+  ensureCameraTileLayout,
+  floatCameraTile,
+  isCameraTileVisible,
+  MAX_VISIBLE_CAMERA_TILES,
+  moveCameraTile,
+  moveCameraTileBy,
+  resetCameraTileLayout,
+  resizeCameraTile,
+  resizeCameraTileBy,
+  resolveVisibleCameraIds,
+  setCameraParticipantVisible,
+  setCameraViewMode,
+  toggleCameraPinned,
+  toggleCameraSelected,
+  type CameraPreferences,
+  type CameraViewMode,
+} from './mediaSlots'
 import { bufferPendingIce } from './voiceUtils'
 import './camera.css'
 
@@ -21,8 +43,48 @@ type PeerEntry = {
   negotiation?: number
 }
 
+type ContainerBounds = {
+  width: number
+  height: number
+  bottomReserve: number
+}
+
 // Local LAN WebRTC only (zero external STUN/TURN servers, zero recordings).
 const RTC_CONFIG: RTCConfiguration = { iceServers: [] }
+const DEFAULT_BOUNDS: ContainerBounds = { width: 960, height: 540, bottomReserve: 0 }
+
+function isFullscreenActive(): boolean {
+  if (typeof document === 'undefined') return false
+  return Boolean(document.fullscreenElement || document.documentElement.classList.contains('native-fullscreen'))
+}
+
+function measureBounds(container: HTMLElement | null, fullscreen: boolean): ContainerBounds {
+  if (!container) return DEFAULT_BOUNDS
+  const rect = container.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return DEFAULT_BOUNDS
+  const controls = container.querySelector<HTMLElement>('.movie-controls')
+  const noMovieDock = container.querySelector<HTMLElement>('.no-movie-dock')
+  const strip = container.querySelector<HTMLElement>('.camera-strip')
+  let bottomReserve = 0
+  if (fullscreen) {
+    if (controls) {
+      bottomReserve = Math.ceil(Math.max(controls.getBoundingClientRect().height, 88) + 12)
+    } else if (noMovieDock) {
+      bottomReserve = Math.ceil(noMovieDock.getBoundingClientRect().height + 12)
+    }
+  } else {
+    const anchor = controls ?? noMovieDock ?? strip
+    if (anchor) {
+      const anchorTop = anchor.getBoundingClientRect().top
+      bottomReserve = Math.max(0, Math.ceil(rect.bottom - anchorTop + 8))
+    }
+  }
+  return {
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+    bottomReserve: Math.min(Math.max(0, Math.round(rect.height) - 96), bottomReserve),
+  }
+}
 
 export function useCamera(options: {
   view?: View
@@ -50,17 +112,89 @@ export function useCamera(options: {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null)
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
   const [peerStatuses, setPeerStatuses] = useState<Record<string, CameraPeerLinkStatus>>({})
+  // Viewer-local, room-scoped preferences (cleared automatically when Room unmounts).
+  const [prefs, setPrefs] = useState<CameraPreferences>(() => createDefaultCameraPreferences())
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isFullscreenActive())
+  const [bounds, setBounds] = useState<ContainerBounds>(DEFAULT_BOUNDS)
 
   const localStreamRef = useRef<MediaStream | null>(null)
   const sendPeersRef = useRef<Map<string, PeerEntry>>(new Map())
   const recvPeersRef = useRef<Map<string, PeerEntry>>(new Map())
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map())
+  const declinedPeersRef = useRef<Set<string>>(new Set())
+  const requestedRef = useRef<Set<string>>(new Set())
+  const containerRef = useRef<HTMLDivElement | null>(null)
   const nextNegotiation = useRef(0)
   const captureVersion = useRef(0)
   const activation = useRef('')
   const wasConnectedRef = useRef(connected)
   const camOnRef = useRef(false)
   camOnRef.current = camOn
+  const prefsRef = useRef(prefs)
+  prefsRef.current = prefs
+  const boundsRef = useRef(bounds)
+  boundsRef.current = bounds
+  const activeBroadcastersRef = useRef(activeBroadcasters)
+  activeBroadcastersRef.current = activeBroadcasters
+  const selfIdRef = useRef(selfId)
+  selfIdRef.current = selfId
+  const canReceiveRef = useRef(canReceive)
+  canReceiveRef.current = canReceive
+  const connectedRef = useRef(connected)
+  connectedRef.current = connected
+
+  const visibleIds = useMemo(
+    () => resolveVisibleCameraIds(prefs, activeBroadcasters, canReceive, selfId, MAX_VISIBLE_CAMERA_TILES),
+    [prefs, activeBroadcasters, canReceive, selfId],
+  )
+  const visibleIdsKey = visibleIds.join('|')
+
+  const refreshBounds = useCallback(() => {
+    const fs = isFullscreenActive()
+    setIsFullscreen(prev => (prev === fs ? prev : fs))
+    const next = measureBounds(containerRef.current, fs)
+    setBounds(prev => (
+      prev.width === next.width && prev.height === next.height && prev.bottomReserve === next.bottomReserve
+        ? prev
+        : next
+    ))
+  }, [])
+
+  const bindContainer = useCallback((el: HTMLDivElement | null) => {
+    containerRef.current = el
+    if (el) {
+      const fs = isFullscreenActive()
+      setIsFullscreen(fs)
+      setBounds(measureBounds(el, fs))
+    }
+  }, [])
+
+  useEffect(() => {
+    const onResize = () => refreshBounds()
+    const onFsChange = () => {
+      refreshBounds()
+      window.setTimeout(refreshBounds, 80)
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    window.addEventListener('resize', onResize)
+    const mo = new MutationObserver(onFsChange)
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    let ro: ResizeObserver | undefined
+    const target = containerRef.current
+    if (target && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(onResize)
+      ro.observe(target)
+      const controls = target.querySelector('.movie-controls')
+      if (controls) ro.observe(controls)
+    }
+    refreshBounds()
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange)
+      window.removeEventListener('resize', onResize)
+      mo.disconnect()
+      ro?.disconnect()
+    }
+  }, [refreshBounds, view?.movie?.id, isFullscreen])
 
   const updatePeerStatus = useCallback((id: string, status: CameraPeerLinkStatus) => {
     setPeerStatuses(prev => (prev[id] === status ? prev : { ...prev, [id]: status }))
@@ -87,7 +221,7 @@ export function useCamera(options: {
     if (notifyHangup) sendCameraSignal(peerId, 'hangup', 'send')
   }, [sendCameraSignal])
 
-  const closeRecvPeer = useCallback((peerId: string) => {
+  const closeRecvPeer = useCallback((peerId: string, notifyHangup = false) => {
     const entry = recvPeersRef.current.get(peerId)
     if (entry) {
       entry.pc.onicecandidate = null
@@ -104,11 +238,13 @@ export function useCamera(options: {
       delete next[peerId]
       return next
     })
-  }, [detachRemoteVideo])
+    if (notifyHangup) sendCameraSignal(peerId, 'hangup', 'recv')
+  }, [detachRemoteVideo, sendCameraSignal])
 
   const stopLocalCamera = useCallback((notifyServer: boolean, reason = '') => {
     captureVersion.current++
     activation.current = ''
+    declinedPeersRef.current.clear()
     for (const peerId of Array.from(sendPeersRef.current.keys())) {
       closeSendPeer(peerId, notifyServer)
     }
@@ -123,9 +259,10 @@ export function useCamera(options: {
     if (reason) setError(reason)
   }, [closeSendPeer, sendCameraState])
 
-  const closeAllRecv = useCallback(() => {
+  const closeAllRecv = useCallback((notifyHangup = false) => {
+    requestedRef.current.clear()
     for (const peerId of Array.from(recvPeersRef.current.keys())) {
-      closeRecvPeer(peerId)
+      closeRecvPeer(peerId, notifyHangup)
     }
     for (const key of Array.from(pendingIceRef.current.keys())) {
       if (key.startsWith('cam:recv:')) pendingIceRef.current.delete(key)
@@ -172,6 +309,17 @@ export function useCamera(options: {
     }
   }, [closeSendPeer, sendCameraSignal])
 
+  const requestPeersIfNeeded = useCallback((nextPrefs: CameraPreferences) => {
+    if (!connectedRef.current || !canReceiveRef.current) return
+    const wanted = resolveVisibleCameraIds(nextPrefs, activeBroadcastersRef.current, true, selfIdRef.current, MAX_VISIBLE_CAMERA_TILES)
+    for (const peerId of wanted) {
+      if (!recvPeersRef.current.has(peerId)) {
+        requestedRef.current.add(peerId)
+        sendCameraSignal(peerId, 'ready', 'recv')
+      }
+    }
+  }, [sendCameraSignal])
+
   const refreshDevices = useCallback(async () => {
     if (!camSupported || !navigator.mediaDevices.enumerateDevices) return
     try {
@@ -193,7 +341,7 @@ export function useCamera(options: {
       if (camOnRef.current || localStreamRef.current || camBusy) {
         stopLocalCamera(false, 'Connection lost — camera turned off. Click Camera to share again.')
       }
-      closeAllRecv()
+      closeAllRecv(false)
     }
     wasConnectedRef.current = connected
   }, [connected, stopLocalCamera, closeAllRecv, camBusy])
@@ -208,7 +356,7 @@ export function useCamera(options: {
   // Immediately tear down inbound video when host restricts cameraReceive permission.
   useLayoutEffect(() => {
     if (!canReceive) {
-      closeAllRecv()
+      closeAllRecv(true)
     }
   }, [canReceive, closeAllRecv])
 
@@ -217,40 +365,66 @@ export function useCamera(options: {
     stopLocalCamera(false, cameraAck.error || 'Camera request rejected.')
   }, [cameraAck, stopLocalCamera])
 
-  // Maintain directed send peer connections to online admitted members while camera is ON.
+  // Maintain directed send peer connections to online admitted members who haven't unsubscribed.
   useEffect(() => {
     if (!connected || !camOn || !canSend || !localStreamRef.current) {
+      declinedPeersRef.current.clear()
       for (const peerId of Array.from(sendPeersRef.current.keys())) closeSendPeer(peerId, false)
       return
     }
     const eligible = new Set(members.filter(m => m.id !== selfId && m.online).map(m => m.id))
+    for (const peerId of Array.from(declinedPeersRef.current)) {
+      if (!eligible.has(peerId)) declinedPeersRef.current.delete(peerId)
+    }
     for (const peerId of Array.from(sendPeersRef.current.keys())) {
       if (!eligible.has(peerId)) closeSendPeer(peerId, false)
     }
     for (const peerId of eligible) {
-      if (!sendPeersRef.current.has(peerId)) void createSendPeer(peerId)
+      if (!sendPeersRef.current.has(peerId) && !declinedPeersRef.current.has(peerId)) {
+        void createSendPeer(peerId)
+      }
     }
   }, [connected, camOn, canSend, members, selfId, closeSendPeer, createSendPeer])
 
+  // Enforce local viewing mode, selection, per-person hides, host revocation, and safe capacity cap.
   useLayoutEffect(() => {
     if (!connected || !canReceive) return
     const activeSet = new Set(activeBroadcasters)
+    const visibleSet = new Set(visibleIds)
     for (const [peerId, entry] of Array.from(recvPeersRef.current.entries())) {
       if (activeSet.has(peerId)) entry.seenActive = true
-      else if (entry.seenActive) closeRecvPeer(peerId)
+      const hiddenLocally = !isCameraTileVisible(prefs, peerId)
+      const droppedByHostOrCap = entry.seenActive && !visibleSet.has(peerId)
+      if (hiddenLocally || droppedByHostOrCap) {
+        requestedRef.current.delete(peerId)
+        closeRecvPeer(peerId, true)
+      }
     }
-  }, [connected, canReceive, activeBroadcasters, closeRecvPeer])
+    for (const peerId of Array.from(pendingIceRef.current.keys())) {
+      if (!peerId.startsWith('cam:recv:')) continue
+      const rawId = peerId.slice('cam:recv:'.length)
+      if (!isCameraTileVisible(prefs, rawId)) pendingIceRef.current.delete(peerId)
+    }
+    for (const peerId of Array.from(requestedRef.current)) {
+      if (!visibleSet.has(peerId)) requestedRef.current.delete(peerId)
+    }
+  }, [connected, canReceive, activeBroadcasters, visibleIds, prefs, closeRecvPeer])
 
+  // Safety fallback for missed initial offers or reconnections on currently visible streams.
   const watching = connected && canReceive
   useEffect(() => {
-    if (!watching || !activeBroadcasters.length) return
+    if (!watching || !visibleIds.length) return
+    const ids = visibleIdsKey.split('|').filter(Boolean)
     const timer = window.setTimeout(() => {
-      for (const id of activeBroadcasters) {
-        if (id !== selfId && !recvPeersRef.current.has(id)) sendCameraSignal(id, 'ready', 'recv')
+      for (const id of ids) {
+        if (!recvPeersRef.current.has(id)) {
+          requestedRef.current.add(id)
+          sendCameraSignal(id, 'ready', 'recv')
+        }
       }
-    }, 6000)
+    }, 1500)
     return () => window.clearTimeout(timer)
-  }, [watching, selfId, sendCameraSignal]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [watching, visibleIdsKey, sendCameraSignal]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => {
     cameraSignal.current = handleSignal
@@ -260,20 +434,35 @@ export function useCamera(options: {
   function handleSignal({ from, kind, role, data }: CameraSignal, latest: View) {
     if (kind === 'ready') {
       if (latest.self && latest.camera?.canSend && latest.camera.active?.includes(latest.self) && localStreamRef.current) {
+        declinedPeersRef.current.delete(from)
         closeSendPeer(from, false)
         void createSendPeer(from)
       }
       return
     }
     if (kind === 'hangup') {
-      if (role === 'send') closeRecvPeer(from)
-      else if (role === 'recv') closeSendPeer(from, false)
-      else { closeRecvPeer(from); closeSendPeer(from, false) }
+      if (role === 'send') {
+        requestedRef.current.delete(from)
+        closeRecvPeer(from, false)
+      } else if (role === 'recv') {
+        declinedPeersRef.current.add(from)
+        closeSendPeer(from, false)
+      } else {
+        requestedRef.current.delete(from)
+        closeRecvPeer(from, false)
+        closeSendPeer(from, false)
+      }
       return
     }
     if (kind === 'offer') {
       if (!latest.camera?.canReceive || !isValidCameraSdpInit(data) || data.type !== 'offer') return
-      if (recvPeersRef.current.has(from)) closeRecvPeer(from)
+      const allowedByPrefs = isCameraTileVisible(prefsRef.current, from)
+      const overCap = !recvPeersRef.current.has(from) && recvPeersRef.current.size >= MAX_VISIBLE_CAMERA_TILES
+      if (!allowedByPrefs || overCap) {
+        sendCameraSignal(from, 'hangup', 'recv')
+        return
+      }
+      if (recvPeersRef.current.has(from)) closeRecvPeer(from, false)
       const pc = new RTCPeerConnection(RTC_CONFIG)
       const entry: PeerEntry = { pc, status: 'connecting', seenActive: latest.camera.active?.includes(from) }
       recvPeersRef.current.set(from, entry)
@@ -290,6 +479,10 @@ export function useCamera(options: {
       }
       pc.ontrack = event => {
         if (recvPeersRef.current.get(from) !== entry || event.track.kind !== 'video') return
+        if (!isCameraTileVisible(prefsRef.current, from) || !canReceiveRef.current) {
+          closeRecvPeer(from, true)
+          return
+        }
         const stream = new MediaStream([event.track])
         entry.stream = stream
         event.track.onended = () => {
@@ -312,7 +505,7 @@ export function useCamera(options: {
           }
         } catch {
           if (recvPeersRef.current.get(from) !== entry) return
-          closeRecvPeer(from)
+          closeRecvPeer(from, false)
           updatePeerStatus(from, 'failed')
         }
       })()
@@ -336,7 +529,11 @@ export function useCamera(options: {
     if (kind === 'ice') {
       if (!isValidCameraIceInit(data)) return
       const targetRole: CameraRole = role === 'send' ? 'recv' : 'send'
-      if (targetRole === 'recv' ? !latest.camera?.canReceive : !localStreamRef.current) return
+      if (targetRole === 'recv') {
+        if (!latest.camera?.canReceive || !isCameraTileVisible(prefsRef.current, from)) return
+      } else if (!localStreamRef.current) {
+        return
+      }
       const entry = targetRole === 'recv' ? recvPeersRef.current.get(from) : sendPeersRef.current.get(from)
       if (entry && entry.pc.remoteDescription) {
         void entry.pc.addIceCandidate(data).catch(() => {})
@@ -349,7 +546,7 @@ export function useCamera(options: {
   // Cleanup everything on room unmount so camera hardware light turns off immediately.
   useEffect(() => () => {
     stopLocalCamera(true)
-    closeAllRecv()
+    closeAllRecv(true)
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const startCamera = useCallback(async (deviceId?: string) => {
@@ -393,6 +590,7 @@ export function useCamera(options: {
         stopLocalCamera(true, 'Camera disconnected.')
         void refreshDevices()
       }
+      declinedPeersRef.current.clear()
       localStreamRef.current = stream
       setLocalStream(stream)
       setCamOn(true)
@@ -452,6 +650,79 @@ export function useCamera(options: {
     }
   }, [camOn, camSupported, stopLocalCamera, refreshDevices])
 
+  const setViewMode = useCallback((mode: CameraViewMode) => {
+    const next = setCameraViewMode(prefsRef.current, mode)
+    prefsRef.current = next
+    setPrefs(next)
+    requestPeersIfNeeded(next)
+  }, [requestPeersIfNeeded])
+
+  const toggleSelected = useCallback((participantId: string) => {
+    const next = toggleCameraSelected(prefsRef.current, participantId)
+    prefsRef.current = next
+    setPrefs(next)
+    requestPeersIfNeeded(next)
+  }, [requestPeersIfNeeded])
+
+  const setParticipantVisible = useCallback((participantId: string, visible: boolean) => {
+    const next = setCameraParticipantVisible(prefsRef.current, participantId, visible)
+    prefsRef.current = next
+    setPrefs(next)
+    if (visible) requestPeersIfNeeded(next)
+  }, [requestPeersIfNeeded])
+
+  const togglePin = useCallback((participantId: string) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => toggleCameraPinned(prev, participantId, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
+  const floatTile = useCallback((participantId: string) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => floatCameraTile(prev, participantId, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
+  const dockTile = useCallback((participantId: string) => {
+    setPrefs(prev => dockCameraTile(prev, participantId))
+  }, [])
+
+  const bringForward = useCallback((participantId: string) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => bringCameraTileForward(prev, participantId, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
+  const moveTile = useCallback((participantId: string, x: number, y: number) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => moveCameraTile(prev, participantId, x, y, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
+  const moveTileBy = useCallback((participantId: string, dx: number, dy: number) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => moveCameraTileBy(prev, participantId, dx, dy, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
+  const resizeTile = useCallback((participantId: string, width: number, height: number) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => resizeCameraTile(prev, participantId, width, height, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
+  const resizeTileBy = useCallback((participantId: string, dw: number, dh: number) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => resizeCameraTileBy(prev, participantId, dw, dh, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
+  const resetTile = useCallback((participantId: string) => {
+    const b = boundsRef.current
+    const idx = Math.max(0, activeBroadcastersRef.current.indexOf(participantId))
+    setPrefs(prev => resetCameraTileLayout(prev, participantId, idx, b.width, b.height, b.bottomReserve))
+  }, [])
+
   return {
     camSupported,
     camOn,
@@ -460,26 +731,40 @@ export function useCamera(options: {
     canReceive,
     globalEnabled: cameraState?.enabled !== false,
     activeBroadcasters,
+    visibleIds,
     error,
     devices,
     selectedDeviceId,
     localStream,
     remoteStreams,
     peerStatuses,
+    prefs,
+    isFullscreen,
+    bounds,
+    bindContainer,
     toggleCamera,
     switchDevice,
+    setViewMode,
+    toggleSelected,
+    setParticipantVisible,
+    togglePin,
+    floatTile,
+    dockTile,
+    bringForward,
+    moveTile,
+    moveTileBy,
+    resizeTile,
+    resizeTileBy,
+    resetTile,
     members,
     selfId,
     cameraState,
   }
 }
 
-function CameraVideoTile({ stream, label, status, local }: {
-  stream: MediaStream
-  label: string
-  status?: string
-  local?: boolean
-}) {
+type CameraHookState = ReturnType<typeof useCamera>
+
+function CameraVideoElement({ stream }: { stream: MediaStream }) {
   const ref = useRef<HTMLVideoElement | null>(null)
   useEffect(() => {
     const el = ref.current
@@ -488,8 +773,63 @@ function CameraVideoTile({ stream, label, status, local }: {
     void el.play().catch(() => {})
     return () => { if (el.srcObject === stream) el.srcObject = null }
   }, [stream])
-  return <div className={'camera-tile' + (local ? ' local' : '')} data-testid={local ? 'camera-tile-local' : 'camera-tile-remote'}>
-    <video ref={ref} autoPlay muted playsInline />
+  return <video ref={ref} autoPlay muted playsInline />
+}
+
+function CameraModeButtons({ state }: { state: CameraHookState }) {
+  const options: { mode: CameraViewMode; short: string; label: string }[] = [
+    { mode: 'all', short: 'All', label: 'Show All Cameras' },
+    { mode: 'selected', short: 'Selected', label: 'Show Selected Cameras' },
+    { mode: 'hidden', short: 'Hide all', label: 'Hide All Cameras' },
+  ]
+  return <div className="camera-mode-group" role="group" aria-label="Camera view mode">
+    {options.map(opt => (
+      <button
+        key={opt.mode}
+        type="button"
+        className="camera-mode-btn"
+        aria-label={opt.label}
+        aria-pressed={state.prefs.mode === opt.mode}
+        onClick={() => state.setViewMode(opt.mode)}
+      >
+        {opt.short}
+      </button>
+    ))}
+  </div>
+}
+
+function CameraDockedTile({
+  peerId,
+  stream,
+  label,
+  status,
+  local,
+  pinned,
+  onPin,
+  onFloat,
+  onHide,
+}: {
+  peerId?: string
+  stream: MediaStream
+  label: string
+  status?: string
+  local?: boolean
+  pinned?: boolean
+  onPin?: () => void
+  onFloat?: () => void
+  onHide?: () => void
+}) {
+  return <div
+    className={'camera-tile' + (local ? ' local' : '') + (pinned ? ' pinned' : '')}
+    data-testid={local ? 'camera-tile-local' : 'camera-tile-remote'}
+    data-peer-id={peerId}
+  >
+    <CameraVideoElement stream={stream} />
+    {!local && <div className="camera-tile-actions">
+      <button type="button" className="camera-tile-btn" aria-label={`Pin ${label}`} aria-pressed={Boolean(pinned)} title="Pin camera" onClick={onPin}>★</button>
+      <button type="button" className="camera-tile-btn" aria-label={`Float ${label}`} title="Drag and resize" onClick={onFloat}>⤢</button>
+      <button type="button" className="camera-tile-btn" aria-label={`Hide ${label}`} title="Hide camera" onClick={onHide}>×</button>
+    </div>}
     <div className="camera-tile-label">
       <span><bdi>{label}</bdi></span>
       {status && <span className="camera-tile-status">{status}</span>}
@@ -497,27 +837,248 @@ function CameraVideoTile({ stream, label, status, local }: {
   </div>
 }
 
-export function CameraStrip({ state }: { state: ReturnType<typeof useCamera> }) {
+function CameraFloatingTile({
+  peerId,
+  index,
+  stream,
+  label,
+  status,
+  state,
+}: {
+  peerId: string
+  index: number
+  stream: MediaStream
+  label: string
+  status: string
+  state: CameraHookState
+}) {
+  const layout = ensureCameraTileLayout(
+    state.prefs,
+    peerId,
+    index,
+    state.bounds.width,
+    state.bounds.height,
+    state.bounds.bottomReserve,
+  )
+  const rect = clampCameraTileRect(layout, state.bounds.width, state.bounds.height, state.bounds.bottomReserve)
+  const dragRef = useRef<{ pointerId: number; startX: number; startY: number; origX: number; origY: number } | null>(null)
+  const resizeRef = useRef<{ pointerId: number; startX: number; startY: number; origW: number; origH: number } | null>(null)
+
+  const stopBubble = (event: { stopPropagation: () => void }) => {
+    event.stopPropagation()
+  }
+
+  const onDragStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest('button')) return
+    event.stopPropagation()
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    state.bringForward(peerId)
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      origX: rect.x,
+      origY: rect.y,
+    }
+  }
+
+  const onDragMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current
+    if (!d || d.pointerId !== event.pointerId) return
+    event.stopPropagation()
+    state.moveTile(peerId, d.origX + (event.clientX - d.startX), d.origY + (event.clientY - d.startY))
+  }
+
+  const onDragEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.pointerId === event.pointerId) {
+      event.stopPropagation()
+      dragRef.current = null
+    }
+  }
+
+  const onResizeStart = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    event.stopPropagation()
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    state.bringForward(peerId)
+    resizeRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      origW: rect.width,
+      origH: rect.height,
+    }
+  }
+
+  const onResizeMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const r = resizeRef.current
+    if (!r || r.pointerId !== event.pointerId) return
+    event.stopPropagation()
+    state.resizeTile(peerId, r.origW + (event.clientX - r.startX), r.origH + (event.clientY - r.startY))
+  }
+
+  const onResizeEnd = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (resizeRef.current?.pointerId === event.pointerId) {
+      event.stopPropagation()
+      resizeRef.current = null
+    }
+  }
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.shiftKey ? 48 : 16
+    if (event.key === 'ArrowLeft') { event.preventDefault(); event.stopPropagation(); state.moveTileBy(peerId, -step, 0) }
+    else if (event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); state.moveTileBy(peerId, step, 0) }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); event.stopPropagation(); state.moveTileBy(peerId, 0, -step) }
+    else if (event.key === 'ArrowDown') { event.preventDefault(); event.stopPropagation(); state.moveTileBy(peerId, 0, step) }
+    else if (event.key === '+' || event.key === '=') { event.preventDefault(); event.stopPropagation(); state.resizeTileBy(peerId, 24, 14) }
+    else if (event.key === '-' || event.key === '_') { event.preventDefault(); event.stopPropagation(); state.resizeTileBy(peerId, -24, -14) }
+  }
+
+  return <div
+    className={'camera-tile camera-tile-floating' + (layout.pinned ? ' pinned' : '')}
+    data-testid="camera-tile-remote"
+    data-floating="true"
+    data-peer-id={peerId}
+    data-pinned={String(layout.pinned)}
+    role="group"
+    tabIndex={0}
+    aria-label={`${label} camera tile${layout.pinned ? ' (pinned)' : ''}. Arrow keys move, plus and minus resize.`}
+    style={{
+      left: `${rect.x}px`,
+      top: `${rect.y}px`,
+      width: `${rect.width}px`,
+      height: `${rect.height}px`,
+      zIndex: layout.zIndex,
+    }}
+    onKeyDown={onKeyDown}
+    onPointerDown={e => { stopBubble(e); state.bringForward(peerId) }}
+    onPointerUp={stopBubble}
+    onClick={stopBubble}
+    onDoubleClick={stopBubble}
+  >
+    <CameraVideoElement stream={stream} />
+    <div
+      className="camera-tile-drag-bar"
+      data-testid={`camera-drag-${peerId}`}
+      onPointerDown={onDragStart}
+      onPointerMove={onDragMove}
+      onPointerUp={onDragEnd}
+      onPointerCancel={onDragEnd}
+    >
+      <span className="camera-tile-grip-label"><bdi>{layout.pinned ? `★ ${label}` : label}</bdi></span>
+      <div className="camera-tile-actions">
+        <button type="button" className="camera-tile-btn" aria-label={layout.pinned ? `Unpin ${label}` : `Pin ${label}`} aria-pressed={layout.pinned} title={layout.pinned ? 'Unpin camera' : 'Pin camera'} onClick={() => state.togglePin(peerId)}>★</button>
+        <button type="button" className="camera-tile-btn" aria-label={`Bring ${label} forward`} title="Bring forward" onClick={() => state.bringForward(peerId)}>▲</button>
+        {!state.isFullscreen && !layout.pinned && (
+          <button type="button" className="camera-tile-btn" aria-label={`Dock ${label}`} title="Dock back to camera bar" onClick={() => state.dockTile(peerId)}>⤓</button>
+        )}
+        <button type="button" className="camera-tile-btn" aria-label={`Reset ${label} tile`} title="Reset position and size" onClick={() => state.resetTile(peerId)}>↺</button>
+        <button type="button" className="camera-tile-btn" aria-label={`Hide ${label}`} title="Hide camera" onClick={() => state.setParticipantVisible(peerId, false)}>×</button>
+      </div>
+    </div>
+    <div className="camera-tile-label">
+      <span><bdi>{label}</bdi></span>
+      <span className="camera-tile-status">{status}</span>
+    </div>
+    <button
+      type="button"
+      className="camera-resize-handle"
+      data-testid={`camera-resize-${peerId}`}
+      aria-label={`Resize ${label} camera tile`}
+      title="Drag to resize"
+      onPointerDown={onResizeStart}
+      onPointerMove={onResizeMove}
+      onPointerUp={onResizeEnd}
+      onPointerCancel={onResizeEnd}
+      onClick={stopBubble}
+    >
+      ◢
+    </button>
+  </div>
+}
+
+export function CameraFloatingLayer({ state }: { state: CameraHookState }) {
   const memberById = new Map(state.members.map(m => [m.id, m]))
-  const remoteEntries = state.canReceive ? Object.entries(state.remoteStreams) : []
-  const hasAny = Boolean(state.localStream) || remoteEntries.length > 0
+  const floatingEntries = state.visibleIds
+    .filter(id => Boolean(state.remoteStreams[id]) && (state.isFullscreen || Boolean(state.prefs.tiles[id])))
+  if (!floatingEntries.length) return null
+  return <div className="camera-floating-layer" data-testid="camera-floating-layer" aria-label="Floating participant cameras">
+    {floatingEntries.map((peerId, index) => (
+      <CameraFloatingTile
+        key={peerId}
+        peerId={peerId}
+        index={index}
+        stream={state.remoteStreams[peerId]}
+        label={memberById.get(peerId)?.name || 'Participant'}
+        status={state.peerStatuses[peerId] || 'connecting'}
+        state={state}
+      />
+    ))}
+  </div>
+}
+
+export function CameraStrip({ state }: { state: CameraHookState }) {
+  const memberById = new Map(state.members.map(m => [m.id, m]))
+  const activeRemotes = state.activeBroadcasters.filter(id => id !== state.selfId)
+  // Render each remote stream in ONE place only (docked strip OR floating layer — never duplicate decoding).
+  const dockedIds = state.visibleIds.filter(id => Boolean(state.remoteStreams[id]) && !state.isFullscreen && !state.prefs.tiles[id])
+  const hasAnyTile = Boolean(state.localStream) || dockedIds.length > 0
+  const floatingCount = state.visibleIds.filter(id => Boolean(state.remoteStreams[id]) && (state.isFullscreen || Boolean(state.prefs.tiles[id]))).length
+  const hiddenNotice = !state.canReceive
+    ? 'Camera viewing is restricted by the host.'
+    : state.prefs.mode === 'hidden'
+      ? (activeRemotes.length ? 'All remote cameras hidden (local camera, voice, and movie unaffected).' : 'Remote cameras hidden.')
+      : state.prefs.mode === 'selected' && state.visibleIds.length === 0
+        ? (activeRemotes.length ? 'Select participants above to show their cameras.' : 'Show Selected mode active. New cameras stay hidden until selected.')
+        : floatingCount > 0
+          ? `${floatingCount} camera tile${floatingCount === 1 ? '' : 's'} floating over player.`
+          : 'All cameras are off. Start your camera explicitly to share video.'
   return <section className="camera-strip" aria-label="Participant camera area" data-testid="camera-strip">
-    <span className="camera-strip-label">Cameras</span>
-    {hasAny ? <div className="camera-tiles">
-      {state.localStream && <CameraVideoTile stream={state.localStream} label="You" status="live" local />}
-      {remoteEntries.map(([peerId, stream]) => (
-        <CameraVideoTile
+    <div className="camera-strip-head">
+      <span className="camera-strip-label">Cameras</span>
+      <div className="camera-strip-controls">
+        {state.canReceive && <CameraModeButtons state={state} />}
+      </div>
+    </div>
+    {state.canReceive && activeRemotes.length > 0 && <div className="camera-person-chips" aria-label="Active participant cameras">
+      {activeRemotes.map(peerId => {
+        const name = memberById.get(peerId)?.name || 'Participant'
+        const shown = state.visibleIds.includes(peerId)
+        return <button
           key={peerId}
-          stream={stream}
-          label={memberById.get(peerId)?.name || 'Participant'}
+          type="button"
+          className="camera-chip"
+          aria-pressed={shown}
+          aria-label={shown ? `Hide ${name}` : `Show ${name}`}
+          onClick={() => state.prefs.mode === 'selected' ? state.toggleSelected(peerId) : state.setParticipantVisible(peerId, !shown)}
+        >
+          <span>{shown ? '●' : '○'}</span>
+          <bdi>{name}</bdi>
+        </button>
+      })}
+    </div>}
+    {hasAnyTile ? <div className="camera-tiles">
+      {state.localStream && <CameraDockedTile stream={state.localStream} label="You" status="live" local />}
+      {dockedIds.map(peerId => {
+        const name = memberById.get(peerId)?.name || 'Participant'
+        return <CameraDockedTile
+          key={peerId}
+          peerId={peerId}
+          stream={state.remoteStreams[peerId]}
+          label={name}
           status={state.peerStatuses[peerId] || 'connecting'}
+          pinned={Boolean(state.prefs.tiles[peerId]?.pinned)}
+          onPin={() => state.togglePin(peerId)}
+          onFloat={() => state.floatTile(peerId)}
+          onHide={() => state.setParticipantVisible(peerId, false)}
         />
-      ))}
-    </div> : <small>{state.canReceive ? 'All cameras are off. Start your camera explicitly to share video.' : 'Camera viewing is restricted by the host.'}</small>}
+      })}
+    </div> : <small>{hiddenNotice}</small>}
   </section>
 }
 
-export function CameraDockButton({ state, connected }: { state: ReturnType<typeof useCamera>; connected: boolean }) {
+export function CameraDockButton({ state, connected }: { state: CameraHookState; connected: boolean }) {
   const label = !state.camSupported
     ? 'Camera unavailable on HTTP LAN'
     : !state.canSend
@@ -548,14 +1109,14 @@ export function CameraDockButton({ state, connected }: { state: ReturnType<typeo
 }
 
 export function CameraSettingsSection({ state, isHost, disabled, onSendPlayback }: {
-  state: ReturnType<typeof useCamera>
+  state: CameraHookState
   isHost: boolean
   disabled: boolean
   onSendPlayback: (command: PlaybackCommand) => boolean
 }) {
   const others = state.members.filter(m => m.id !== state.selfId)
   return <div className="camera-settings" data-testid="camera-settings">
-    <h4>Camera (C1 foundation)</h4>
+    <h4>Camera</h4>
     {!state.camSupported && <p className="voice-note">Camera capture requires HTTPS on LAN browsers (planned for Stage 3B.2). Movie watching and text chat continue normally.</p>}
     {!state.canReceive && <p className="voice-note" role="status">Camera viewing is restricted by the host.</p>}
     {!state.canSend && <p className="voice-note" role="status">{state.globalEnabled ? 'Camera sharing is disabled for you.' : 'Cameras are disabled by the host.'}</p>}
@@ -565,6 +1126,10 @@ export function CameraSettingsSection({ state, isHost, disabled, onSendPlayback 
         {state.camOn ? 'Stop camera' : 'Start camera'}
       </button>
     </div>
+    {state.canReceive && <div className="camera-settings-row">
+      <span className="voice-note" style={{ margin: 0 }}>View mode</span>
+      <CameraModeButtons state={state} />
+    </div>}
     {state.devices.length > 0 && state.camSupported && <div className="voice-device">
       <label>Camera input
         <select aria-label="Camera input" value={state.selectedDeviceId} onChange={e => void state.switchDevice(e.target.value)}>
@@ -578,13 +1143,40 @@ export function CameraSettingsSection({ state, isHost, disabled, onSendPlayback 
       <input type="checkbox" checked={state.globalEnabled} disabled={disabled}
         onChange={e => onSendPlayback({ action: 'camera-all', allowed: e.target.checked })} />
     </label>}
-    {isHost && others.length > 0 && <ul className="voice-peers">{others.map((member: Member) => (
-      <li className="voice-peer" key={member.id}>
+    {others.length > 0 && <ul className="voice-peers">{others.map((member: Member) => {
+      const active = state.activeBroadcasters.includes(member.id)
+      const shown = state.visibleIds.includes(member.id)
+      const pinned = Boolean(state.prefs.tiles[member.id]?.pinned)
+      return <li className="voice-peer" key={member.id}>
         <div className="voice-peer-top">
           <span className="voice-peer-name"><bdi>{member.name}</bdi></span>
-          <span className="voice-peer-status">{state.activeBroadcasters.includes(member.id) ? 'sharing' : 'off'}</span>
+          <span className="voice-peer-status">{active ? (shown ? 'visible' : 'hidden') : 'off'}</span>
         </div>
-        {!member.host && <div className="chat-member-controls">
+        {state.canReceive && <div className="camera-settings-actions">
+          <button
+            type="button"
+            aria-pressed={shown}
+            aria-label={shown ? `Hide ${member.name} camera` : `Show ${member.name} camera`}
+            onClick={() => state.prefs.mode === 'selected' ? state.toggleSelected(member.id) : state.setParticipantVisible(member.id, !shown)}
+          >
+            {shown ? 'Hide' : 'Show'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={pinned}
+            aria-label={pinned ? `Unpin ${member.name} camera` : `Pin ${member.name} camera`}
+            onClick={() => state.togglePin(member.id)}
+          >
+            {pinned ? 'Unpin' : 'Pin'}
+          </button>
+          {state.prefs.tiles[member.id] && <>
+            <button type="button" onClick={() => state.bringForward(member.id)}>Front</button>
+            <button type="button" onClick={() => state.resizeTileBy(member.id, -24, -14)}>Smaller</button>
+            <button type="button" onClick={() => state.resizeTileBy(member.id, 24, 14)}>Larger</button>
+            <button type="button" onClick={() => state.resetTile(member.id)}>Reset</button>
+          </>}
+        </div>}
+        {isHost && !member.host && <div className="chat-member-controls">
           <label className="member-control">Camera send
             <select aria-label={`Camera send for ${member.name} (${member.id.slice(0, 6)})`} disabled={disabled}
               value={state.cameraState?.overrides?.[member.id] === undefined ? 'inherit' : state.cameraState.overrides[member.id] ? 'allow' : 'deny'}
@@ -601,7 +1193,7 @@ export function CameraSettingsSection({ state, isHost, disabled, onSendPlayback 
           </label>
         </div>}
       </li>
-    ))}</ul>}
-    <p className="voice-note">Camera streams are direct LAN WebRTC video-only (audio: false, no duplicate voice audio, no recordings). Hide All / Selected / All and drag-resize tiles arrive in Stage 3C.2.</p>
+    })}</ul>}
+    <p className="voice-note">Camera streams are direct LAN WebRTC video-only (audio: false, no recordings, remote video muted so voice is never duplicated). Honest clients enforce revocation and Hide All unsubscribes immediately; strict cryptographic revocation against modified peers requires a trusted media relay/SFU.</p>
   </div>
 }

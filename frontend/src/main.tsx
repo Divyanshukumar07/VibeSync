@@ -12,7 +12,7 @@ import { ChatPanel, ChatTrigger, useChat } from './Chat'
 import { RoomSettingsPanel } from './RoomSettings'
 import { loadIndicatorPrefs, saveIndicatorPrefs, type IndicatorPrefs } from './indicator'
 import { useVoice, VoiceAudioElements, VoiceDockButtons, VoiceSettingsSection } from './Voice'
-import { CameraDockButton, CameraSettingsSection, CameraStrip, useCamera } from './Camera'
+import { CameraDockButton, CameraFloatingLayer, CameraSettingsSection, CameraStrip, useCamera } from './Camera'
 import { UpdateBanner, UpdateSettingsSection, useDesktopUpdates } from './UpdateStatus'
 
 function Approval({ checked, change, disabled }: {
@@ -399,7 +399,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
     <div className="watch-shell">
       {voiceState.autoplayBlocked && <div className="voice-banner" role="status"><span>Voice playback paused</span><button type="button" className="primary" onClick={voiceState.enableAutoplayAudio}>Enable Audio</button></div>}
       <div className={'watch-grid' + (chatState.open ? ' chat-open' : '')}>
-        <div className="watch-main">
+        <div className="watch-main" ref={cameraState.bindContainer}>
           {movieReady ? <MoviePlayer
             key={view.movie!.id}
             movie={view.movie!}
@@ -433,6 +433,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
             </div>
           </>}
           {cameraStrip}
+          <CameraFloatingLayer state={cameraState} />
         </div>
         <aside className="watch-side" aria-label="Room chat column">
           <ChatPanel state={chatState} connected={connected} />

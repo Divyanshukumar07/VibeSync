@@ -68,8 +68,9 @@ async function main() {
       const chatBox = await chatPanel(host).boundingBox()
       const camBox = await host.locator('.camera-strip').boundingBox()
       assert(chatBox.x >= mainBox.x + mainBox.width - 1, `chat overlaps main: main=${JSON.stringify(mainBox)} chat=${JSON.stringify(chatBox)}`)
-      assert(camBox.y >= mainBox.y + 100 && camBox.height <= 90, `unexpected camera strip: ${JSON.stringify(camBox)}`)
-      assert.equal(await host.locator('.camera-strip button, .camera-strip input').count(), 0, 'fake controls inside camera strip')
+      assert(camBox.y >= mainBox.y + 100 && camBox.height <= 96, `unexpected camera strip: ${JSON.stringify(camBox)}`)
+      const camBtns = await host.locator('.camera-strip button').allInnerTexts()
+      assert.deepEqual(camBtns, ['All', 'Selected', 'Hide all'], `unexpected camera strip buttons: ${JSON.stringify(camBtns)}`)
       await host.screenshot({ path: path.join(shotDir, '3a2_desktop_windowed.png') })
       return `mainW=${Math.round(mainBox.width)}, chatX=${Math.round(chatBox.x)}, camH=${Math.round(camBox.height)}`
     })

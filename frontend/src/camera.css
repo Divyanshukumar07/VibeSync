@@ -1,9 +1,89 @@
-/* Camera C1 styling (Stage 3C foundation) */
+/* Camera C1 + C2 styling (Stage 3C visibility, favorites, drag & resize) */
 
 .dock-icon.camera-active {
   border-color: var(--lime);
   color: var(--lime);
   background: #233320;
+}
+
+.camera-strip {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.camera-strip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.camera-strip-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.camera-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: #0c1211;
+  border: 1px solid #263330;
+}
+
+.camera-mode-btn {
+  padding: 4px 8px;
+  min-height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #aebcb5;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.camera-mode-btn:hover:enabled {
+  color: #eaf4ef;
+  background: #1b2524;
+}
+
+.camera-mode-btn[aria-pressed=true] {
+  background: #253622;
+  color: var(--lime);
+}
+
+.camera-person-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.camera-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  min-height: 26px;
+  border-radius: 999px;
+  border: 1px solid #2b3834;
+  background: #141c1b;
+  color: #b7c4be;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.camera-chip[aria-pressed=true] {
+  border-color: rgba(155, 237, 88, 0.55);
+  color: var(--lime);
+  background: #1d2b1a;
 }
 
 .camera-tiles {
@@ -15,7 +95,7 @@
 
 .camera-tile {
   position: relative;
-  width: 144px;
+  width: 164px;
   aspect-ratio: 16 / 9;
   border-radius: 8px;
   overflow: hidden;
@@ -24,11 +104,22 @@
   flex: none;
 }
 
+.camera-tile.pinned {
+  border-color: rgba(155, 237, 88, 0.72);
+  box-shadow: 0 0 0 1px rgba(155, 237, 88, 0.25), 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.camera-tile:focus-visible {
+  outline: 2px solid var(--lime);
+  outline-offset: 2px;
+}
+
 .camera-tile video {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+  pointer-events: none;
 }
 
 .camera-tile.local video {
@@ -46,10 +137,11 @@
   gap: 4px;
   padding: 2px 5px;
   border-radius: 5px;
-  background: rgba(8, 12, 11, 0.78);
+  background: rgba(8, 12, 11, 0.8);
   color: #e6ece7;
   font-size: 10px;
   line-height: 1.2;
+  pointer-events: none;
 }
 
 .camera-tile-label span:first-child {
@@ -61,6 +153,136 @@
 .camera-tile-status {
   color: #9aa8a0;
   flex: none;
+}
+
+.camera-tile-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  z-index: 2;
+}
+
+.camera-tile-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 5px;
+  background: rgba(8, 12, 11, 0.78);
+  color: #e6ece7;
+  font-size: 11px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.camera-tile-btn:hover:enabled,
+.camera-tile-btn:focus-visible {
+  background: rgba(34, 48, 32, 0.94);
+  border-color: var(--lime);
+  color: var(--lime);
+}
+
+.camera-tile-btn[aria-pressed=true] {
+  border-color: var(--lime);
+  color: var(--lime);
+  background: rgba(34, 48, 32, 0.92);
+}
+
+/* Floating draggable & resizable camera layer mounted inside .watch-main (both windowed & fullscreen). */
+.camera-floating-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.camera-tile.camera-tile-floating {
+  position: absolute;
+  aspect-ratio: auto;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
+  border-color: rgba(155, 237, 88, 0.35);
+}
+
+.camera-tile.camera-tile-floating.pinned {
+  border-color: rgba(155, 237, 88, 0.8);
+}
+
+.camera-tile-drag-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 3px 4px;
+  background: linear-gradient(rgba(8, 12, 11, 0.82), rgba(8, 12, 11, 0));
+  cursor: grab;
+  touch-action: none;
+  z-index: 2;
+}
+
+.camera-tile-drag-bar:active {
+  cursor: grabbing;
+}
+
+.camera-tile-grip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(8, 12, 11, 0.68);
+  color: #e6ece7;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.camera-tile-floating .camera-tile-actions {
+  position: static;
+  flex-wrap: nowrap;
+}
+
+.camera-tile-floating .camera-tile-label {
+  right: 26px;
+}
+
+.camera-resize-handle {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(8, 12, 11, 0.72);
+  color: #c8d7cf;
+  cursor: nwse-resize;
+  touch-action: none;
+  display: grid;
+  place-items: center;
+  z-index: 3;
+}
+
+.camera-resize-handle:hover,
+.camera-resize-handle:focus-visible {
+  background: rgba(34, 48, 32, 0.92);
+  color: var(--lime);
 }
 
 .camera-settings {
@@ -76,4 +298,44 @@
   margin: 0;
   font-size: 13px;
   color: #e6ece7;
+}
+
+.camera-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.camera-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.camera-settings-actions button {
+  padding: 4px 7px;
+  min-height: 26px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.camera-settings-actions button[aria-pressed=true] {
+  border-color: var(--lime);
+  color: var(--lime);
+  background: #233320;
+}
+
+@media (max-width: 650px) {
+  .camera-strip {
+    align-items: stretch;
+  }
+  .camera-tile {
+    width: 140px;
+  }
+  .camera-tile-btn {
+    width: 24px;
+    height: 24px;
+  }
 }
