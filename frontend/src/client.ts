@@ -82,10 +82,11 @@ export type View = {
   camera?: CameraState
   mediaPermissions?: MediaPermissions
   movie?: { id: string; name: string; size: number; type: string; tracks?: string[]; compat?: MovieCompat; subtitles?: SubtitleTrack[] }
-  status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected'
+  status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected' | 'kicked'
   self?: string
   code?: string
   approval?: boolean
+  locked?: boolean
   members?: Member[]
   waiting?: Member[]
 }

@@ -28,10 +28,12 @@ import { MovieActions, type MovieActionsProps } from './MovieActions'
 import { SubtitleMenu } from './SubtitleMenu'
 import './movie.css'
 
-export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, indicatorPrefs, onIndicatorPrefsChange, cameraOverlay, dockMediaSlot, management, mediaPermissions = DEFAULT_MEDIA_PERMISSIONS }: {
+export function MoviePlayer({ movie, session, playback, allowed: permitted, atomicToggle, clockOffset, send, seekAck, dockLaunchers, overlays, quietIndicators, indicatorPrefs, onIndicatorPrefsChange, cameraOverlay, dockMediaSlot, management, mediaPermissions = DEFAULT_MEDIA_PERMISSIONS, outputDeviceId = '', onOutputFallback }: {
   atomicToggle?: boolean
   management?: MovieActionsProps
   mediaPermissions?: MediaPermissions
+  outputDeviceId?: string
+  onOutputFallback?: (failedDeviceId: string) => void
   movie: NonNullable<View['movie']>; session: Session; playback: Playback; allowed: boolean;
   clockOffset: number; send: (command: PlaybackCommand) => boolean
   seekAck?: SeekAck
@@ -44,6 +46,17 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
   dockMediaSlot?: ReactNode
 }) {
   const video = useRef<HTMLVideoElement>(null)
+  useEffect(() => {
+    const el = video.current as (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> }) | null
+    if (!el || typeof el.setSinkId !== 'function') return
+    let cancelled = false
+    void el.setSinkId(outputDeviceId || '').catch(() => {
+      if (cancelled || !outputDeviceId) return
+      void el.setSinkId?.('').catch(() => {})
+      onOutputFallback?.(outputDeviceId)
+    })
+    return () => { cancelled = true }
+  }, [outputDeviceId, onOutputFallback])
   const screenRef = useRef<HTMLDivElement>(null)
   const surfaceRef = useRef<HTMLDivElement>(null)
   const dotRef = useRef<HTMLDivElement>(null)

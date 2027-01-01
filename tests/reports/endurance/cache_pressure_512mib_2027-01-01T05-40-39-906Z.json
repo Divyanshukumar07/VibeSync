@@ -1,0 +1,157 @@
+{
+  "startedAt": "2027-01-01T05:40:39.906Z",
+  "endedAt": "2027-01-01T05:42:09.600Z",
+  "cacheLimitMiB": 512,
+  "peakCacheBytes": 261222400,
+  "peakCacheMiB": 249.12,
+  "maxTurnovers": 22,
+  "maxFFCount": 1,
+  "maxFFWsMB": 32.4,
+  "maxHostWsMB": 86.3,
+  "leftoverCacheBytes": 0,
+  "strayProcs": 0,
+  "mediaFailures": 0,
+  "errors": [],
+  "samples": [
+    {
+      "phase": "hb_play_1",
+      "at": "2027-01-01T05:41:02.324Z",
+      "usedMiB": 69.31,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.1,
+      "hostWsMB": 84.3
+    },
+    {
+      "phase": "hb_play_2",
+      "at": "2027-01-01T05:41:08.001Z",
+      "usedMiB": 89.92,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 32.4,
+      "hostWsMB": 84.6
+    },
+    {
+      "phase": "hb_play_3",
+      "at": "2027-01-01T05:41:12.635Z",
+      "usedMiB": 112.39,
+      "turnovers": 3,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.2,
+      "hostWsMB": 84.6
+    },
+    {
+      "phase": "hb_play_4",
+      "at": "2027-01-01T05:41:17.238Z",
+      "usedMiB": 132.99,
+      "turnovers": 5,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31,
+      "hostWsMB": 84.8
+    },
+    {
+      "phase": "hb_play_5",
+      "at": "2027-01-01T05:41:21.828Z",
+      "usedMiB": 149.86,
+      "turnovers": 7,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.5,
+      "hostWsMB": 84.9
+    },
+    {
+      "phase": "hb_play_6",
+      "at": "2027-01-01T05:41:26.396Z",
+      "usedMiB": 159.22,
+      "turnovers": 10,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.7,
+      "hostWsMB": 85
+    },
+    {
+      "phase": "hb_seek_62s",
+      "at": "2027-01-01T05:41:31.524Z",
+      "usedMiB": 168.58,
+      "turnovers": 22,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.5,
+      "hostWsMB": 84.7
+    },
+    {
+      "phase": "hb_seek_18s",
+      "at": "2027-01-01T05:41:36.634Z",
+      "usedMiB": 206.04,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 30.6,
+      "hostWsMB": 85.1
+    },
+    {
+      "phase": "hb_seek_74s",
+      "at": "2027-01-01T05:41:41.731Z",
+      "usedMiB": 228.52,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.1,
+      "hostWsMB": 85.1
+    },
+    {
+      "phase": "hb_seek_8s",
+      "at": "2027-01-01T05:41:46.860Z",
+      "usedMiB": 249.12,
+      "turnovers": 2,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.2,
+      "hostWsMB": 85.3
+    },
+    {
+      "phase": "hb_seek_50s",
+      "at": "2027-01-01T05:41:51.996Z",
+      "usedMiB": 123.62,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 30.6,
+      "hostWsMB": 85.3
+    },
+    {
+      "phase": "hb_after_g1_reconnect",
+      "at": "2027-01-01T05:41:56.491Z",
+      "usedMiB": 146.09,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 30.8,
+      "hostWsMB": 85.1
+    },
+    {
+      "phase": "multi_loaded",
+      "at": "2027-01-01T05:42:02.720Z",
+      "usedMiB": 4.26,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 28.3,
+      "hostWsMB": 86.2
+    },
+    {
+      "phase": "multi_subtitle_selected",
+      "at": "2027-01-01T05:42:07.467Z",
+      "usedMiB": 6.07,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 28.7,
+      "hostWsMB": 86.3
+    }
+  ]
+}

@@ -24,6 +24,7 @@ var (
 	ErrName    = errors.New("Use a name of 1–32 characters without control characters.")
 	ErrBusy    = errors.New("A room is already running on this host.")
 	ErrCode    = errors.New("Room not found. Check the code and host address.")
+	ErrLocked  = errors.New("This room is locked by the host. New joins are currently disabled.")
 	ErrDenied  = errors.New("Session unavailable.")
 	ErrRequest = errors.New("This request is no longer waiting.")
 	ErrAction  = errors.New("Invalid host action.")
@@ -52,6 +53,7 @@ type View struct {
 	// Host-only fields.
 	Code     string   `json:"code,omitempty"`
 	Approval bool     `json:"approval,omitempty"`
+	Locked   bool     `json:"locked,omitempty"`
 	Waiting  []Member `json:"waiting,omitempty"`
 }
 
@@ -60,6 +62,7 @@ type Command struct {
 	Action   string           `json:"action"`
 	ID       string           `json:"id"`
 	Approval *bool            `json:"approval"`
+	Locked   *bool            `json:"locked,omitempty"`
 	Mode     MediaPermissions `json:"mode,omitempty"`
 }
 
@@ -108,6 +111,7 @@ type Store struct {
 	mu              sync.Mutex
 	code            string
 	approval        bool
+	locked          bool
 	people          []*participant
 	changed         chan struct{}
 }
@@ -188,6 +192,9 @@ func (s *Store) Join(code, name string) (string, error) {
 	defer s.mu.Unlock()
 	if s.code == "" || strings.ToUpper(strings.TrimSpace(code)) != s.code {
 		return "", ErrCode
+	}
+	if s.locked {
+		return "", ErrLocked
 	}
 	p, err := newPerson(name, false)
 	if err != nil {
@@ -307,7 +314,7 @@ func (s *Store) Admin(token string, c Command) error {
 			}
 			p.status = "ended"
 		}
-		s.code, s.people, s.approval = "", nil, false
+		s.code, s.people, s.approval, s.locked = "", nil, false, false
 		s.notify()
 		// Close FFmpeg & caches outside s.mu so departing guests receive room-ended immediately.
 		s.mu.Unlock()
@@ -329,6 +336,23 @@ func (s *Store) Admin(token string, c Command) error {
 		// A policy change applies to future joins only.
 		s.approval = *c.Approval
 		s.event(logs.PermissionChanged, "Join approval", "host")
+	case "lock":
+		if c.Locked == nil {
+			return ErrAction
+		}
+		// Locking blocks new joins while keeping existing admitted members and active movie intact.
+		s.locked = *c.Locked
+		s.event(logs.PermissionChanged, "Room lock", "host")
+	case "kick":
+		for _, p := range s.people {
+			if p.ID == c.ID && !p.Host && p.status == "admitted" {
+				p.micActive = false
+				p.camActive = false
+				s.remove(p, "kicked")
+				return nil
+			}
+		}
+		return ErrRequest
 	case "media-mode":
 		return s.setMediaModeLocked(c.Mode)
 	case "default-audio":
@@ -381,7 +405,7 @@ func (s *Store) CloseForShutdown() {
 		}
 		p.status = "ended"
 	}
-	s.code, s.people, s.approval = "", nil, false
+	s.code, s.people, s.approval, s.locked = "", nil, false, false
 	s.notify()
 	s.mu.Unlock()
 	if old != nil {
@@ -568,7 +592,7 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 		v.Movie = &m
 	}
 	if p.Host {
-		v.Code, v.Approval = s.code, s.approval
+		v.Code, v.Approval, v.Locked = s.code, s.approval, s.locked
 	}
 	for _, other := range s.people {
 		if other.status == "admitted" {

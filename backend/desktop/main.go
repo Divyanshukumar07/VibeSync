@@ -97,7 +97,9 @@ func main() {
 	updaterSvc.StartAsync()
 	desktop := newDesktop()
 	desktop.updater = updaterSvc
+	desktop.localPort = actual
 	secureMgr := secure.Open(secure.Options{Logger: logger, ConflictProbeFn: discovery.FindHostnameConflicts})
+	desktop.secureAddrs = secureMgr.SecureAddresses
 	web, _ := fs.Sub(assets, "web")
 	handler := server.NewSecure(rooms, desktop.web(http.FileServer(http.FS(web))), server.Addresses(actual), secureMgr, desktop)
 	secureMgr.SetHandler(handler)
@@ -213,6 +215,13 @@ func main() {
 		if err := app.Browser.OpenFile(loc); err != nil {
 			logger.Record(logs.ServiceError)
 			return fmt.Errorf("Could not open the cache folder.")
+		}
+		return nil
+	}
+	desktop.openBrowser = func(targetURL string) error {
+		if err := app.Browser.OpenURL(targetURL); err != nil {
+			logger.Record(logs.ServiceError)
+			return fmt.Errorf("Could not open the browser.")
 		}
 		return nil
 	}

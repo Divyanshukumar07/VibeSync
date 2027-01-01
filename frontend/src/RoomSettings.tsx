@@ -36,6 +36,7 @@ function GuestInvite({ addresses, secureAddresses, mode, code }: {
   }, [primary.join('|'), selected]) // eslint-disable-line react-hooks/exhaustive-deps
   const [copied, setCopied] = useState(false)
   const [copiedFallback, setCopiedFallback] = useState(false)
+  const [openError, setOpenError] = useState('')
   const link = selected || primary[0] || ''
   const isHttps = link.startsWith('https://')
   return <div className="settings-invite">
@@ -46,13 +47,21 @@ function GuestInvite({ addresses, secureAddresses, mode, code }: {
         </select>
       </label>}
       <label>Guest link{isHttps ? ' (Secure HTTPS)' : ''}<input readOnly value={link} onFocus={e => e.target.select()} /></label>
-      <button type="button" onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(link)
-          setCopied(true)
-          window.setTimeout(() => setCopied(false), 2000)
-        } catch { window.prompt('Copy the guest link', link) }
-      }}>{copied ? 'Copied!' : 'Copy guest link'}</button>
+      <div className="actions" style={{ flexWrap: 'wrap' }}>
+        <button type="button" onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(link)
+            setCopied(true)
+            window.setTimeout(() => setCopied(false), 2000)
+          } catch { window.prompt('Copy the guest link', link) }
+        }}>{copied ? 'Copied!' : 'Copy guest link'}</button>
+        {desktop && <button type="button" onClick={() => {
+          setOpenError('')
+          void post('desktop/open-browser', { url: link }).catch(err => setOpenError(err instanceof Error ? err.message : 'Could not open browser.'))
+        }}>Open in Browser</button>}
+      </div>
+      {openError && <small className="error" role="alert">{openError}</small>}
+      {desktop && <small className="settings-note">Opens the guest room URL in your default browser without exposing host/admin tokens.</small>}
       {!isHttps && <small className="settings-note">Browser mic and camera are unavailable over plain HTTP LAN; watch and text chat work offline.</small>}
       {fallback.length > 0 && <div className="invite-fallback">
         <label>HTTP LAN fallback (watch &amp; chat)<input readOnly value={fallback[0]} onFocus={e => e.target.select()} /></label>
@@ -174,6 +183,11 @@ export function RoomSettingsPanel({
           <input type="checkbox" role="switch" checked={!!view.approval} disabled={disabled}
             onChange={event => onAdmin({ action: 'policy', approval: event.target.checked })} />
         </label>
+        <label className="approval">
+          <span>Lock room<small data-testid="room-lock-status">{view.locked ? 'Locked — new joins disabled (current members stay connected).' : 'Unlocked — new guests can join.'}</small></span>
+          <input type="checkbox" role="switch" aria-label="Lock room" checked={!!view.locked} disabled={disabled}
+            onChange={event => onAdmin({ action: 'lock', locked: event.target.checked })} />
+        </label>
         <div className="settings-pending">
           <h4 aria-live="polite">Join requests <span>{waiting.length}</span></h4>
           {waiting.length === 0 ? <p>No one is waiting.</p> :
@@ -262,6 +276,13 @@ export function RoomSettingsPanel({
                 <option value="allow">Allow</option><option value="restrict">Restrict</option>
               </select>
             </label>
+            <button type="button" className="leave compact-btn" disabled={disabled}
+              aria-label={`Remove ${member.name} (${member.id.slice(0, 6)})`}
+              onClick={() => {
+                if (window.confirm(`Remove ${member.name} from this room?`)) {
+                  onAdmin({ action: 'kick', id: member.id })
+                }
+              }}>Remove</button>
           </div>} />)}</ul>
       </section>
 

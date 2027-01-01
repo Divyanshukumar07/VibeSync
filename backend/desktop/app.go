@@ -39,6 +39,9 @@ type Desktop struct {
 	openMovie         func(string) error
 	openLogs          func(string) error
 	openCache         func(string) error
+	openBrowser       func(string) error
+	secureAddrs       func() []string
+	localPort         int
 	updater           *updater.Service
 	slots             chan struct{}
 }
@@ -209,6 +212,64 @@ func (d *Desktop) allowed(r *http.Request) bool {
 	return loopback(r) && err == nil && room.EqualSecret(c.Value, d.secret) &&
 		len(r.Header.Values("Origin")) == 1 && r.Header.Get("Origin") == "http://"+r.Host &&
 		sameOriginRead(r)
+}
+
+func (d *Desktop) validateBrowserURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 512 {
+		return "", errors.New("Invalid room URL.")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("Only clean local VibeSync room URLs without query secrets can be opened.")
+	}
+	if u.Fragment != "" {
+		if !strings.HasPrefix(u.Fragment, "join=") {
+			return "", errors.New("Invalid invite link fragment.")
+		}
+		code := strings.TrimPrefix(u.Fragment, "join=")
+		if len(code) != 8 || strings.Trim(code, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789") != "" {
+			return "", errors.New("Invalid room code in invite link.")
+		}
+	}
+	origin := u.Scheme + "://" + u.Host
+	switch u.Scheme {
+	case "https":
+		if d.secureAddrs != nil {
+			for _, allowed := range d.secureAddrs() {
+				if strings.EqualFold(origin, allowed) {
+					return u.String(), nil
+				}
+			}
+		}
+		return "", errors.New("HTTPS URL does not match the verified Secure Guest Access origin.")
+	case "http":
+		host, portStr, herr := net.SplitHostPort(u.Host)
+		if herr != nil {
+			return "", errors.New("Invalid local address.")
+		}
+		port, perr := strconv.Atoi(portStr)
+		if perr != nil || port < 1 || port > 65535 {
+			return "", errors.New("Invalid local port.")
+		}
+		if port == d.localPort {
+			if host == "localhost" || host == "127.0.0.1" {
+				return u.String(), nil
+			}
+			if ip, ierr := netip.ParseAddr(host); ierr == nil && ip.Is4() && (ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+				return u.String(), nil
+			}
+		}
+		d.mu.Lock()
+		target := d.target
+		d.mu.Unlock()
+		if target != "" && u.Host == target {
+			return u.String(), nil
+		}
+		return "", errors.New("URL does not match this VibeSync room address.")
+	default:
+		return "", errors.New("Unsupported URL scheme.")
+	}
 }
 
 func (d *Desktop) VerifiedDesktop(r *http.Request) bool { return d.allowed(r) }
@@ -528,6 +589,32 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
+	if route == "open-browser" && r.Method == "POST" {
+		if d.openBrowser == nil {
+			problem(w, http.StatusNotImplemented, "Browser handoff is unavailable.")
+			return
+		}
+		var body struct {
+			URL string `json:"url"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF {
+			problem(w, http.StatusBadRequest, "Invalid request.")
+			return
+		}
+		targetURL, err := d.validateBrowserURL(body.URL)
+		if err != nil {
+			problem(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := d.openBrowser(targetURL); err != nil {
+			problem(w, http.StatusInternalServerError, "Could not open the browser.")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"opened": targetURL})
+		return
+	}
 	if route == "open" && r.Method == "POST" {
 		c, e := r.Cookie("vs_owner")
 		if e != nil || d.openMovie == nil {
@@ -828,7 +915,7 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 		if kind != websocket.TextMessage || json.Unmarshal(data, &status) != nil {
 			return
 		}
-		terminal := status.Status == "expired" || status.Status == "ended" || status.Status == "rejected"
+		terminal := status.Status == "expired" || status.Status == "ended" || status.Status == "rejected" || status.Status == "kicked"
 		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if c.WriteMessage(kind, data) != nil {
 			return

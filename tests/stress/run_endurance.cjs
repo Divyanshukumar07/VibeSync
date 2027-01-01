@@ -36,6 +36,22 @@ function parseArgs(argv) {
   return out
 }
 
+function probeDurationSec(moviePath, ffmpegDir) {
+  const candidates = [
+    path.join(ffmpegDir, 'ffprobe.exe'),
+    path.join(ffmpegDir, 'bin', 'ffprobe.exe'),
+    path.join(ffmpegDir, 'ffprobe'),
+    'ffprobe',
+  ]
+  const fp = candidates.find(p => p === 'ffprobe' || fs.existsSync(p)) || 'ffprobe'
+  const out = execFileSync(fp, [
+    '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', moviePath,
+  ], { encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim()
+  const sec = Number(out)
+  assert(Number.isFinite(sec) && sec > 0, `Could not determine real movie duration via ffprobe: ${out}`)
+  return Number(sec.toFixed(2))
+}
+
 function selectFile(pid, file) {
   execFileSync('powershell.exe', ['-NoProfile', '-Command', `
     $ErrorActionPreference='Stop'
@@ -97,11 +113,16 @@ async function installTelemetry(page) {
   await page.evaluate(() => {
     const v = document.querySelector('video')
     if (!v || window.__endTel?.el === v) return
-    const m = window.__endTel = { el: v, frames: 0, stalls: 0, stallMs: 0, stallStart: 0 }
+    const m = window.__endTel = { el: v, frames: 0, stalls: 0, stallMs: 0, stallStart: 0, endedCount: 0, mediaErrors: 0, subErrors: 0 }
     const tick = () => { m.frames++; if (v.isConnected) v.requestVideoFrameCallback?.(tick) }
     v.requestVideoFrameCallback?.(tick)
     v.addEventListener('waiting', () => { m.stalls++; if (!m.stallStart) m.stallStart = performance.now() })
     v.addEventListener('playing', () => { if (m.stallStart) { m.stallMs += performance.now() - m.stallStart; m.stallStart = 0 } })
+    v.addEventListener('ended', () => { m.endedCount++ })
+    v.addEventListener('error', () => { m.mediaErrors++ })
+    for (const tr of Array.from(v.textTracks || [])) {
+      tr.addEventListener?.('error', () => { m.subErrors++ })
+    }
   })
 }
 
@@ -131,6 +152,10 @@ async function readPageTelemetry(page) {
       clk: document.querySelector('.dock-time')?.textContent?.trim() || '',
       duration: v && Number.isFinite(v.duration) ? Number(v.duration.toFixed(2)) : 0,
       paused: v ? v.paused : true,
+      ended: v ? v.ended : false,
+      endedCount: m?.endedCount || 0,
+      mediaErrors: m?.mediaErrors || 0,
+      subErrors: m?.subErrors || 0,
       frames: m?.frames || 0,
       stalls: m?.stalls || 0,
       stallMs: Math.round((m?.stallMs || 0) + liveStall),
@@ -147,6 +172,11 @@ async function main() {
   assert(fs.existsSync(args.movie), `Movie fixture not found: ${args.movie}`)
   fs.mkdirSync(args.reportDir, { recursive: true })
   const ffmpegDir = process.env.VIBESYNC_FFMPEG_DIR || path.join(root, '.tools', 'ffmpeg')
+  const sourceDurationSec = probeDurationSec(args.movie, ffmpegDir)
+  const sourceCoversTarget = sourceDurationSec >= args.minutes * 60
+  if (!sourceCoversTarget) {
+    console.log(`ENDURANCE_SOURCE_WARNING: ${path.basename(args.movie)} duration (${sourceDurationSec}s) < requested ${args.minutes}m (${args.minutes * 60}s); will NOT be labeled as a single-movie full-duration pass.`)
+  }
   const appBin = path.join(root, 'bin', 'VibeSync-test.exe')
   assert(fs.existsSync(appBin), `Missing ${appBin}; run scripts/build.ps1 -TestDesktop first`)
 
@@ -162,6 +192,11 @@ async function main() {
   let cacheLimitMiB = 0
   let cacheLocation = ''
   let maxSyncSpreadSec = 0
+  let maxSamplingGapSec = 0
+  let samplingGapWarnings = 0
+  let unexpectedEndedEvents = 0
+  let subtitleCueErrors = 0
+  let lastSampleWallMs = 0
   let maxFFCount = 0
   let maxFFWsMB = 0
   let maxHostWsMB = 0
@@ -250,7 +285,12 @@ async function main() {
     let exercised = false
     while (Date.now() < targetEnd) {
       await wait(args.sampleSec * 1000)
-      const nowIso = new Date().toISOString()
+      const nowMs = Date.now()
+      const gapSec = lastSampleWallMs > 0 ? Number(((nowMs - lastSampleWallMs) / 1000).toFixed(2)) : args.sampleSec
+      lastSampleWallMs = nowMs
+      if (gapSec > maxSamplingGapSec) maxSamplingGapSec = gapSec
+      if (gapSec > args.sampleSec * 1.5) samplingGapWarnings++
+      const nowIso = new Date(nowMs).toISOString()
       const sys = sampleProcesses(app.pid)
       const cache = await host.evaluate(() => fetch('/api/cache').then(r => r.json()).catch(() => null))
       if (cache) {
@@ -267,8 +307,18 @@ async function main() {
       const hTel = await readPageTelemetry(host)
       const g1Tel = await readPageTelemetry(g1.page)
       const g2Tel = await readPageTelemetry(g2.page)
+      const hostSourceSec = parseClock(hTel.clk)
+      for (const [label, tel] of [['host', hTel], ['g1', g1Tel], ['g2', g2Tel]]) {
+        const srcPos = parseClock(tel.clk)
+        if ((tel.ended || tel.endedCount > 0) && Number.isFinite(srcPos) && srcPos < sourceDurationSec - 2) {
+          unexpectedEndedEvents++
+          errors.push(`${label}:unexpected_ended_at_${srcPos}s_of_${sourceDurationSec}s`)
+        }
+        if (tel.subErrors > 0) subtitleCueErrors += tel.subErrors
+        if (tel.mediaErrors > 0) errors.push(`${label}:video_element_error_${tel.mediaErrors}`)
+      }
       // Compare displayed source-relative clocks (accounts for sliding-HLS late-join window offset!).
-      const sourceTimes = [parseClock(hTel.clk), parseClock(g1Tel.clk), parseClock(g2Tel.clk)].filter(Number.isFinite)
+      const sourceTimes = [hostSourceSec, parseClock(g1Tel.clk), parseClock(g2Tel.clk)].filter(Number.isFinite)
       const spread = sourceTimes.length >= 2 ? Number((Math.max(...sourceTimes) - Math.min(...sourceTimes)).toFixed(2)) : 0
       const alignedLocal = [hTel, g1Tel, g2Tel].map(x => Number((x.t + Math.max(0, hTel.duration - x.duration)).toFixed(2)))
       const localSpread = Number((Math.max(...alignedLocal) - Math.min(...alignedLocal)).toFixed(2))
@@ -276,7 +326,8 @@ async function main() {
 
       samples.push({
         at: nowIso,
-        elapsedSec: Math.round((Date.now() - startedAt.getTime()) / 1000),
+        elapsedSec: Math.round((nowMs - startedAt.getTime()) / 1000),
+        sampleGapSec: gapSec,
         sys,
         cache: cache ? { usedBytes: cache.usedBytes, limitMiB: cache.cacheLimitMiB, turnovers: cache.turnovers, workerState: cache.workerState } : null,
         syncSpreadSec: spread,
@@ -290,7 +341,16 @@ async function main() {
       // Exercise camera view modes, fullscreen, seek, pause/resume, and reconnect once mid-run.
       if (!exercised) {
         exercised = true
-        await host.getByRole('button', { name: 'Hide All Cameras' }).click()
+        try {
+          await host.getByRole('button', { name: 'Hide All Cameras' }).click({ timeout: 10000 })
+        } catch (err) {
+          const diag = await host.evaluate(() => ({
+            url: location.href,
+            strip: document.querySelector('[data-testid="camera-strip"]')?.outerHTML?.slice(0, 600) || null,
+            buttons: Array.from(document.querySelectorAll('button')).map(b => b.getAttribute('aria-label') || b.textContent?.trim()).slice(0, 40),
+          })).catch(() => null)
+          throw new Error(`Hide All Cameras missing/unclickable: ${err.message} diag=${JSON.stringify(diag)}`)
+        }
         await wait(400)
         await host.getByRole('button', { name: 'Show All Cameras' }).click()
         await wait(600)
@@ -325,7 +385,9 @@ async function main() {
     const strayProcs = Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', '@(Get-Process -Name vibesync-server,VibeSync,VibeSync-test,ffmpeg -ErrorAction SilentlyContinue).Count'], { encoding: 'utf8' }).trim())
     const endedAt = new Date()
     const elapsedSec = Math.round((endedAt.getTime() - startedAt.getTime()) / 1000)
-    const fullDurationMet = elapsedSec >= 7200
+    const lastSample = samples[samples.length - 1]
+    const playedSec = lastSample ? parseClock(lastSample.host.clk) : 0
+    const fullDurationMet = elapsedSec >= 7200 && sourceDurationSec >= 7200 && playedSec >= 7200 - 30
 
     const report = {
       label: args.label,
@@ -333,13 +395,20 @@ async function main() {
       endedAt: endedAt.toISOString(),
       elapsedSec,
       requestedMinutes: args.minutes,
-      full2To3HourStatus: fullDurationMet ? 'VERIFIED' : 'NOT VERIFIED (bounded run < 120 min)',
+      sourceDurationSec,
+      sourceCoversTarget,
+      playedSec: Number.isFinite(playedSec) ? playedSec : 0,
+      full2To3HourStatus: fullDurationMet ? 'VERIFIED' : (elapsedSec >= 7200 ? 'NOT VERIFIED (single movie < 120 min)' : 'NOT VERIFIED (bounded run < 120 min)'),
       movieFile: path.basename(args.movie),
       participants: '1 Windows WebView2 host + 2 synthetic Chromium guests (fake media devices)',
       cacheLimitMiB,
       peakCacheBytes,
       leftoverCacheBytes,
       mediaFailures,
+      unexpectedEndedEvents,
+      subtitleCueErrors,
+      maxSamplingGapSec,
+      samplingGapWarnings,
       bytesTransferred,
       maxSyncSpreadSec,
       maxFFCount,
@@ -357,11 +426,17 @@ async function main() {
     fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2))
     console.log('ENDURANCE_RUN_DONE', JSON.stringify({
       elapsedSec,
+      sourceDurationSec,
+      playedSec: report.playedSec,
       full2To3HourStatus: report.full2To3HourStatus,
       cacheLimitMiB,
       peakCacheBytes,
       leftoverCacheBytes,
       mediaFailures,
+      unexpectedEndedEvents,
+      subtitleCueErrors,
+      maxSamplingGapSec,
+      samplingGapWarnings,
       maxSyncSpreadSec,
       maxFFCount,
       maxFFWsMB,

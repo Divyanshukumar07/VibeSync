@@ -39,10 +39,11 @@
 - **LAN update transfer concurrently starving movie/WebRTC**: **NOT VERIFIED** (not injected in this bounded run)
 
 ## Reproducible Full 2–3-Hour Command
+Supply a real `>= 180`-minute movie source (do **not** pass `.tools\avsync\av-eac3-65m.mkv`, which is only 65 minutes / `3900 s`):
 ```powershell
 $env:PLAYWRIGHT_MODULE = 'C:\Users\Divyanshu Kumar\AppData\Roaming\Python\Python314\site-packages\playwright\driver\package'
 $env:VIBESYNC_FFMPEG_DIR = Join-Path (Get-Location) '.tools\ffmpeg'
 $env:VIBESYNC_BROWSER = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 .\scripts\build.ps1 -TestDesktop
-node tests\stress\run_endurance.cjs --minutes 180 --sample-sec 60 --movie .tools\avsync\av-eac3-65m.mkv --label full_3h
+node tests\stress\run_endurance.cjs --minutes 180 --sample-sec 60 --movie <path-to-180min-subtitled-movie.mkv> --label full_3h
 ```

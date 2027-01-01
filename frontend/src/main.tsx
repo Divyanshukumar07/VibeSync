@@ -333,7 +333,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
   </>
   if (!view || view.status !== 'admitted') {
     const titles: Record<Exclude<View['status'], 'admitted'>, string> = {
-      pending: 'Waiting for host approval', expired: 'Session unavailable', ended: 'Room closed', rejected: 'Request declined',
+      pending: 'Waiting for host approval', expired: 'Session unavailable', ended: 'Room closed', rejected: 'Request declined', kicked: 'Removed from room',
     }
     const waiting = view?.status === 'pending'
     return <main className="panel notice">
@@ -445,6 +445,8 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
             quietIndicators={quietIndicators}
             indicatorPrefs={indicatorPrefs}
             onIndicatorPrefsChange={updateIndicatorPrefs}
+            outputDeviceId={voiceState.selectedOutputId}
+            onOutputFallback={voiceState.handleOutputFallback}
           /> : <>
             <section className="no-movie-stage" aria-label="Waiting for movie">
               <h1>{view.movie ? 'Reconnecting to movie…' : 'Waiting for movie'}</h1>

@@ -1,0 +1,178 @@
+{
+  "startedAt": "2027-01-01T05:51:32.428Z",
+  "endedAt": "2027-01-01T05:53:40.916Z",
+  "cacheLimitMiB": 512,
+  "peakCacheBytes": 188551168,
+  "peakCacheMiB": 179.82,
+  "maxTurnovers": 32,
+  "maxFFCount": 1,
+  "maxFFWsMB": 31.8,
+  "maxHostWsMB": 84,
+  "leftoverCacheBytes": 0,
+  "strayProcs": 0,
+  "mediaFailures": 0,
+  "mediaFailureDetails": [],
+  "errors": [],
+  "samples": [
+    {
+      "phase": "hb_play_1",
+      "at": "2027-01-01T05:51:55.021Z",
+      "usedMiB": 69.31,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31,
+      "hostWsMB": 81.7
+    },
+    {
+      "phase": "hb_play_2",
+      "at": "2027-01-01T05:51:59.996Z",
+      "usedMiB": 95.54,
+      "turnovers": 1,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.4,
+      "hostWsMB": 81.9
+    },
+    {
+      "phase": "hb_play_3",
+      "at": "2027-01-01T05:52:04.908Z",
+      "usedMiB": 112.39,
+      "turnovers": 3,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.1,
+      "hostWsMB": 82
+    },
+    {
+      "phase": "hb_play_4",
+      "at": "2027-01-01T05:52:10.531Z",
+      "usedMiB": 132.99,
+      "turnovers": 5,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.1,
+      "hostWsMB": 82
+    },
+    {
+      "phase": "hb_play_5",
+      "at": "2027-01-01T05:52:17.370Z",
+      "usedMiB": 159.22,
+      "turnovers": 8,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.3,
+      "hostWsMB": 82.1
+    },
+    {
+      "phase": "hb_play_6",
+      "at": "2027-01-01T05:52:25.269Z",
+      "usedMiB": 168.58,
+      "turnovers": 12,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.8,
+      "hostWsMB": 82.2
+    },
+    {
+      "phase": "hb_seek_62s",
+      "at": "2027-01-01T05:52:33.524Z",
+      "usedMiB": 179.82,
+      "turnovers": 28,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 31.4,
+      "hostWsMB": 82.3
+    },
+    {
+      "phase": "hb_seek_18s",
+      "at": "2027-01-01T05:52:39.645Z",
+      "usedMiB": 178.38,
+      "turnovers": 32,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 82.3
+    },
+    {
+      "phase": "hb_seek_74s",
+      "at": "2027-01-01T05:52:45.499Z",
+      "usedMiB": 105.34,
+      "turnovers": 32,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 82.3
+    },
+    {
+      "phase": "hb_seek_8s",
+      "at": "2027-01-01T05:52:51.269Z",
+      "usedMiB": 84.73,
+      "turnovers": 32,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 82.3
+    },
+    {
+      "phase": "hb_seek_50s",
+      "at": "2027-01-01T05:52:56.756Z",
+      "usedMiB": 67.88,
+      "turnovers": 32,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 82.3
+    },
+    {
+      "phase": "hb_after_g1_reconnect",
+      "at": "2027-01-01T05:53:02.365Z",
+      "usedMiB": 67.88,
+      "turnovers": 32,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 82.4
+    },
+    {
+      "phase": "multi_loaded",
+      "at": "2027-01-01T05:53:15.963Z",
+      "usedMiB": 4.26,
+      "turnovers": 0,
+      "workerState": "producing",
+      "ffCount": 1,
+      "ffWsMB": 28.4,
+      "hostWsMB": 83.8
+    },
+    {
+      "phase": "multi_audio_a0",
+      "at": "2027-01-01T05:53:25.803Z",
+      "usedMiB": 9.09,
+      "turnovers": 2,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 83.8
+    },
+    {
+      "phase": "multi_audio_a1",
+      "at": "2027-01-01T05:53:30.232Z",
+      "usedMiB": 9.09,
+      "turnovers": 2,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 84
+    },
+    {
+      "phase": "multi_subtitle_selected",
+      "at": "2027-01-01T05:53:36.075Z",
+      "usedMiB": 9.09,
+      "turnovers": 2,
+      "workerState": "completed",
+      "ffCount": 0,
+      "ffWsMB": 0,
+      "hostWsMB": 83.9
+    }
+  ]
+}

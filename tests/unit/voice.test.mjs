@@ -3,8 +3,10 @@ import { test } from 'node:test'
 import {
   bufferPendingIce,
   iceQueueKey,
+  isAudioOutputSelectionSupported,
   isValidIceInit,
   isValidSdpInit,
+  resolveAudioOutputFallback,
   toggleSelectiveSpeaker,
   voiceErrorMessage,
 } from '../../frontend/src/voiceUtils.ts'
@@ -49,4 +51,21 @@ test('voiceErrorMessage reports honest insecure-context and permission denial te
   const missing = new Error('missing')
   missing.name = 'NotFoundError'
   assert.match(voiceErrorMessage(missing, true), /No microphone/i)
+})
+
+test('FR-101 audio output selection checks secure context, setSinkId, and enumerateDevices', () => {
+  assert.equal(isAudioOutputSelectionSupported(true, true, true), true)
+  assert.equal(isAudioOutputSelectionSupported(false, true, true), false)
+  assert.equal(isAudioOutputSelectionSupported(true, false, true), false)
+  assert.equal(isAudioOutputSelectionSupported(true, true, false), false)
+})
+
+test('FR-101 resolveAudioOutputFallback preserves valid output and reverts on unplug', () => {
+  const outputs = [{ deviceId: 'default' }, { deviceId: 'headphones-1' }]
+  assert.deepEqual(resolveAudioOutputFallback('', outputs), { deviceId: '', reverted: false, notice: '' })
+  assert.deepEqual(resolveAudioOutputFallback('headphones-1', outputs), { deviceId: 'headphones-1', reverted: false, notice: '' })
+  const unplugged = resolveAudioOutputFallback('usb-dac-gone', outputs)
+  assert.equal(unplugged.deviceId, '')
+  assert.equal(unplugged.reverted, true)
+  assert.match(unplugged.notice, /unplugged/i)
 })

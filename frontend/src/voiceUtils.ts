@@ -65,6 +65,29 @@ export function supportsMediaElementVolume(): boolean {
   }
 }
 
+export function isAudioOutputSelectionSupported(
+  isSecureContext: boolean,
+  hasSetSinkId: boolean,
+  hasEnumerateDevices: boolean,
+): boolean {
+  return isSecureContext && hasSetSinkId && hasEnumerateDevices
+}
+
+export function resolveAudioOutputFallback(
+  selectedDeviceId: string,
+  availableOutputs: ReadonlyArray<{ deviceId: string }>,
+): { deviceId: string; reverted: boolean; notice: string } {
+  if (!selectedDeviceId) return { deviceId: '', reverted: false, notice: '' }
+  if (availableOutputs.some(d => d.deviceId === selectedDeviceId)) {
+    return { deviceId: selectedDeviceId, reverted: false, notice: '' }
+  }
+  return {
+    deviceId: '',
+    reverted: true,
+    notice: 'Selected audio output unplugged — switched back to system default.',
+  }
+}
+
 export function voiceErrorMessage(error: unknown, secureContext: boolean): string {
   if (!secureContext) {
     return 'Microphone capture requires HTTPS on LAN browsers. You can still listen and adjust participant volumes.'

@@ -392,3 +392,84 @@ func TestDesktopCompatProxyAllowlist(t *testing.T) {
 		t.Fatal("subtitle allowlist mismatch")
 	}
 }
+
+func TestOpenBrowserURLValidationAndAuth(t *testing.T) {
+	d := newDesktop()
+	d.localPort = 8787
+	d.secureAddrs = func() []string { return []string{"https://home.example.lan:8443"} }
+	var opened []string
+	d.openBrowser = func(u string) error {
+		opened = append(opened, u)
+		return nil
+	}
+	d.target = "192.168.1.40:9191"
+
+	for _, good := range []string{
+		"http://localhost:8787/#join=ABCD2345",
+		"http://127.0.0.1:8787/",
+		"http://192.168.1.10:8787/#join=WXYZ6789",
+		"http://192.168.1.40:9191/#join=ABCD2345",
+		"https://home.example.lan:8443/#join=ABCD2345",
+	} {
+		got, err := d.validateBrowserURL(good)
+		if err != nil || got != good {
+			t.Fatalf("expected valid URL %q, got %q err=%v", good, got, err)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"javascript:alert(1)",
+		"file:///C:/Windows/System32/cmd.exe",
+		"https://evil.example.com:8443/#join=ABCD2345",
+		"http://192.168.1.10:9999/#join=ABCD2345",
+		"http://8.8.8.8:8787/#join=ABCD2345",
+		"http://localhost:8787/?token=secret#join=ABCD2345",
+		"http://localhost:8787/?#join=ABCD2345",
+		"http://user@localhost:8787/#join=ABCD2345",
+		"http://localhost:8787/api/admin",
+		"http://localhost:8787/#token=secret",
+		"http://localhost:8787/#join=SHORT",
+		"http://localhost:8787/#join=BAD01IO!",
+	} {
+		if _, err := d.validateBrowserURL(bad); err == nil {
+			t.Fatalf("accepted unsafe browser URL %q", bad)
+		}
+	}
+
+	srv := httptest.NewServer(d)
+	defer srv.Close()
+	post := func(desktopCookie, origin, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest("POST", srv.URL+"/api/desktop/open-browser", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		if desktopCookie != "" {
+			req.AddCookie(&http.Cookie{Name: "vs_desktop", Value: desktopCookie})
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	if code := post("", srv.URL, `{"url":"http://localhost:8787/#join=ABCD2345"}`); code != 403 {
+		t.Fatalf("unauthenticated open-browser expected 403, got %d", code)
+	}
+	if code := post(d.secret, "http://evil.invalid", `{"url":"http://localhost:8787/#join=ABCD2345"}`); code != 403 {
+		t.Fatalf("foreign origin open-browser expected 403, got %d", code)
+	}
+	if code := post(d.secret, srv.URL, `{"url":"http://localhost:8787/?token=leak"}`); code != 400 {
+		t.Fatalf("query secret open-browser expected 400, got %d", code)
+	}
+	if code := post(d.secret, srv.URL, `{"url":"http://localhost:8787/#join=ABCD2345","extra":1}`); code != 400 {
+		t.Fatalf("unknown field open-browser expected 400, got %d", code)
+	}
+	if code := post(d.secret, srv.URL, `{"url":"https://home.example.lan:8443/#join=ABCD2345"}`); code != 200 {
+		t.Fatalf("valid HTTPS open-browser expected 200, got %d", code)
+	}
+	if len(opened) != 1 || opened[0] != "https://home.example.lan:8443/#join=ABCD2345" {
+		t.Fatalf("unexpected opened URLs: %v", opened)
+	}
+}

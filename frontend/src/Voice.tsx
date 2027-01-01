@@ -4,8 +4,10 @@ import { resolveEffectiveVoiceVolume, type ListeningMode, type VoiceMixPreferenc
 import {
   bufferPendingIce,
   iceQueueKey,
+  isAudioOutputSelectionSupported,
   isValidIceInit,
   isValidSdpInit,
+  resolveAudioOutputFallback,
   supportsMediaElementVolume,
   toggleSelectiveSpeaker,
   voiceErrorMessage,
@@ -49,14 +51,24 @@ export function useVoice(options: {
   const canReceive = voiceState?.canReceive !== false
   const activeSpeakers = voiceState?.active ?? []
   const micSupported = typeof window !== 'undefined' && window.isSecureContext !== false && Boolean(navigator.mediaDevices?.getUserMedia)
+  const outputSupported = typeof window !== 'undefined' && isAudioOutputSelectionSupported(
+    window.isSecureContext !== false,
+    typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype,
+    Boolean(navigator.mediaDevices?.enumerateDevices),
+  )
 
   const [micOn, setMicOn] = useState(false)
   const [micBusy, setMicBusy] = useState(false)
   const [mix, setMix] = useState<VoiceMixPreferences>(DEFAULT_MIX)
   const [error, setError] = useState('')
+  const [outputNotice, setOutputNotice] = useState('')
   const [blocked, setBlocked] = useState<Set<string>>(new Set())
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [selectedDeviceId, setSelectedDeviceId] = useState('')
+  const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([])
+  const [selectedOutputId, setSelectedOutputId] = useState('')
+  const selectedOutputIdRef = useRef('')
+  selectedOutputIdRef.current = selectedOutputId
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({})
   const [peerStatuses, setPeerStatuses] = useState<Record<string, PeerLinkStatus>>({})
   const [speakingIds, setSpeakingIds] = useState<Record<string, boolean>>({})
@@ -235,21 +247,64 @@ export function useVoice(options: {
     }
   }, [closeSendPeer, sendVoiceSignal])
 
-  // Refresh audioinput device list whenever devices change.
+  const applySinkId = useCallback(async (el: HTMLMediaElement, sinkId: string) => {
+    const sinkEl = el as HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> }
+    if (!sinkEl.setSinkId) return
+    try {
+      await sinkEl.setSinkId(sinkId)
+    } catch {
+      if (sinkId !== '') {
+        try { await sinkEl.setSinkId('') } catch { /* ignore fallback error */ }
+        setSelectedOutputId('')
+        setOutputNotice('Audio output unavailable — reverted to system default.')
+      }
+    }
+  }, [])
+
+  // Refresh audioinput & audiooutput device lists whenever devices change.
   const refreshDevices = useCallback(async () => {
-    if (!micSupported || !navigator.mediaDevices.enumerateDevices) return
+    if ((!micSupported && !outputSupported) || !navigator.mediaDevices?.enumerateDevices) return
     try {
       const list = await navigator.mediaDevices.enumerateDevices()
       setDevices(list.filter(d => d.kind === 'audioinput'))
+      if (outputSupported) {
+        const outputs = list.filter(d => d.kind === 'audiooutput')
+        setOutputDevices(outputs)
+        const next = resolveAudioOutputFallback(selectedOutputIdRef.current, outputs)
+        if (next.reverted) {
+          setSelectedOutputId('')
+          setOutputNotice(next.notice)
+          for (const el of audioElsRef.current.values()) void applySinkId(el, '')
+        }
+      }
     } catch { /* Device listing may be blocked until permission is granted. */ }
-  }, [micSupported])
+  }, [micSupported, outputSupported, applySinkId])
 
   useEffect(() => {
     void refreshDevices()
-    if (!micSupported || !navigator.mediaDevices.addEventListener) return
+    if ((!micSupported && !outputSupported) || !navigator.mediaDevices?.addEventListener) return
     navigator.mediaDevices.addEventListener('devicechange', refreshDevices)
     return () => navigator.mediaDevices.removeEventListener('devicechange', refreshDevices)
-  }, [micSupported, refreshDevices])
+  }, [micSupported, outputSupported, refreshDevices])
+
+  const handleOutputFallback = useCallback((failedDeviceId: string) => {
+    if (!failedDeviceId || selectedOutputIdRef.current !== failedDeviceId) return
+    setSelectedOutputId('')
+    setOutputNotice('Audio output unavailable — reverted to system default.')
+    for (const el of audioElsRef.current.values()) void applySinkId(el, '')
+  }, [applySinkId])
+
+  const switchOutput = useCallback(async (deviceId: string) => {
+    setOutputNotice('')
+    if (!outputSupported) {
+      setOutputNotice('Audio output selection is unavailable in this browser or context.')
+      return
+    }
+    setSelectedOutputId(deviceId)
+    for (const el of audioElsRef.current.values()) {
+      await applySinkId(el, deviceId)
+    }
+  }, [outputSupported, applySinkId])
 
   // Never automatically reactivate microphone after a disconnect/reconnect.
   useLayoutEffect(() => {
@@ -682,9 +737,13 @@ export function useVoice(options: {
   }, [playRemote])
 
   const registerAudioEl = useCallback((peerId: string, el: HTMLAudioElement | null) => {
-    if (el) audioElsRef.current.set(peerId, el)
-    else audioElsRef.current.delete(peerId)
-  }, [])
+    if (el) {
+      audioElsRef.current.set(peerId, el)
+      if (selectedOutputIdRef.current) void applySinkId(el, selectedOutputIdRef.current)
+    } else {
+      audioElsRef.current.delete(peerId)
+    }
+  }, [applySinkId])
 
   return {
     micSupported,
@@ -702,12 +761,18 @@ export function useVoice(options: {
     checkPlayback,
     devices,
     selectedDeviceId,
+    outputSupported,
+    outputDevices,
+    selectedOutputId,
+    outputNotice,
     remoteStreams,
     peerStatuses,
     speakingIds,
     toggleMic,
     toggleMicMute,
     switchDevice,
+    switchOutput,
+    handleOutputFallback,
     setListeningMode,
     toggleDeafen,
     setPeerVolume,
@@ -816,6 +881,19 @@ export function VoiceSettingsSection({ state, isHost, disabled, onSendPlayback }
         </select>
       </label>
     </div>}
+
+    <div className="voice-device">
+      <label>Audio output
+        <select aria-label="Audio output" disabled={!state.outputSupported} value={state.selectedOutputId} onChange={e => void state.switchOutput(e.target.value)}>
+          <option value="">System default</option>
+          {state.outputDevices.filter(d => d.deviceId && d.deviceId !== 'default').map((d, idx) => (
+            <option key={d.deviceId} value={d.deviceId}>{d.label || `Output ${idx + 1}`}</option>
+          ))}
+        </select>
+      </label>
+      {!state.outputSupported && <small className="voice-note">Output selection is unavailable in this browser or plain HTTP context. Use your device sound settings instead.</small>}
+      {state.outputNotice && <small className="voice-note" role="status">{state.outputNotice}</small>}
+    </div>
 
     <div className="voice-modes" role="group" aria-label="Listening mode">
       <button type="button" aria-pressed={state.mix.mode === 'normal'} onClick={() => state.setListeningMode('normal')}>Hear everyone</button>
