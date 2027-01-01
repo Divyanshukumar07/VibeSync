@@ -111,7 +111,7 @@ func (s *Store) SelectMovie(owner, path string) error {
 		}
 	}
 	var subCache *compat.SubtitleCache
-	if s.Compat != nil && absPath != "" && compat.HasTextSubtitleHint(m.Tracks) {
+	if s.Compat != nil && absPath != "" && compat.HasSubtitleHint(m.Tracks) {
 		if subTracks, serr := s.Compat.ProbeSubtitles(context.Background(), absPath); serr == nil && len(subTracks) > 0 {
 			subCache = s.Compat.NewSubtitleCache(absPath, subTracks)
 			m.Subtitles = subCache.Tracks()

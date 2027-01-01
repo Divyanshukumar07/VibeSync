@@ -21,7 +21,7 @@ import {
   videoTransformCss,
   type VideoZoomState,
 } from './zoom'
-import { activeSubtitleLines, parseSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
+import { activeSubtitleLines, parseSubtitles, partitionEmbeddedSubtitles, subtitleTrackUrl, type SubtitleCue } from './subtitles'
 import { DEFAULT_MEDIA_PERMISSIONS, resolveSubtitleDisplay, type MediaPermissions } from './mediaPermissions'
 import { defaultAudioTrack, findHlsAudioTrackIndex, formatAudioTrackOption, personalTrack, resolveEffectiveAudioTrack, trackIdFromHlsUrl, type AudioChoice } from './audioTracks'
 import type HlsType from 'hls.js'
@@ -1026,6 +1026,7 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
       ? `No audio decoded on this device. ${info?.audio} may be unsupported. ${recommendation[route]}`
       : ''
   const embeddedSubs = movie.subtitles ?? []
+  const { supported: supportedEmbeddedSubs, unsupported: unsupportedEmbeddedSubs } = partitionEmbeddedSubtitles(embeddedSubs)
   const activeCues = effectiveSubSelection === 'local'
     ? (localSub?.cues ?? [])
     : effectiveSubSelection.startsWith('emb:')
@@ -1047,11 +1048,13 @@ export function MoviePlayer({ movie, session, playback, allowed: permitted, atom
     objectFit: (zoom.fitMode === 'fill' ? 'cover' : 'contain') as 'cover' | 'contain',
     transform: videoTransform || undefined,
   }
+  const unsupportedHasBitmap = unsupportedEmbeddedSubs.some(t => t.kind === 'bitmap' || ['hdmv_pgs_subtitle', 'pgs', 'pgssub', 'dvd_subtitle', 'dvdsub', 'vobsub', 'dvb_subtitle', 'dvbsub', 'xsub'].includes(t.codec.toLowerCase()))
+  const onlyUnsupportedSubs = Boolean(subtitlesAllowed && unsupportedEmbeddedSubs.length > 0 && !supportedEmbeddedSubs.length && !captions.length && !localSub && displayDuration > 0)
   const noSubsDetected = Boolean(subtitlesAllowed && info?.subtitles && !captions.length && !embeddedSubs.length && !localSub && displayDuration > 0)
   return <section className="movie" aria-label="Movie player">
     <div className="movie-meta-line">
       <strong title={movie.name}>{movie.name}</strong>
-      {info && <small>{info.summary}{compatActive && ' → AAC audio compatibility'}{noSubsDetected && ' · Embedded subtitles unavailable on this device'}
+      {info && <small>{info.summary}{compatActive && ' → AAC audio compatibility'}{onlyUnsupportedSubs && (unsupportedHasBitmap ? ' · Embedded bitmap subtitles unsupported' : ' · Embedded subtitles unsupported')}{noSubsDetected && ' · Embedded subtitles unavailable on this device'}
         {!error && !compatActive && !compatWarningActive && check === 'initial' && route === 'audio' && ' · Audio support uncertain on this device'}</small>}
       <small>{error ? 'Playback unavailable' : `${displayedStatus} · ${allowed ? 'Controls enabled' : 'Following host'} · Volume is personal`}</small>
     </div>

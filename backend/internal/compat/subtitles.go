@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	MaxSubtitleTracks = 16
-	MaxSubtitleBytes  = 4 * 1024 * 1024 // 4 MiB per extracted WebVTT track
-	subtitleTimeout   = 15 * time.Second
+	MaxSubtitleTracks            = 16
+	MaxUnsupportedSubtitleTracks = 16
+	MaxSubtitleBytes             = 4 * 1024 * 1024 // 4 MiB per extracted WebVTT track
+	subtitleTimeout              = 15 * time.Second
 )
 
 var (
@@ -25,8 +26,7 @@ var (
 )
 
 // SupportedSubtitleCodecs lists embedded text subtitle codecs that can be
-// extracted safely to WebVTT without burning into video. Bitmap formats
-// (PGS, VOBSUB, DVBSUB) are intentionally excluded.
+// extracted safely to WebVTT without burning into video.
 var SupportedSubtitleCodecs = map[string]bool{
 	"subrip":   true,
 	"srt":      true,
@@ -37,15 +37,43 @@ var SupportedSubtitleCodecs = map[string]bool{
 	"text":     true,
 }
 
-// SubtitleTrack describes a host-verified embedded text subtitle stream.
-// StreamIndex is unexported so raw container indices stay internal.
+// BitmapSubtitleCodecs lists image-based subtitle codecs that cannot be converted
+// to WebVTT text without OCR or video burn-in. They are surfaced as unsupported.
+var BitmapSubtitleCodecs = map[string]bool{
+	"hdmv_pgs_subtitle": true,
+	"pgs":               true,
+	"pgssub":            true,
+	"dvd_subtitle":      true,
+	"dvdsub":            true,
+	"vobsub":            true,
+	"dvb_subtitle":      true,
+	"dvbsub":            true,
+	"xsub":              true,
+}
+
+// SubtitleTrack describes a host-verified embedded subtitle stream classified as
+// supported text, style-bearing text (converted to plain text), bitmap, or other
+// unsupported format. StreamIndex is unexported so raw container indices stay internal.
 type SubtitleTrack struct {
 	Index       int    `json:"index"`
 	Language    string `json:"language,omitempty"`
 	Title       string `json:"title,omitempty"`
 	Codec       string `json:"codec"`
-	Styled      bool   `json:"styled,omitempty"` // true for ASS/SSA where positioning/effects simplify to plain text
+	Kind        string `json:"kind,omitempty"`        // "text", "styled", "bitmap", or "unsupported"
+	Styled      bool   `json:"styled,omitempty"`      // true for ASS/SSA where positioning/effects simplify to plain text
+	Unsupported bool   `json:"unsupported,omitempty"` // true for bitmap or otherwise unsupported subtitle formats
 	streamIndex int
+}
+
+// HasSubtitleHint returns true when container metadata indicates any embedded
+// subtitle stream (text or bitmap) worth probing with ffprobe.
+func HasSubtitleHint(tracks []string) bool {
+	for _, t := range tracks {
+		if strings.HasPrefix(t, "S_") {
+			return true
+		}
+	}
+	return false
 }
 
 // HasTextSubtitleHint returns true when container metadata indicates possible
@@ -89,6 +117,10 @@ func (e *Engine) ProbeSubtitles(ctx context.Context, sourcePath string) ([]Subti
 	if err := cmd.Run(); err != nil {
 		return nil, errors.New("Could not inspect subtitle streams.")
 	}
+	return parseSubtitleProbeJSON(out.Bytes())
+}
+
+func parseSubtitleProbeJSON(raw []byte) ([]SubtitleTrack, error) {
 	var parsed struct {
 		Streams []struct {
 			Index     int               `json:"index"`
@@ -96,13 +128,14 @@ func (e *Engine) ProbeSubtitles(ctx context.Context, sourcePath string) ([]Subti
 			Tags      map[string]string `json:"tags"`
 		} `json:"streams"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, errors.New("Invalid subtitle probe output.")
 	}
-	var tracks []SubtitleTrack
+	var supported []SubtitleTrack
+	var unsupported []SubtitleTrack
 	for _, st := range parsed.Streams {
 		codec := strings.ToLower(strings.TrimSpace(st.CodecName))
-		if !SupportedSubtitleCodecs[codec] || st.Index < 0 {
+		if codec == "" || st.Index < 0 {
 			continue
 		}
 		lang := cleanTag(lookupTagCI(st.Tags, "language_ietf", "language"), 16)
@@ -114,18 +147,46 @@ func (e *Engine) ProbeSubtitles(ctx context.Context, sourcePath string) ([]Subti
 				title = ""
 			}
 		}
-		tracks = append(tracks, SubtitleTrack{
-			Index:       len(tracks),
+		if SupportedSubtitleCodecs[codec] {
+			if len(supported) >= MaxSubtitleTracks {
+				continue
+			}
+			styled := codec == "ass" || codec == "ssa"
+			kind := "text"
+			if styled {
+				kind = "styled"
+			}
+			supported = append(supported, SubtitleTrack{
+				Index:       len(supported),
+				Language:    lang,
+				Title:       title,
+				Codec:       codec,
+				Kind:        kind,
+				Styled:      styled,
+				streamIndex: st.Index,
+			})
+			continue
+		}
+		if len(unsupported) >= MaxUnsupportedSubtitleTracks {
+			continue
+		}
+		kind := "unsupported"
+		if BitmapSubtitleCodecs[codec] {
+			kind = "bitmap"
+		}
+		unsupported = append(unsupported, SubtitleTrack{
+			Index:       -1,
 			Language:    lang,
 			Title:       title,
 			Codec:       codec,
-			Styled:      codec == "ass" || codec == "ssa",
+			Kind:        kind,
+			Unsupported: true,
 			streamIndex: st.Index,
 		})
-		if len(tracks) >= MaxSubtitleTracks {
-			break
-		}
 	}
+	tracks := make([]SubtitleTrack, 0, len(supported)+len(unsupported))
+	tracks = append(tracks, supported...)
+	tracks = append(tracks, unsupported...)
 	return tracks, nil
 }
 
@@ -212,6 +273,9 @@ func (c *SubtitleCache) GetWebVTT(ctx context.Context, idx int) ([]byte, error) 
 		return nil, ErrSubtitleNotFound
 	}
 	track := c.tracks[idx]
+	if track.Unsupported || track.Index != idx {
+		return nil, ErrSubtitleNotFound
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

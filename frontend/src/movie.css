@@ -88,6 +88,20 @@
 .cc-menu-item.action { color: #c7d6d0 }
 .cc-check { width: 14px; height: 14px; flex: none; display: grid; place-items: center; color: var(--lime) }
 .cc-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.cc-menu-section-label {
+  padding: 4px 9px 2px; font-size: 10.5px; font-weight: 600;
+  letter-spacing: .04em; text-transform: uppercase; color: #96a49f;
+}
+.cc-menu-item.unsupported, .cc-menu-item.unsupported:disabled {
+  color: #9aa7a2; opacity: .78; cursor: not-allowed;
+}
+.cc-menu-item.unsupported .cc-label {
+  white-space: normal; overflow-wrap: anywhere; line-height: 1.25;
+}
+.cc-menu-note {
+  padding: 5px 9px 4px; font-size: 11px; line-height: 1.35;
+  color: #c5b68a; white-space: normal; overflow-wrap: anywhere;
+}
 .movie-problem {
   display: grid; align-content: center; justify-items: center; text-align: center;
   min-height: 200px; padding: 30px 18px; flex: 1; background: #101716; gap: 8px;

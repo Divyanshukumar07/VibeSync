@@ -358,6 +358,81 @@ func TestSubtitleProbeExtractAndDedup(t *testing.T) {
 	}
 }
 
+func TestSubtitleHintAndBitmapClassification(t *testing.T) {
+	if !HasSubtitleHint([]string{"V_MPEG4/ISO/AVC", "S_HDMV/PGS"}) {
+		t.Fatal("expected HasSubtitleHint true for S_HDMV/PGS")
+	}
+	if !HasSubtitleHint([]string{"S_VOBSUB"}) || !HasSubtitleHint([]string{"S_DVBSUB"}) {
+		t.Fatal("expected HasSubtitleHint true for VOBSUB/DVBSUB")
+	}
+	if HasSubtitleHint([]string{"V_MPEG4/ISO/AVC", "A_AAC"}) {
+		t.Fatal("expected HasSubtitleHint false when no subtitle track exists")
+	}
+	if HasTextSubtitleHint([]string{"S_HDMV/PGS"}) || HasTextSubtitleHint([]string{"S_VOBSUB"}) {
+		t.Fatal("expected HasTextSubtitleHint to remain false for bitmap-only tracks")
+	}
+	for _, c := range []string{"hdmv_pgs_subtitle", "dvd_subtitle", "vobsub", "dvb_subtitle", "dvbsub", "xsub"} {
+		if !BitmapSubtitleCodecs[c] {
+			t.Fatalf("expected %s in BitmapSubtitleCodecs", c)
+		}
+		if SupportedSubtitleCodecs[c] {
+			t.Fatalf("expected %s excluded from SupportedSubtitleCodecs", c)
+		}
+	}
+	// Ensure SubtitleCache never spawns FFmpeg for unsupported tracks.
+	eng := &Engine{}
+	cache := eng.NewSubtitleCache("nonexistent.mkv", []SubtitleTrack{
+		{Index: -1, Codec: "hdmv_pgs_subtitle", Kind: "bitmap", Unsupported: true, streamIndex: 2},
+		{Index: -1, Codec: "dvd_subtitle", Kind: "bitmap", Unsupported: true, streamIndex: 3},
+	})
+	if cache == nil || len(cache.Tracks()) != 2 {
+		t.Fatalf("expected 2 unsupported tracks retained in cache metadata, got %v", cache)
+	}
+	for _, idx := range []int{-1, 0, 1} {
+		if _, err := cache.GetWebVTT(context.Background(), idx); err != ErrSubtitleNotFound {
+			t.Fatalf("expected ErrSubtitleNotFound for unsupported track idx=%d, got %v", idx, err)
+		}
+	}
+	if got := cache.Extractions(); got != 0 {
+		t.Fatalf("expected 0 FFmpeg extraction attempts for unsupported tracks, got %d", got)
+	}
+	// Verify real JSON parser classifies text, styled, bitmap (PGS/VOBSUB/DVBSUB), and unknown codecs
+	// without shifting supported track indices or dropping unsupported streams.
+	probeJSON := []byte(`{"streams":[
+		{"index":3,"codec_name":"subrip","tags":{"language":"eng","title":"English"}},
+		{"index":4,"codec_name":"hdmv_pgs_subtitle","tags":{"language":"eng","title":"Blu-ray"}},
+		{"index":5,"codec_name":"ass","tags":{"language":"jpn","title":"Styled"}},
+		{"index":6,"codec_name":"dvd_subtitle","tags":{"language":"hin"}},
+		{"index":7,"codec_name":"dvb_subtitle","tags":{}},
+		{"index":8,"codec_name":"eia_608","tags":{"language":"spa"}}
+	]}`)
+	parsed, err := parseSubtitleProbeJSON(probeJSON)
+	if err != nil {
+		t.Fatalf("parseSubtitleProbeJSON failed: %v", err)
+	}
+	if len(parsed) != 6 {
+		t.Fatalf("expected 6 classified subtitle tracks, got %d: %+v", len(parsed), parsed)
+	}
+	if parsed[0].Index != 0 || parsed[0].streamIndex != 3 || parsed[0].Kind != "text" || parsed[0].Unsupported {
+		t.Fatalf("unexpected supported SRT track: %+v", parsed[0])
+	}
+	if parsed[1].Index != 1 || parsed[1].streamIndex != 5 || parsed[1].Kind != "styled" || !parsed[1].Styled || parsed[1].Unsupported {
+		t.Fatalf("unexpected supported ASS track: %+v", parsed[1])
+	}
+	if parsed[2].Index != -1 || parsed[2].Kind != "bitmap" || !parsed[2].Unsupported || parsed[2].Codec != "hdmv_pgs_subtitle" {
+		t.Fatalf("unexpected PGS track: %+v", parsed[2])
+	}
+	if parsed[3].Index != -1 || parsed[3].Kind != "bitmap" || !parsed[3].Unsupported || parsed[3].Codec != "dvd_subtitle" {
+		t.Fatalf("unexpected VOBSUB track: %+v", parsed[3])
+	}
+	if parsed[4].Index != -1 || parsed[4].Kind != "bitmap" || !parsed[4].Unsupported || parsed[4].Codec != "dvb_subtitle" {
+		t.Fatalf("unexpected DVBSUB track: %+v", parsed[4])
+	}
+	if parsed[5].Index != -1 || parsed[5].Kind != "unsupported" || !parsed[5].Unsupported || parsed[5].Codec != "eia_608" {
+		t.Fatalf("unexpected unknown unsupported track: %+v", parsed[5])
+	}
+}
+
 func TestDTSProbeAcceptedAndIndependentSegments(t *testing.T) {
 	if !SupportedAudioCodecs["dts"] || !SupportedAudioCodecs["dca"] {
 		t.Fatal("expected both dts and dca in SupportedAudioCodecs")

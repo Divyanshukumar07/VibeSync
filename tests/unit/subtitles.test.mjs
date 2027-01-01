@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeSubtitleLines, parseSubtitles, sanitizeCueText, subtitleTrackUrl } from '../../frontend/src/subtitles.ts'
+import {
+  activeSubtitleLines,
+  classifySubtitleCodec,
+  formatEmbeddedSubtitleLabel,
+  formatSubtitleCodec,
+  formatUnsupportedSubtitleLabel,
+  parseSubtitles,
+  partitionEmbeddedSubtitles,
+  sanitizeCueText,
+  subtitleTrackUrl,
+  unsupportedSubtitleNote,
+} from '../../frontend/src/subtitles.ts'
 
 test('subtitleTrackUrl targets host or desktop proxy with optional non-secret viewer', () => {
   assert.equal(subtitleTrackUrl('abc123', 0), '/api/movie/abc123/subtitle/0.vtt')
@@ -45,4 +56,52 @@ test('activeSubtitleLines follows source timestamps after distant and backward s
   assert.deepEqual(activeSubtitleLines(cues, 11.5), ['Intro'])
   assert.deepEqual(activeSubtitleLines(cues, 200), [])
   assert.equal(sanitizeCueText('<img src=x onerror=alert(1)>Safe &lt;ok&gt;'), 'Safe <ok>')
+})
+
+test('FR-199 classifies text, styled, bitmap, and unknown subtitle codecs accurately', () => {
+  assert.equal(classifySubtitleCodec({ codec: 'subrip' }), 'text')
+  assert.equal(classifySubtitleCodec({ codec: 'webvtt' }), 'text')
+  assert.equal(classifySubtitleCodec({ codec: 'ass', styled: true }), 'styled')
+  assert.equal(classifySubtitleCodec({ codec: 'ssa' }), 'styled')
+  assert.equal(classifySubtitleCodec({ codec: 'hdmv_pgs_subtitle' }), 'bitmap')
+  assert.equal(classifySubtitleCodec({ codec: 'dvd_subtitle' }), 'bitmap')
+  assert.equal(classifySubtitleCodec({ codec: 'dvb_subtitle' }), 'bitmap')
+  assert.equal(classifySubtitleCodec({ codec: 'xsub' }), 'bitmap')
+  assert.equal(classifySubtitleCodec({ codec: 'teletext', unsupported: true }), 'unsupported')
+  assert.equal(formatSubtitleCodec('hdmv_pgs_subtitle'), 'PGS')
+  assert.equal(formatSubtitleCodec('dvd_subtitle'), 'VOBSUB')
+  assert.equal(formatSubtitleCodec('dvb_subtitle'), 'DVBSUB')
+  assert.equal(formatSubtitleCodec('subrip'), 'SUBRIP')
+})
+
+test('FR-199 / AC-101 partitions supported vs unsupported tracks without false warnings or renumbering', () => {
+  const onlyText = [{ index: 0, language: 'eng', title: 'English', codec: 'subrip', kind: 'text' }]
+  const p1 = partitionEmbeddedSubtitles(onlyText)
+  assert.equal(p1.supported.length, 1)
+  assert.equal(p1.unsupported.length, 0)
+  assert.equal(unsupportedSubtitleNote(p1.unsupported), '')
+
+  const mixed = [
+    { index: 0, language: 'eng', title: 'English', codec: 'subrip', kind: 'text' },
+    { index: 1, language: 'jpn', title: 'Styled ASS', codec: 'ass', kind: 'styled', styled: true },
+    { index: -1, language: 'eng', title: 'English', codec: 'hdmv_pgs_subtitle', kind: 'bitmap', unsupported: true },
+    { index: -1, language: 'eng', title: 'English', codec: 'hdmv_pgs_subtitle', kind: 'bitmap', unsupported: true },
+    { index: -1, language: 'hin', codec: 'dvd_subtitle', kind: 'bitmap', unsupported: true },
+    { index: -1, codec: 'dvb_subtitle', kind: 'bitmap', unsupported: true },
+    { index: -1, language: 'fra', codec: 'eia_608', kind: 'unsupported', unsupported: true },
+  ]
+  const p2 = partitionEmbeddedSubtitles(mixed)
+  assert.equal(p2.supported.length, 2)
+  assert.equal(p2.unsupported.length, 5)
+  // Supported English label stays unnumbered despite duplicate English PGS tracks.
+  assert.equal(formatEmbeddedSubtitleLabel(p2.supported[0], mixed), 'English · SUBRIP')
+  assert.equal(formatEmbeddedSubtitleLabel(p2.supported[1], mixed), 'Styled ASS · ASS · plain')
+  assert.equal(formatUnsupportedSubtitleLabel(p2.unsupported[0], p2.unsupported, 0), 'English #1 · PGS · Unsupported bitmap')
+  assert.equal(formatUnsupportedSubtitleLabel(p2.unsupported[1], p2.unsupported, 1), 'English #2 · PGS · Unsupported bitmap')
+  assert.equal(formatUnsupportedSubtitleLabel(p2.unsupported[2], p2.unsupported, 2), 'hin · VOBSUB · Unsupported bitmap')
+  assert.equal(formatUnsupportedSubtitleLabel(p2.unsupported[3], p2.unsupported, 3), 'Track 4 · DVBSUB · Unsupported bitmap')
+  assert.equal(formatUnsupportedSubtitleLabel(p2.unsupported[4], p2.unsupported, 4), 'fra · EIA_608 · Unsupported format')
+  assert.match(unsupportedSubtitleNote(p2.unsupported), /PGS, VOBSUB, DVBSUB/i)
+  assert.match(unsupportedSubtitleNote([p2.unsupported[4]]), /unsupported/i)
+  assert.doesNotMatch(unsupportedSubtitleNote([p2.unsupported[4]]), /PGS/i)
 })

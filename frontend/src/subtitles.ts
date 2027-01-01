@@ -8,6 +8,93 @@ export type SubtitleCue = {
   text: string
 }
 
+export type SubtitleTrackKind = 'text' | 'styled' | 'bitmap' | 'unsupported'
+
+export type EmbeddedSubtitleInfo = {
+  index: number
+  language?: string
+  title?: string
+  codec: string
+  kind?: SubtitleTrackKind
+  styled?: boolean
+  unsupported?: boolean
+}
+
+const BITMAP_CODEC_LABELS: Record<string, string> = {
+  hdmv_pgs_subtitle: 'PGS',
+  pgs: 'PGS',
+  pgssub: 'PGS',
+  dvd_subtitle: 'VOBSUB',
+  dvdsub: 'VOBSUB',
+  vobsub: 'VOBSUB',
+  dvb_subtitle: 'DVBSUB',
+  dvbsub: 'DVBSUB',
+  xsub: 'XSUB',
+}
+
+export function classifySubtitleCodec(track: Pick<EmbeddedSubtitleInfo, 'codec' | 'kind' | 'styled' | 'unsupported'>): SubtitleTrackKind {
+  if (track.kind) return track.kind
+  const codec = track.codec.toLowerCase().trim()
+  if (codec in BITMAP_CODEC_LABELS) return 'bitmap'
+  if (track.unsupported) return 'unsupported'
+  if (track.styled || codec === 'ass' || codec === 'ssa') return 'styled'
+  return 'text'
+}
+
+export function formatSubtitleCodec(codec: string): string {
+  const norm = codec.toLowerCase().trim()
+  if (norm in BITMAP_CODEC_LABELS) return BITMAP_CODEC_LABELS[norm]
+  return norm ? norm.toUpperCase() : 'UNKNOWN'
+}
+
+export function partitionEmbeddedSubtitles<T extends EmbeddedSubtitleInfo>(tracks: T[]): { supported: T[]; unsupported: T[] } {
+  const supported: T[] = []
+  const unsupported: T[] = []
+  for (const t of tracks) {
+    const kind = classifySubtitleCodec(t)
+    if (t.unsupported || kind === 'bitmap' || kind === 'unsupported' || t.index < 0) {
+      unsupported.push(t)
+    } else {
+      supported.push(t)
+    }
+  }
+  return { supported, unsupported }
+}
+
+function numberedSubtitleName(t: EmbeddedSubtitleInfo, list: EmbeddedSubtitleInfo[], fallbackIdx: number): string {
+  const base = t.title || t.language || `Track ${fallbackIdx + 1}`
+  const dupCount = list.filter(o => (o.title || o.language || `Track ${list.indexOf(o) + 1}`) === base).length
+  if (dupCount <= 1) return base
+  const pos = list.indexOf(t)
+  const dupOrd = list.slice(0, pos + 1).filter(o => (o.title || o.language || `Track ${list.indexOf(o) + 1}`) === base).length
+  return `${base} #${dupOrd}`
+}
+
+export function formatEmbeddedSubtitleLabel(t: EmbeddedSubtitleInfo, all: EmbeddedSubtitleInfo[]): string {
+  const list = all.filter(o => !o.unsupported && o.index >= 0)
+  const idx = Math.max(0, list.indexOf(t))
+  const name = numberedSubtitleName(t, list, t.index >= 0 ? t.index : idx)
+  const styled = classifySubtitleCodec(t) === 'styled'
+  return [name, formatSubtitleCodec(t.codec), styled ? 'plain' : ''].filter(Boolean).join(' · ')
+}
+
+export function formatUnsupportedSubtitleLabel(t: EmbeddedSubtitleInfo, list: EmbeddedSubtitleInfo[], fallbackIdx: number): string {
+  const name = numberedSubtitleName(t, list, fallbackIdx)
+  const codec = formatSubtitleCodec(t.codec)
+  const kind = classifySubtitleCodec(t)
+  const reason = kind === 'bitmap' ? 'Unsupported bitmap' : 'Unsupported format'
+  return `${name} · ${codec} · ${reason}`
+}
+
+export function unsupportedSubtitleNote(unsupported: EmbeddedSubtitleInfo[]): string {
+  if (!unsupported.length) return ''
+  const hasBitmap = unsupported.some(t => classifySubtitleCodec(t) === 'bitmap')
+  if (hasBitmap) {
+    return 'Bitmap subtitles (PGS, VOBSUB, DVBSUB) are unsupported in browsers. Load an external SRT/VTT file instead.'
+  }
+  return 'Some embedded subtitle formats are unsupported in browsers. Load an external SRT/VTT file instead.'
+}
+
 export const MAX_EXTERNAL_SUBTITLE_BYTES = 4 * 1024 * 1024
 const MAX_CUES = 20000
 const MAX_CUE_CHARS = 2000

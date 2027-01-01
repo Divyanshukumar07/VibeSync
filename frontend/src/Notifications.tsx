@@ -1,5 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { Member, RoomNotification } from './client'
+import {
+  chimePeakGain,
+  clampNotificationVolume,
+  formatNotificationVolume,
+  loadNotificationMuted,
+  loadNotificationVolume,
+  saveNotificationMuted,
+  saveNotificationVolume,
+  shouldPlayChime,
+} from './notificationAudio'
 import './notifications.css'
 
 const timestamp = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })
@@ -18,15 +28,17 @@ function description(event: RoomNotification) {
   }
 }
 
-function chime(context: AudioContext) {
-  if (context.state !== 'running') return
+function chime(context: AudioContext, volume: number) {
+  const peak = chimePeakGain(volume, false)
+  if (context.state !== 'running' || peak <= 0) return
   const now = context.currentTime
+  const floor = Math.min(0.0001, peak * 0.01)
   for (const [frequency, delay] of [[660, 0], [880, 0.12]]) {
     const oscillator = context.createOscillator(), gain = context.createGain()
     oscillator.type = 'sine'; oscillator.frequency.value = frequency
     gain.gain.setValueAtTime(0, now + delay)
-    gain.gain.linearRampToValueAtTime(0.018, now + delay + 0.025)
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + delay + 0.22)
+    gain.gain.linearRampToValueAtTime(peak, now + delay + 0.025)
+    gain.gain.exponentialRampToValueAtTime(floor, now + delay + 0.22)
     oscillator.connect(gain).connect(context.destination)
     oscillator.start(now + delay); oscillator.stop(now + delay + 0.23)
     oscillator.onended = () => { oscillator.disconnect(); gain.disconnect() }
@@ -37,40 +49,46 @@ function chime(context: AudioContext) {
 export function useNotifications(events = empty) {
   const [open, setOpen] = useState(false)
   const [readThrough, setReadThrough] = useState(0)
-  const [muted, setMuted] = useState(() => {
-    try { return sessionStorage.getItem('vibesync.notifications.muted') === 'true' } catch { return false }
-  })
+  const [muted, setMuted] = useState(() => loadNotificationMuted())
+  const [volume, setVolumeState] = useState(() => loadNotificationVolume())
   const seen = useRef<number | undefined>(undefined)
   const audio = useRef<AudioContext | null>(null)
   const latest = events.at(-1)?.id ?? 0
   const unread = events.filter(event => event.id > readThrough).length
+  const audible = shouldPlayChime(volume, muted)
   useEffect(() => {
-    if (seen.current !== undefined && latest > seen.current && !muted && audio.current) chime(audio.current)
+    if (seen.current !== undefined && latest > seen.current && audible && audio.current) chime(audio.current, volume)
     seen.current = latest
     if (open) setReadThrough(latest)
-  }, [latest, muted, open])
+  }, [latest, audible, volume, open])
   useEffect(() => {
     // Web audio requires a local gesture on many browsers. No external asset.
     const unlock = () => {
-      if (muted) return
+      if (!audible) return
       try {
         audio.current ??= new AudioContext()
         if (audio.current.state === 'suspended') void audio.current.resume().catch(() => {})
       } catch { /* Audio is optional on this browser. */ }
     }
-    window.addEventListener('pointerdown', unlock)
-    window.addEventListener('keydown', unlock)
-    return () => { window.removeEventListener('pointerdown', unlock); window.removeEventListener('keydown', unlock) }
-  }, [muted])
+    // Capture phase ensures gestures inside .movie-controls / .notification-panel (which stop propagation) still unlock chimes.
+    window.addEventListener('pointerdown', unlock, true)
+    window.addEventListener('keydown', unlock, true)
+    return () => { window.removeEventListener('pointerdown', unlock, true); window.removeEventListener('keydown', unlock, true) }
+  }, [audible])
   useEffect(() => () => { void audio.current?.close().catch(() => {}); audio.current = null }, [])
   function mute(value: boolean) {
     setMuted(value)
-    try { sessionStorage.setItem('vibesync.notifications.muted', String(value)) } catch { /* Optional preference. */ }
+    saveNotificationMuted(value)
+  }
+  function setVolume(value: number) {
+    const next = clampNotificationVolume(value)
+    setVolumeState(next)
+    saveNotificationVolume(next)
   }
   function toggle() { setOpen(!open); if (!open) setReadThrough(latest) }
   function close() { setOpen(false) }
   function openPanel() { setOpen(true); setReadThrough(latest) }
-  return { open, openPanel, close, toggle, unread, muted, mute, events }
+  return { open, openPanel, close, toggle, unread, muted, mute, volume, setVolume, events }
 }
 
 export function NotificationsTrigger({ state, pendingCount = 0 }: { state: ReturnType<typeof useNotifications>; pendingCount?: number }) {
@@ -89,7 +107,10 @@ export function NotificationsTrigger({ state, pendingCount = 0 }: { state: Retur
 export function NotificationsPanel({ state, waiting, decide, disabled, error }: {
   state: ReturnType<typeof useNotifications>; waiting: Member[]; decide?: (id: string, action: string) => void; disabled: boolean; error: string
 }) {
+  const volumeId = useId()
   if (!state.open) return null
+  const volumePct = Math.round(clampNotificationVolume(state.volume) * 100)
+  const volumeText = formatNotificationVolume(state.volume, state.muted)
   return <section
     className="notification-panel"
     aria-label="Room notifications"
@@ -105,6 +126,22 @@ export function NotificationsPanel({ state, waiting, decide, disabled, error }: 
   >
     <div className="notification-heading"><h2>Notifications</h2><button type="button" aria-label="Close notifications" onClick={state.close}>×</button></div>
     <label className="notification-mute"><input type="checkbox" checked={state.muted} onChange={e => state.mute(e.target.checked)} /> Mute chime</label>
+    <div className="notification-volume">
+      <label htmlFor={volumeId}>Chime volume</label>
+      <input
+        id={volumeId}
+        data-testid="notification-volume"
+        type="range"
+        min="0"
+        max="100"
+        step="5"
+        value={volumePct}
+        aria-label="Notification chime volume"
+        aria-valuetext={volumeText}
+        onChange={e => state.setVolume(Number(e.target.value) / 100)}
+      />
+      <output htmlFor={volumeId} data-testid="notification-volume-value">{volumeText}</output>
+    </div>
     {error && <p className="error" role="alert">{error}</p>}
     {decide && waiting.length > 0 && <section aria-label="Pending join requests">
       {waiting.map(person => <div className="notification-request" key={person.id}><strong>{person.name}</strong><div className="actions">

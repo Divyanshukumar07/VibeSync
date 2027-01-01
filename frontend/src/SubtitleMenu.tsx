@@ -1,23 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { MAX_EXTERNAL_SUBTITLE_BYTES, parseSubtitles, type SubtitleCue } from './subtitles'
+import {
+  MAX_EXTERNAL_SUBTITLE_BYTES,
+  classifySubtitleCodec,
+  formatEmbeddedSubtitleLabel,
+  formatSubtitleCodec,
+  formatUnsupportedSubtitleLabel,
+  parseSubtitles,
+  partitionEmbeddedSubtitles,
+  unsupportedSubtitleNote,
+  type EmbeddedSubtitleInfo,
+  type SubtitleCue,
+} from './subtitles'
 
-export type EmbeddedSubtitleTrack = {
-  index: number
-  language?: string
-  title?: string
-  codec: string
-  styled?: boolean
-}
-
-export function formatEmbeddedSubtitleLabel(t: EmbeddedSubtitleTrack, all: EmbeddedSubtitleTrack[]): string {
-  const base = t.title || t.language || `Track ${t.index + 1}`
-  const dupCount = all.filter(o => (o.title || o.language || `Track ${o.index + 1}`) === base).length
-  const dupOrd = dupCount > 1
-    ? all.slice(0, all.indexOf(t) + 1).filter(o => (o.title || o.language || `Track ${o.index + 1}`) === base).length
-    : 0
-  const name = dupCount > 1 ? `${base} #${dupOrd}` : base
-  return [name, t.codec.toUpperCase(), t.styled ? 'plain' : ''].filter(Boolean).join(' · ')
-}
+export type EmbeddedSubtitleTrack = EmbeddedSubtitleInfo
+export { formatEmbeddedSubtitleLabel }
 
 type MenuOption = {
   value: string
@@ -53,20 +49,33 @@ export function SubtitleMenu({
   const menuRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
+  const { supported: supportedSubs, unsupported: unsupportedSubs } = useMemo(
+    () => partitionEmbeddedSubtitles(embeddedSubs),
+    [embeddedSubs],
+  )
+  const hasStyledSubs = useMemo(
+    () => supportedSubs.some(t => classifySubtitleCodec(t) === 'styled'),
+    [supportedSubs],
+  )
+  const unsupportedNote = useMemo(
+    () => unsupportedSubtitleNote(unsupportedSubs),
+    [unsupportedSubs],
+  )
+
   const options = useMemo<MenuOption[]>(() => {
     const items: MenuOption[] = [{ value: 'off', label: 'Off', kind: 'choice' }]
     captions.forEach((t, i) => {
       items.push({ value: `native:${i}`, label: t.label || t.language || `CC ${i + 1}`, kind: 'choice' })
     })
-    embeddedSubs.forEach(t => {
-      items.push({ value: `emb:${t.index}`, label: formatEmbeddedSubtitleLabel(t, embeddedSubs), kind: 'choice' })
+    supportedSubs.forEach(t => {
+      items.push({ value: `emb:${t.index}`, label: formatEmbeddedSubtitleLabel(t, supportedSubs), kind: 'choice' })
     })
     if (localSub) {
       items.push({ value: 'local', label: localSub.name, kind: 'choice' })
     }
     items.push({ value: 'load', label: 'Load SRT/VTT…', kind: 'action' })
     return items
-  }, [captions, embeddedSubs, localSub])
+  }, [captions, supportedSubs, localSub])
 
   const activeChoice = options.find(o => o.kind === 'choice' && o.value === value)
   const isActive = subtitlesAllowed && value !== 'off'
@@ -266,12 +275,15 @@ export function SubtitleMenu({
       {options.map((opt, idx) => {
         const selected = opt.kind === 'choice' && value === opt.value
         const isLoad = opt.kind === 'action'
+        const embTrack = opt.value.startsWith('emb:') ? supportedSubs.find(t => `emb:${t.index}` === opt.value) : undefined
+        const styledTrack = embTrack ? classifySubtitleCodec(embTrack) === 'styled' : false
         return <div key={opt.value} className={isLoad && idx > 0 ? 'cc-menu-divider' : undefined}>
           <button
             type="button"
             role={isLoad ? 'menuitem' : 'menuitemradio'}
             aria-checked={isLoad ? undefined : selected}
             data-value={opt.value}
+            title={styledTrack ? `${opt.label} (ASS/SSA styling is converted to plain text)` : undefined}
             className={'cc-menu-item' + (selected ? ' selected' : '') + (isLoad ? ' action' : '')}
             onClick={() => choose(opt)}
           >
@@ -284,6 +296,34 @@ export function SubtitleMenu({
           </button>
         </div>
       })}
+      {hasStyledSubs && <div className="cc-menu-note" data-testid="cc-styled-note" role="note">
+        ASS/SSA tracks render as plain text without styling.
+      </div>}
+      {unsupportedSubs.length > 0 && <div className="cc-menu-divider" data-testid="cc-unsupported-section">
+        <div className="cc-menu-section-label">Unsupported</div>
+        {unsupportedSubs.map((t, i) => {
+          const label = formatUnsupportedSubtitleLabel(t, unsupportedSubs, i)
+          const codec = formatSubtitleCodec(t.codec)
+          const isBitmap = classifySubtitleCodec(t) === 'bitmap'
+          const reason = isBitmap
+            ? `Bitmap subtitle format (${codec}) cannot be displayed in browsers. Load an external SRT/VTT file instead.`
+            : `Subtitle format (${codec}) is unsupported in browsers. Load an external SRT/VTT file instead.`
+          return <button
+            key={`unsupported:${i}:${t.codec}:${t.language ?? ''}:${t.title ?? ''}`}
+            type="button"
+            role="menuitem"
+            disabled
+            aria-disabled="true"
+            data-unsupported-codec={codec}
+            title={reason}
+            className="cc-menu-item unsupported"
+          >
+            <span className="cc-check" aria-hidden="true" />
+            <span className="cc-label">{label}</span>
+          </button>
+        })}
+        <div className="cc-menu-note" data-testid="cc-unsupported-note" role="note">{unsupportedNote}</div>
+      </div>}
     </div>}
   </div>
 }

@@ -5,8 +5,12 @@
 @media (max-width: 650px) { .notification-panel { top: auto; left: 8px; right: 8px; bottom: 72px; width: auto; max-height: 60vh } }
 .notification-heading, .notification-request, .notification-mute { display: flex; align-items: center; justify-content: space-between; gap: 8px }
 .notification-heading h2 { margin: 0; font-size: 17px }
-.notification-mute { justify-content: flex-start; margin: 10px 0; font-size: 13px }
+.notification-mute { justify-content: flex-start; margin: 10px 0 6px; font-size: 13px }
 .notification-mute input { width: auto; margin: 0 }
+.notification-volume { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; flex-wrap: wrap }
+.notification-volume label { white-space: nowrap; color: #dbe6df }
+.notification-volume input[type="range"] { flex: 1 1 100px; min-width: 72px; margin: 0; padding: 0; accent-color: var(--lime); cursor: pointer }
+.notification-volume output { min-width: 38px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; color: #b1bfb6; white-space: nowrap }
 .notification-request { padding: 10px 0; flex-wrap: wrap; border-bottom: 1px solid #35433d }
 .notification-request button { padding: 6px 10px }
 .notification-history { list-style: none; padding: 0; margin: 0 }

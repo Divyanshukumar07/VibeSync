@@ -69,7 +69,9 @@ export type SubtitleTrack = {
   language?: string
   title?: string
   codec: string
+  kind?: 'text' | 'styled' | 'bitmap' | 'unsupported'
   styled?: boolean
+  unsupported?: boolean
 }
 
 export type View = {
