@@ -5,8 +5,31 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
+
+// SyncARecordRequest requests updating the configured Cloudflare A record to one of this PC's LAN IPv4 addresses.
+type SyncARecordRequest struct {
+	TargetIP          string `json:"targetIp,omitempty"`
+	Hostname          string `json:"hostname,omitempty"`
+	CloudflareZoneID  string `json:"cloudflareZoneId,omitempty"`
+	DNSToken          string `json:"dnsToken,omitempty"`
+	ConfirmPrivateLAN bool   `json:"confirmPrivateLan"`
+	AllowCreate       bool   `json:"allowCreate,omitempty"`
+}
+
+// SyncARecordResult describes the outcome of synchronizing the Cloudflare A record with the host LAN IP.
+type SyncARecordResult struct {
+	OK             bool     `json:"ok"`
+	Action         string   `json:"action"`
+	Hostname       string   `json:"hostname"`
+	TargetIP       string   `json:"targetIp"`
+	PreviousIPs    []string `json:"previousIps,omitempty"`
+	ExpectedLANIPs []string `json:"expectedLanIps"`
+	Message        string   `json:"message"`
+	TokenInvalid   bool     `json:"tokenInvalid,omitempty"`
+}
 
 const renewalWindowDays = 30
 
@@ -150,6 +173,23 @@ func (m *Manager) VerifyCloudflare(ctx context.Context, req CloudflareVerifyRequ
 		ResolvedIPs:    []string{},
 		ExpectedLANIPs: localIPs,
 	}
+	if aSum.HasPublicIP {
+		res.DNSWarning = fmt.Sprintf("Cloudflare A record points to a public IP (%s). VibeSync will not overwrite public DNS records with a private LAN IP; use a dedicated same-Wi-Fi LAN subdomain or update Cloudflare manually.", joinIPs(aSum.IPs))
+	} else if aSum.HasCNAME || aSum.HasAAAA || aSum.MultipleA {
+		var kinds []string
+		if aSum.HasCNAME {
+			kinds = append(kinds, "CNAME")
+		}
+		if aSum.HasAAAA {
+			kinds = append(kinds, "AAAA")
+		}
+		if aSum.MultipleA {
+			kinds = append(kinds, "multiple A records")
+		}
+		res.DNSWarning = fmt.Sprintf("Conflicting DNS records detected (%s). VibeSync will not modify this hostname automatically; update Cloudflare DNS manually.", strings.Join(kinds, ", "))
+	} else if !aSum.Found {
+		res.DNSWarning = "No Cloudflare A record exists for this hostname yet. Create a DNS-only (gray cloud) A record pointing to your Wi-Fi IP, or explicitly confirm creation for a dedicated same-Wi-Fi LAN subdomain."
+	}
 	if aSum.Proxied {
 		res.ProxyWarning = "Cloudflare proxy (orange cloud) is enabled on this A record. Switch it to DNS only (gray cloud) for direct LAN access."
 	}
@@ -161,7 +201,9 @@ func (m *Manager) VerifyCloudflare(ctx context.Context, req CloudflareVerifyRequ
 	ips, derr := lookup(dctx, cleanHost)
 	dcancel()
 	if derr != nil || len(ips) == 0 {
-		res.DNSWarning = "Hostname did not resolve locally yet. Confirm your DNS-only A record exists and check for router DNS-rebinding protection."
+		if res.DNSWarning == "" {
+			res.DNSWarning = "Hostname did not resolve locally yet. Confirm your DNS-only A record exists and check for router DNS-rebinding protection."
+		}
 	} else {
 		for _, ip := range ips {
 			s := ip.Unmap().String()
@@ -170,7 +212,7 @@ func (m *Manager) VerifyCloudflare(ctx context.Context, req CloudflareVerifyRequ
 				res.MatchesLAN = true
 			}
 		}
-		if !res.MatchesLAN {
+		if !res.MatchesLAN && res.DNSWarning == "" {
 			res.DNSWarning = fmt.Sprintf("Hostname resolved to %s instead of this PC's LAN IP (%s). Update your A record or check router DNS-rebinding.", joinIPs(res.ResolvedIPs), joinIPs(localIPs))
 		}
 	}
@@ -181,6 +223,184 @@ func (m *Manager) VerifyCloudflare(ctx context.Context, req CloudflareVerifyRequ
 		res.Message += " " + res.DNSWarning
 	}
 	return res, nil
+}
+
+// SyncARecord updates (or creates, when explicitly permitted) the configured Cloudflare DNS-only
+// A record to point to one of this host's active private IPv4 LAN addresses.
+// Public IP A records, CNAME/AAAA conflicts, multi-A records, and unconfirmed requests are refused.
+func (m *Manager) SyncARecord(ctx context.Context, req SyncARecordRequest) (SyncARecordResult, error) {
+	return m.syncARecord(ctx, req, false)
+}
+
+func (m *Manager) syncARecord(ctx context.Context, req SyncARecordRequest, autoSync bool) (SyncARecordResult, error) {
+	m.mu.Lock()
+	hostRaw := strings.TrimSpace(req.Hostname)
+	if hostRaw == "" {
+		hostRaw = m.cfg.Hostname
+	}
+	zoneRaw := strings.TrimSpace(req.CloudflareZoneID)
+	if zoneRaw == "" {
+		zoneRaw = m.cfg.CloudflareZoneID
+	}
+	tok := strings.TrimSpace(req.DNSToken)
+	if tok == "" {
+		tok = m.sec.DNSToken
+	}
+	localIPs := m.localIPsFn()
+	m.mu.Unlock()
+
+	if !autoSync && !req.ConfirmPrivateLAN {
+		return SyncARecordResult{
+			ExpectedLANIPs: localIPs,
+			Message:        ErrCFPrivateLANRequired.Error(),
+		}, ErrCFPrivateLANRequired
+	}
+	cleanHost, err := ValidateHostname(hostRaw)
+	if err != nil {
+		return SyncARecordResult{ExpectedLANIPs: localIPs, Message: err.Error()}, err
+	}
+	cleanZone, err := ValidateZoneID(zoneRaw)
+	if err != nil {
+		return SyncARecordResult{Hostname: cleanHost, ExpectedLANIPs: localIPs, Message: err.Error()}, err
+	}
+	if tok == "" {
+		return SyncARecordResult{
+			Hostname:       cleanHost,
+			ExpectedLANIPs: localIPs,
+			TokenInvalid:   true,
+			Message:        "Enter a Cloudflare API token with DNS Edit permission for this zone.",
+		}, ErrCFAuthInvalid
+	}
+	if len(localIPs) == 0 {
+		err := errors.New("No active private IPv4 LAN address was detected on this PC.")
+		return SyncARecordResult{Hostname: cleanHost, ExpectedLANIPs: localIPs, Message: err.Error()}, err
+	}
+
+	prov, err := m.buildCloudflareProvider(cleanZone, tok, cleanHost)
+	if err != nil {
+		return SyncARecordResult{Hostname: cleanHost, ExpectedLANIPs: localIPs, Message: err.Error()}, err
+	}
+	uctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	expectedSet := map[string]bool{}
+	for _, ip := range localIPs {
+		expectedSet[ip] = true
+	}
+
+	var targetIP string
+	if autoSync {
+		// In background auto-sync, read first and NEVER guess across multiple active LAN adapters
+		// or overwrite an A record that already matches ANY active local IP (e.g. Wi-Fi alongside VirtualBox).
+		aSum, verr := prov.VerifyAccess(uctx, cleanHost)
+		if verr != nil {
+			invalid := isCFAuthOrPermissionError(verr)
+			if invalid {
+				m.mu.Lock()
+				m.tokenInvalid = true
+				m.lastDNSSyncNote = verr.Error()
+				m.mu.Unlock()
+			}
+			return SyncARecordResult{OK: false, Hostname: cleanHost, ExpectedLANIPs: localIPs, TokenInvalid: invalid, Message: verr.Error()}, verr
+		}
+		if aSum.HasPublicIP || aSum.HasCNAME || aSum.HasAAAA || aSum.MultipleA || !aSum.Found {
+			msg := "Skipped automatic A-record update because the hostname is missing, public, or has conflicting DNS records."
+			m.mu.Lock()
+			m.lastDNSSyncNote = msg
+			m.mu.Unlock()
+			return SyncARecordResult{OK: true, Action: "skipped", Hostname: cleanHost, ExpectedLANIPs: localIPs, Message: msg}, nil
+		}
+		if len(aSum.IPs) == 1 && expectedSet[aSum.IPs[0]] && !aSum.Proxied {
+			return SyncARecordResult{OK: true, Action: "unchanged", Hostname: cleanHost, TargetIP: aSum.IPs[0], PreviousIPs: aSum.IPs, ExpectedLANIPs: localIPs, Message: "DNS A record already matches " + aSum.IPs[0] + " (DNS only)."}, nil
+		}
+		if len(aSum.IPs) == 1 && expectedSet[aSum.IPs[0]] && aSum.Proxied {
+			targetIP = aSum.IPs[0]
+		} else if len(localIPs) == 1 {
+			targetIP = localIPs[0]
+		} else {
+			msg := "Multiple active LAN adapters detected — skipped automatic A-record update. Choose the correct Wi-Fi IP manually in Secure Guest Access."
+			m.mu.Lock()
+			m.lastDNSSyncNote = msg
+			m.mu.Unlock()
+			return SyncARecordResult{OK: true, Action: "skipped", Hostname: cleanHost, PreviousIPs: aSum.IPs, ExpectedLANIPs: localIPs, Message: msg}, nil
+		}
+	} else {
+		targetIP = strings.TrimSpace(req.TargetIP)
+		if targetIP == "" {
+			if len(localIPs) == 1 {
+				targetIP = localIPs[0]
+			} else {
+				err := errors.New("Select which active LAN IPv4 address should be used for this hostname.")
+				return SyncARecordResult{Hostname: cleanHost, ExpectedLANIPs: localIPs, Message: err.Error()}, err
+			}
+		} else if !expectedSet[targetIP] || !isPrivateIPv4(targetIP) {
+			err := errors.New("Selected IP must match an active private IPv4 address on this PC.")
+			return SyncARecordResult{Hostname: cleanHost, ExpectedLANIPs: localIPs, Message: err.Error()}, err
+		}
+	}
+
+	upd, uerr := prov.UpdateARecord(uctx, cleanHost, targetIP, UpdateARecordOptions{
+		ConfirmPrivateLAN: autoSync || req.ConfirmPrivateLAN,
+		AllowCreate:       !autoSync && req.AllowCreate,
+		AutoSync:          autoSync,
+	})
+	if uerr != nil {
+		invalid := isCFAuthOrPermissionError(uerr)
+		m.mu.Lock()
+		if invalid {
+			m.tokenInvalid = true
+		}
+		m.lastDNSSyncNote = uerr.Error()
+		m.mu.Unlock()
+		return SyncARecordResult{
+			OK:             false,
+			Hostname:       cleanHost,
+			TargetIP:       targetIP,
+			ExpectedLANIPs: localIPs,
+			TokenInvalid:   invalid,
+			Message:        uerr.Error(),
+		}, uerr
+	}
+	msg := "DNS A record already matches " + targetIP + " (DNS only)."
+	switch upd.Action {
+	case "updated":
+		msg = "Updated DNS A record for " + cleanHost + " to " + targetIP + " (DNS only). Propagation may take a minute — click Verify Cloudflare or Test Connection to confirm local resolution."
+	case "created":
+		msg = "Created DNS-only A record for " + cleanHost + " pointing to " + targetIP + ". Propagation may take a minute — click Verify Cloudflare or Test Connection to confirm local resolution."
+	case "skipped":
+		msg = "Skipped automatic A-record update because the existing record is missing, public, or ambiguous."
+	}
+	m.mu.Lock()
+	m.tokenInvalid = false
+	m.lastDNSSyncNote = msg
+	m.mu.Unlock()
+	return SyncARecordResult{
+		OK:             true,
+		Action:         upd.Action,
+		Hostname:       cleanHost,
+		TargetIP:       targetIP,
+		PreviousIPs:    upd.Previous,
+		ExpectedLANIPs: localIPs,
+		Message:        msg,
+	}, nil
+}
+
+// syncARecordIfPrivateMismatch runs ONLY when the host explicitly opted into
+// dnsSyncMode == "cloudflare-private-lan" (default "diagnostics-only" never writes DNS).
+func (m *Manager) syncARecordIfPrivateMismatch(ctx context.Context) {
+	m.mu.Lock()
+	eligible := !m.setupBusy &&
+		m.cfg.Enabled &&
+		m.cfg.Hostname != "" &&
+		m.cfg.ProviderMode == ProviderDNS01Cloudflare &&
+		m.cfg.DNSSyncMode == DNSSyncModePrivateLAN &&
+		m.cfg.CloudflareZoneID != "" &&
+		m.sec.DNSToken != ""
+	m.mu.Unlock()
+	if !eligible {
+		return
+	}
+	_, _ = m.syncARecord(ctx, SyncARecordRequest{ConfirmPrivateLAN: true}, true)
 }
 
 func joinIPs(ips []string) string {
@@ -643,8 +863,8 @@ func (m *Manager) runScheduledRenewal(ctx context.Context) {
 		(m.nextRetryAt.IsZero() || !now.Before(m.nextRetryAt)) &&
 		((m.acmeIssuer != nil && m.cfg.CloudflareZoneID != "") || (m.acmeClient != nil && m.dnsProvider != nil))
 	m.mu.Unlock()
-	if !shouldRenew {
-		return
+	if shouldRenew {
+		_, _ = m.AttemptRenewal(ctx)
 	}
-	_, _ = m.AttemptRenewal(ctx)
+	m.syncARecordIfPrivateMismatch(ctx)
 }

@@ -1,6 +1,6 @@
 # VibeSync v1.3 Release Readiness Report (SRS v2.7.2 Audit)
 
-- **Branch**: `stable` | **Commit**: `e1b16e3a637cb0f0ffbc542062e31b2f6aee6b40` (+ uncommitted `FR-046`, `FR-199`, and `AC-101` edits)
+- **Branch**: `stable` | **Commit**: `aeeb164489bc936798b2e5a81658368f07cce2cb` (+ uncommitted `FR-090`, `FR-040`, `FR-041`, `FR-145`/`AC-062` edits)
 - **Master SRS**: `DOCUMENTATION/VibeSync_SRS_v2.7.2.docx` (`459` requirements: `FR-001..220`, `NFR-001..064`, `BR-001..047`, `AC-001..128`)
 - **Companion tracker**: `DOCUMENTATION/VibeSync_SRS_Implementation_Tracker.md`
 - **AppVersion metadata**: `0.1.0` (`Channel = "stable"`, untouched during this read-only audit)
@@ -11,17 +11,17 @@
 
 | Metric | Formula | Result |
 |---|---|---:|
-| **Strict Completion** | `IMPLEMENTED_AND_TESTED / 459` | **272 / 459 (59.3%)** |
-| **Code-Complete Progress** | `(IT + INT) / 459` | **352 / 459 (76.7%)** |
+| **Strict Completion** | `IMPLEMENTED_AND_TESTED / 459` | **274 / 459 (59.7%)** |
+| **Code-Complete Progress** | `(IT + INT) / 459` | **357 / 459 (77.8%)** |
 | **Any Implementation Started** | `(IT + INT + PI) / 459` | **373 / 459 (81.3%)** |
-| **Core Non-Helper Strict** *(excl. 82 Systems A/B items)* | `IT_core / 377` | **272 / 377 (72.1%)** |
-| **Core Non-Helper Code-Complete** | `(IT_core + INT_core) / 377` | **352 / 377 (93.4%)** |
+| **Core Non-Helper Strict** *(excl. 82 Systems A/B items)* | `IT_core / 377` | **274 / 377 (72.7%)** |
+| **Core Non-Helper Code-Complete** | `(IT_core + INT_core) / 377` | **357 / 377 (94.7%)** |
 
 | Status | Count | % of 459 |
 |---|---:|---:|
-| `IMPLEMENTED_AND_TESTED` | 272 | 59.3% |
-| `IMPLEMENTED_BUT_NOT_FULLY_TESTED` | 80 | 17.4% |
-| `PARTIALLY_IMPLEMENTED` | 21 | 4.6% |
+| `IMPLEMENTED_AND_TESTED` | 274 | 59.7% |
+| `IMPLEMENTED_BUT_NOT_FULLY_TESTED` | 83 | 18.1% |
+| `PARTIALLY_IMPLEMENTED` | 16 | 3.5% |
 | `NOT_IMPLEMENTED` | 85 | 18.5% |
 | `BLOCKED` | 1 | 0.2% |
 | `NOT_APPLICABLE` | 0 | 0.0% |
@@ -35,17 +35,17 @@
 - **Multilingual Audio, Four-Mode Permissions & Option A (v2.7.2)**: Host-only `disable-both`, `audio-only`, `subtitles-only` (default), `enable-both`; shared video + separate audio renditions; `Audio for Everyone` vs `My Audio` / `Follow Room Default`; Option A lock/unlock clearing overrides atomically; raw multi-track `/api/movie/` denied with `403` when audio overrides are disallowed; synchronized embedded SRT/VTT/ASS-plain & local-only SRT/VTT.
 - **Optional Secure HTTPS Base & Mode Picker (3B.2)**: Default `Offline LAN` vs optional `Secure HTTPS` with accessible `?` popovers, bundled PDF guide, DPAPI local secret protection, Argon2id + AES-256-GCM encrypted backup export/import, non-secret shareable profile export/import, custom Cloudflare DNS-01 provider (DNS Write-only), Lego v5 embedded ACME, IPv4/authoritative DNS propagation check (`dns_check.go`), per-response deadline extension, and anti-spoofing multicast conflict checks.
 - **Security Hardening (v2.7 Phase 1B)**: `sameOriginRead`, loopback `.Unmap()` + port check, host-before-quota ordering, `playback-error` cooldown, `403` enforcement on guest/pending/rejected/cross-room requests, XSS/invite sanitization (`3/3` integration tests passing).
-- **Independent Notification Chime Volume (`FR-046`, uncommitted on `stable`)**: Accessible `0–100%` range slider (`step="5"`, `aria-label`, `aria-valuetext`, `<output>`) independent of mute toggle, movie volume, seek, and voice/deafen/mic state (`notificationAudio.ts`, `Notifications.tsx`, `notifications.css`); persists in `sessionStorage` matching existing mute convention; capture-phase `window` `AudioContext` unlock fix for gestures inside `.movie-controls` / `.notification-panel`; low-volume exponential ramp floor. Verified by `tests/unit/notifications.test.mjs` (`3/3`) and `verify_notification_volume.cjs` (`6/6`, Web Audio peak gain spy + keyboard + reload + mute independence + `360x740` mobile check).
-- **Embedded Subtitle Classification & Unsupported Disclosure (`FR-199` / `AC-101`, uncommitted on `stable`)**: Classifies embedded subtitle tracks as `text`, `styled`, `bitmap` (`PGS`/`VOBSUB`/`DVBSUB`/`XSUB`), or `unsupported` without spawning FFmpeg for unsupported tracks or shifting/renumbering supported indices (`subtitles.go`, `movie.go`, `subtitles.ts`, `SubtitleMenu.tsx`, `MoviePlayer.tsx`, `movie.css`); renders disabled unsupported items, ASS/SSA plain-text notice, and bitmap-only meta-line disclosure while keeping `Off` and local `SRT/VTT` usable and emitting zero false warnings. Verified by `TestSubtitleHintAndBitmapClassification`, `tests/unit/subtitles.test.mjs`, and `verify_subtitles_fr199.cjs` (`4/4`, desktop keyboard + `390x844`/`360x740` mobile). *(Physical phone check and real PGS/VobSub MKV fixture remain pending — `AC-101` stays `IMPLEMENTED_BUT_NOT_FULLY_TESTED`.)*
+- **Independent Notification Chime Volume (`FR-046`, committed at `aeeb164`)**: Accessible `0–100%` range slider (`step="5"`, `aria-label`, `aria-valuetext`, `<output>`) independent of mute toggle, movie volume, seek, and voice/deafen/mic state (`notificationAudio.ts`, `Notifications.tsx`, `notifications.css`); persists in `sessionStorage` matching existing mute convention; capture-phase `window` `AudioContext` unlock fix for gestures inside `.movie-controls` / `.notification-panel`; low-volume exponential ramp floor. Verified by `tests/unit/notifications.test.mjs` (`3/3`) and `verify_notification_volume.cjs` (`6/6`, Web Audio peak gain spy + keyboard + reload + mute independence + `360x740` mobile check).
+- **Embedded Subtitle Classification & Unsupported Disclosure (`FR-199` / `AC-101`, committed at `aeeb164`)**: Classifies embedded subtitle tracks as `text`, `styled`, `bitmap` (`PGS`/`VOBSUB`/`DVBSUB`/`XSUB`), or `unsupported` without spawning FFmpeg for unsupported tracks or shifting/renumbering supported indices (`subtitles.go`, `movie.go`, `subtitles.ts`, `SubtitleMenu.tsx`, `MoviePlayer.tsx`, `movie.css`); renders disabled unsupported items, ASS/SSA plain-text notice, and bitmap-only meta-line disclosure while keeping `Off` and local `SRT/VTT` usable and emitting zero false warnings. Verified by `TestSubtitleHintAndBitmapClassification`, `tests/unit/subtitles.test.mjs`, and `verify_subtitles_fr199.cjs` (`4/4`, desktop keyboard + `390x844`/`360x740` mobile). *(Physical phone check and real PGS/VobSub MKV fixture remain pending — `AC-101` stays `IMPLEMENTED_BUT_NOT_FULLY_TESTED`.)*
+- **Independent Local Microphone Transmit Gain (`FR-090`, uncommitted on `stable`, `IMPLEMENTED_BUT_NOT_FULLY_TESTED`)**: Web Audio `MediaStreamAudioSourceNode → GainNode → MediaStreamAudioDestinationNode` pipeline (`0–200%`, `step="5"`, `100%` unity default, 15ms linear ramp de-zippering) with `sessionStorage` persistence (`vibesync.voice.micGain`), accessible slider + conditional `Reset` button, zero-renegotiation hot-swap on device switching, `AudioContext` cleanup on mic off/unmount, and safe raw-track fallback if Web Audio is unavailable/suspended. Verified by `tests/unit/voice.test.mjs` (`+3` unit tests) and `verify_mic_gain.cjs` (`8/8`, real WebRTC remote RMS scaling `0%=0.0000`, `50%=0.1068`, `100%=0.2090`, `200%=0.4384`, mute/deafen/movie/chime/remote-volume isolation, device switch, lifecycle/reload, plain HTTP LAN hiding, `360x740` mobile). *(Physical human microphone/speech clipping/echo-cancellation/speaker mix checks remain pending.)*
+- **Personal Floating/Docked Chat & Idle Dimming (`FR-040` / `FR-041`, uncommitted on `stable`)**: Keeps Milestone 3A.2's docked desktop right-side / mobile bottom-sheet default while adding a personal `Float` / `Dock` header toggle (`sessionStorage` layout + clamped position), draggable viewport-clamped floating panel (defaults top-right `y=68px` clear of `Fullscreen` & bottom controls), resize/fullscreen re-clamping, Escape-to-launcher minimizing, and smooth active/idle dimming (`4s` timeout, `0.62` floating / `0.78` docked idle → `1.00` on hover/focus/typing/incoming message) without ever pausing playback (`Chat.tsx`, `chatUtils.ts`, `chat.css`, `room.css`, `main.tsx`). Verified by `tests/unit/Chat.test.mjs` (`+2` tests), `verify_chat_polish.cjs` (`6/6`), and `verify_3a2.cjs` (`7/7`).
+- **Cloudflare DNS A-Record Sync on LAN IP Change (`FR-145` / `AC-062`, uncommitted on `stable`, `IMPLEMENTED_BUT_NOT_FULLY_TESTED`, DNS-safety audited)**: Defaults to **`diagnostics-only`** (never auto-writes DNS unless the host explicitly opts into `cloudflare-private-lan`). Strictly protects public IP A records (`ErrCFPublicRecordProtected` in both manual and auto modes), detects and refuses `CNAME`/`AAAA`/multiple-`A` conflicts (`ErrCFARecordConflict`), requires `confirmPrivateLan: true` (plus `allowCreate: true` for missing records), avoids guessing across multi-NIC hosts (never overwrites an A record matching any active local IP), provides explicit LAN-adapter selection, and never fakes `matchesLan: true` prior to DNS propagation (`config.go`, `cloudflare.go`, `acme.go`, `manager.go`, `server/{http,secure}.go`, `SecureAccess.tsx`, `secureUtils.ts`). Verified by `TestCloudflareUpdateARecordAndManagerSync`, `server/secure_test.go` (`-race`), and `verify_secure_access.cjs`. *(Live Cloudflare API & real DHCP LAN IP change drill remain pending.)*
 
 ## 3. Partially Completed Capabilities (Code Gaps Remaining)
 
 | Area | SRS IDs | Gap |
 |---|---|---|
 | **System A installer consent** | `FR-047`, `FR-163`, `BR-028`, `AC-074` | Inno Setup `VibeSync.iss` enforces mandatory consent, but portable/no-installer first-run consent UI and runtime helper engine do not exist. |
-| **Local mic gain control** | `FR-090` | Movie, remote voice, and notification-chime volume controls (`FR-046`) exist; local mic transmit-gain slider remains missing (`FR-090` untouched). |
-| **Chat layout / idle opacity** | `FR-040`, `FR-041` | 3A.2 docks chat right-side (`>=960px`) / bottom sheet (`<960px`); floating drag disabled there and idle opacity dimming is not implemented. |
-| **Cloudflare A-record auto-update** | `FR-145`, `AC-062` | Cert renewal (`StartRenewalScheduler`) & GET-only A-record mismatch warnings exist; no automated A-record PUT/PATCH update on LAN IP change. |
 | **Optional QR code** | `FR-003` | Join code and link work; optional QR presentation is not implemented. |
 | **Container coverage** | `FR-017` | MP4/M4V/WebM/MKV supported; AVI/legacy formats and video transcoding are not implemented. |
 | **Endurance & pressure coverage** | `FR-206`, `NFR-057`, `BR-042`, `AC-116` | Only 181s real-time combined run completed (`p2_22m.mkv` 22.4 Mbps at 256/512/1024 MiB); 45/70 Mbps fixtures absent and 2–3h unattended run not executed. |
@@ -69,12 +69,13 @@
 
 - [ ] **POCO X7 Android Chrome (Wi-Fi)**: Offline LAN & Secure HTTPS (`watch.teamdatabreach.cv:8443`) — `Adbhut`, `SignalS02E01`, `Tere.Ishk.Mein` long-seek timing, seek-bar scrubbing, touch fullscreen auto-hide/wake, pinch-to-zoom, multilingual audio, `Follow Room Default` vs `My Audio`, Option A lock/unlock + reconnect (`AC-115`, `AC-125`, `AC-128`).
 - [ ] **iPhone Safari & macOS Safari**: Direct MP4, HLS compat/native fallback, alternate audio tracks, invite join, HTTPS without CA install (`FR-012`, `FR-065`, `FR-196`, `AC-059`, `AC-099`).
-- [ ] **Real Human Voice Chat**: 2–3 real participants speaking over Wi-Fi — mic mute, echo cancellation, speaking indicator, per-person volume, deafen, selective listening, unplug/reconnect (`FR-022`, `FR-027`, `FR-089..099`, `AC-033..036`).
+- [ ] **Real Human Voice Chat**: 2–3 real participants speaking over Wi-Fi — mic mute, echo cancellation, speaking indicator, per-person volume, deafen, selective listening, unplug/reconnect, and local microphone transmit gain (`0%`/`50%`/`100%`/`200%` headroom, clipping, AGC interaction, and four-way audio mix independence) (`FR-022`, `FR-027`, `FR-089..099`, `AC-033..036`).
 - [ ] **Real Webcams**: Live hardware camera start/stop, camera switching, `Hide All` / `Show Selected` bandwidth drop, fullscreen drag/resize (`FR-023..028`, `FR-102..116`, `AC-009`, `AC-037..040`).
 - [ ] **Dual Physical Audio Outputs**: Headphones vs speakers `setSinkId` switch & unplug fallback (`FR-101`).
 - [ ] **Windows Host OS Checks**: Physical-keyboard `Escape` in native Wails fullscreen (`AC-047`), real OS default browser launch from `Open in Browser` (`FR-071`), PC reboot domain config persistence (`AC-052`).
 - [ ] **Notification Chime Audibility (`FR-046`)**: Verify real laptop/phone speaker audibility at 0%, intermediate, and 100% chime volume plus mute/unmute independence (automated tests used Web Audio spies).
 - [ ] **Real Bitmap Subtitle Fixture & Phone Check (`FR-199` / `AC-101`)**: Test a real MKV containing PGS/VobSub/DVBSUB tracks plus physical POCO X7 / iPhone Safari subtitle menu disclosure.
+- [ ] **Real Cloudflare DNS & Renewal Drill (`FR-145` / `AC-062`)**: Test manual `Update DNS A Record` and DHCP LAN IP change auto-heal against a live Cloudflare DNS-only zone plus a real renewal window.
 - [ ] **Offline Hotspot & Packet Capture**: Internet OFF after room creation (`AC-001`, `AC-014`, `AC-066`), concurrent internet (`AC-015`), WAN-cut mid-HTTPS room (`AC-072`, `NFR-044`), Wireshark LAN-only verification (`AC-016`), DNS-rebinding router check (`FR-139`).
 
 ## 7. Security & Endurance Gates
@@ -83,9 +84,9 @@
 |---|---|---|
 | Host/guest/pending/rejected/cross-room auth | **PASS (automated)** | `v2_7_phase1_hardening_results.md`, `server/auth_audit_test.go`, `desktop/auth_audit_test.go`, `verify_client_trust.cjs` |
 | XSS / invite / secret redaction | **PASS (automated)** | `xss_and_invite_security.test.mjs` (`3/3`), `dns_check_test.go`, `secure_test.go` |
-| Go race detector (`-race`) | **PASS (rerun)** | `10/10` packages PASS on `e1b16e3`; `go vet ./...` (`EXIT=0`) + `compat` (`5.547s`), `room` (`1.929s`), `logs` (`1.713s`), `server` (`6.501s`) PASS with `VIBESYNC_FFMPEG_DIR` on uncommitted `FR-046`/`FR-199` edits |
-| Frontend unit & build | **PASS (rerun)** | `105/105` unit tests PASS (`1592.8ms`), `tsc --noEmit && vite build` PASS (`529ms`) |
-| `FR-046` & `FR-199`/`AC-101` E2E | **PASS (rerun)** | `verify_notification_volume.cjs` (`6/6`), `verify_compact_ui.cjs`, `verify_room_controls.cjs`, `verify_subtitles_fr199.cjs` (`4/4`) all exited `0` (`STRAY=0`); earlier `verify_3a2.cjs` (`7/7`) PASS after `FR-046` rebuild |
+| Go race detector (`-race`) | **PASS (rerun)** | `go vet ./...` (`EXIT=0`) + `secure` (`27.209s`), `server` (`6.963s`), `room` (`1.824s`), `compat` (`5.891s`), `logs` (`1.524s`) PASS with `VIBESYNC_FFMPEG_DIR` |
+| Frontend unit & build | **PASS (rerun)** | `110/110` unit tests PASS (`802.55ms`), `tsc --noEmit && vite build` PASS (`347ms`), desktop rebuild `EXIT=0` |
+| Combined batch E2E | **PASS (final sweep)** | `verify_room_controls.cjs` (`5/5` consecutive PASS, `EXIT_RC1..RC5=0`), `verify_chat_polish.cjs` (`6/6`), `verify_secure_access.cjs`, `verify_mic_gain.cjs` (`8/8`), `verify_notification_volume.cjs` (`6/6`), `verify_subtitles_fr199.cjs` (`4/4`), `verify_3a2.cjs` (`7/7`), `verify_compact_ui.cjs` all exited `0` (`STRAY=0`); earlier `FR-090` batch: `voice-test.cjs` (`EXIT_VT=0`), `verify_3b1.cjs` (`4/5` core PASS; pre-existing HTTPS `Guest link` mismatch) |
 | High-bitrate Stage 6 cache stress (`256/512/1024 MiB`) | **PARTIAL** | `p2_22m.mkv` (`22.4 Mbps`) PASS; `45/70 Mbps` multi-rendition fixtures missing on disk |
 | Full 2–3-hour real-time endurance | **BLOCKED / NOT TESTED** | Only `181s` bounded run executed (`maxSyncSpreadSec: 0`, `leftoverCacheBytes: 0`) |
 | 10/20/50-participant physical LAN benchmark | **NOT TESTED** | Simulated HTTP rate-limit test only |
@@ -94,7 +95,7 @@
 ## 8. Recommended Next Development Order
 
 1. **Physical-Device Verification Milestone** (zero new coding required): Execute the checklist in Section 6 on POCO X7, iPhone Safari, real mics/webcams, dual audio outputs, physical Escape, hotspot WAN-off, and Wireshark packet capture; fix only real defects discovered.
-2. **Targeted Core Polish (Small Code Gaps)**: Optionally add local mic gain slider (`FR-090`, untouched) and optional QR code (`FR-003`) if desired for v1.3 (`FR-046` and `FR-199` automated scope is now complete; `AC-101` awaits real bitmap MKV fixture + physical phone check).
+2. **Targeted Core Polish (Small Code Gaps)**: Optionally add optional QR code (`FR-003`) if desired for v1.3 (`FR-046` and `FR-199` automated scope complete at `aeeb164`; `FR-090` automated scope complete and awaiting real human mic/speaker verification alongside `AC-101`).
 3. **Endurance & High-Bitrate Validation**: Supply >=180-minute subtitled movie + 45/70 Mbps multi-rendition fixtures; run `run_endurance.cjs --minutes 180` and `VIBESYNC_STRESS=1` (`AC-104`, `AC-105`).
 4. **Public Beta Packaging & Signing Readiness**: Build minimal LGPLv3 FFmpeg + notices, complete license/patent review, generate offline Ed25519 root key (`root-2026-1`), configure Authenticode & GitHub Environment `release`, and run clean-VM installer validation (`BR-042`, `AC-116`).
 5. **Multi-Device LAN Scaling Benchmarks** (`2/5/10/20` real devices) before claiming any capacity envelope.

@@ -1,13 +1,22 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { Member, PlaybackCommand, View, VoiceAck, VoiceHandler, VoiceSignal } from './client'
 import { resolveEffectiveVoiceVolume, type ListeningMode, type VoiceMixPreferences } from './mediaSlots'
 import {
+  DEFAULT_MIC_GAIN,
+  MAX_MIC_GAIN,
+  MIC_GAIN_STEP,
+  MIN_MIC_GAIN,
   bufferPendingIce,
+  clampMicGain,
+  formatMicGain,
   iceQueueKey,
   isAudioOutputSelectionSupported,
   isValidIceInit,
   isValidSdpInit,
+  loadMicGain,
+  micGainFactor,
   resolveAudioOutputFallback,
+  saveMicGain,
   supportsMediaElementVolume,
   toggleSelectiveSpeaker,
   voiceErrorMessage,
@@ -15,6 +24,72 @@ import {
   type VoiceRole,
 } from './voiceUtils'
 import './voice.css'
+
+type MicGainPipeline = {
+  ctx: AudioContext
+  source: MediaStreamAudioSourceNode
+  gain: GainNode
+  destination: MediaStreamAudioDestinationNode
+  stream: MediaStream
+  track: MediaStreamTrack
+  rawTrack: MediaStreamTrack
+}
+
+function applyMicGainToNode(pipeline: MicGainPipeline, percent: number): void {
+  const { ctx, gain } = pipeline
+  const target = micGainFactor(percent)
+  const param = gain.gain
+  const now = ctx.currentTime
+  if (ctx.state === 'running' && typeof param.linearRampToValueAtTime === 'function') {
+    param.cancelScheduledValues(now)
+    param.setValueAtTime(param.value, now)
+    param.linearRampToValueAtTime(target, now + 0.015)
+  } else {
+    param.value = target
+  }
+}
+
+function createMicGainPipeline(rawStream: MediaStream, percent: number): MicGainPipeline | null {
+  if (typeof AudioContext === 'undefined') return null
+  const rawTrack = rawStream.getAudioTracks()[0]
+  if (!rawTrack) return null
+  let ctx: AudioContext | null = null
+  try {
+    ctx = new AudioContext()
+    if (
+      typeof ctx.createMediaStreamSource !== 'function' ||
+      typeof ctx.createGain !== 'function' ||
+      typeof ctx.createMediaStreamDestination !== 'function'
+    ) {
+      void ctx.close().catch(() => {})
+      return null
+    }
+    const source = ctx.createMediaStreamSource(rawStream)
+    const gain = ctx.createGain()
+    const destination = ctx.createMediaStreamDestination()
+    gain.gain.value = micGainFactor(percent)
+    source.connect(gain).connect(destination)
+    const track = destination.stream.getAudioTracks()[0]
+    if (!track) {
+      source.disconnect()
+      gain.disconnect()
+      void ctx.close().catch(() => {})
+      return null
+    }
+    return { ctx, source, gain, destination, stream: destination.stream, track, rawTrack }
+  } catch {
+    void ctx?.close().catch(() => {})
+    return null
+  }
+}
+
+function teardownMicGainPipeline(pipeline: MicGainPipeline | null): void {
+  if (!pipeline) return
+  try { pipeline.source.disconnect() } catch { /* Already disconnected. */ }
+  try { pipeline.gain.disconnect() } catch { /* Already disconnected. */ }
+  try { pipeline.track.stop() } catch { /* Already stopped. */ }
+  void pipeline.ctx.close().catch(() => {})
+}
 
 const DEFAULT_MIX: VoiceMixPreferences = {
   mode: 'normal',
@@ -59,6 +134,8 @@ export function useVoice(options: {
 
   const [micOn, setMicOn] = useState(false)
   const [micBusy, setMicBusy] = useState(false)
+  const [micGain, setMicGainState] = useState<number>(() => loadMicGain())
+  const [micGainActive, setMicGainActive] = useState(false)
   const [mix, setMix] = useState<VoiceMixPreferences>(DEFAULT_MIX)
   const [error, setError] = useState('')
   const [outputNotice, setOutputNotice] = useState('')
@@ -74,6 +151,8 @@ export function useVoice(options: {
   const [speakingIds, setSpeakingIds] = useState<Record<string, boolean>>({})
 
   const localStreamRef = useRef<MediaStream | null>(null)
+  const txPipelineRef = useRef<MicGainPipeline | null>(null)
+  const micGainRef = useRef(micGain)
   const sendPeersRef = useRef<Map<string, PeerEntry>>(new Map())
   const nextNegotiation = useRef(0)
   const recvPeersRef = useRef<Map<string, PeerEntry>>(new Map())
@@ -91,6 +170,7 @@ export function useVoice(options: {
   const speakCtxRef = useRef<AudioContext | null>(null)
 
   micOnRef.current = micOn
+  micGainRef.current = micGain
   mixRef.current = mix
 
   const updatePeerStatus = useCallback((id: string, status: PeerLinkStatus) => {
@@ -180,6 +260,9 @@ export function useVoice(options: {
     for (const peerId of Array.from(sendPeersRef.current.keys())) {
       closeSendPeer(peerId, notifyServer)
     }
+    teardownMicGainPipeline(txPipelineRef.current)
+    txPipelineRef.current = null
+    setMicGainActive(false)
     const stream = localStreamRef.current
     if (stream) {
       for (const track of stream.getTracks()) track.stop()
@@ -218,7 +301,7 @@ export function useVoice(options: {
   }, [])
 
   const createSendPeer = useCallback(async (peerId: string) => {
-    const stream = localStreamRef.current
+    const stream = txPipelineRef.current?.stream ?? localStreamRef.current
     if (!stream || sendPeersRef.current.has(peerId)) return
     const pc = new RTCPeerConnection(RTC_CONFIG)
     const entry: PeerEntry = { pc, status: 'connecting', negotiation: ++nextNegotiation.current }
@@ -570,7 +653,8 @@ export function useVoice(options: {
           }
           next[id] = Math.sqrt(sum / entry.data.length) > 0.03
         }
-        if (hasLocal && selfId && localStreamRef.current) check('__self__', selfId, localStreamRef.current)
+        const selfStream = txPipelineRef.current?.stream ?? localStreamRef.current
+        if (hasLocal && selfId && selfStream) check('__self__', selfId, selfStream)
         for (const [peerId, stream] of remoteEntries) {
           if (resolveEffectiveVoiceVolume(mixRef.current, peerId) > 0 && canReceive) {
             check(peerId, peerId, stream)
@@ -632,12 +716,32 @@ export function useVoice(options: {
         stream.getTracks().forEach(t => t.stop())
         throw new Error('No audio track returned by microphone.')
       }
+      let pipeline = createMicGainPipeline(stream, micGainRef.current)
+      if (pipeline && pipeline.ctx.state === 'suspended') {
+        await pipeline.ctx.resume().catch(() => {})
+      }
+      if (version !== captureVersion.current) {
+        teardownMicGainPipeline(pipeline)
+        stream.getTracks().forEach(t => t.stop())
+        return false
+      }
+      if (pipeline && pipeline.ctx.state !== 'running') {
+        // Fall back to raw track if Web Audio cannot run rather than transmitting silence.
+        teardownMicGainPipeline(pipeline)
+        pipeline = null
+      }
       track.onended = () => {
         stopLocalMic(true, 'Microphone disconnected.')
         void refreshDevices()
       }
       localStreamRef.current = stream
+      txPipelineRef.current = pipeline
       track.enabled = true
+      if (pipeline) {
+        pipeline.track.enabled = true
+        applyMicGainToNode(pipeline, micGainRef.current)
+      }
+      setMicGainActive(Boolean(pipeline))
       setMicOn(true)
       setMix(prev => ({ ...prev, micMuted: false }))
       activation.current = crypto.randomUUID?.() ?? `${Date.now()}`
@@ -670,9 +774,18 @@ export function useVoice(options: {
     setMix(prev => {
       const nextMuted = !prev.micMuted
       for (const t of stream.getAudioTracks()) t.enabled = !nextMuted
+      if (txPipelineRef.current) txPipelineRef.current.track.enabled = !nextMuted
       return { ...prev, micMuted: nextMuted }
     })
   }, [micOn])
+
+  const setMicGain = useCallback((percent: number) => {
+    const next = clampMicGain(percent)
+    micGainRef.current = next
+    setMicGainState(next)
+    saveMicGain(next)
+    if (txPipelineRef.current) applyMicGainToNode(txPipelineRef.current, next)
+  }, [])
 
   const switchDevice = useCallback(async (deviceId: string) => {
     setSelectedDeviceId(deviceId)
@@ -693,14 +806,26 @@ export function useVoice(options: {
       if (!nextTrack || localStreamRef.current !== previous) return
       nextTrack.enabled = !mixRef.current.micMuted
       nextTrack.onended = () => { stopLocalMic(true, 'Microphone disconnected.'); void refreshDevices() }
-      for (const entry of sendPeersRef.current.values()) {
-        const sender = entry.pc.getSenders().find(s => s.track?.kind === 'audio')
-        if (sender) await sender.replaceTrack(nextTrack)
+      const pipe = txPipelineRef.current
+      if (pipe) {
+        // Hot-swap the source node into the live GainNode so peers keep the same track and gain.
+        const nextSource = pipe.ctx.createMediaStreamSource(nextStream)
+        nextSource.connect(pipe.gain)
+        try { pipe.source.disconnect() } catch { /* Already disconnected. */ }
+        pipe.source = nextSource
+        pipe.rawTrack = nextTrack
+        pipe.track.enabled = !mixRef.current.micMuted
+        applyMicGainToNode(pipe, micGainRef.current)
+      } else {
+        for (const entry of sendPeersRef.current.values()) {
+          const sender = entry.pc.getSenders().find(s => s.track?.kind === 'audio')
+          if (sender) await sender.replaceTrack(nextTrack)
+        }
+        if (localStreamRef.current !== previous) return
+        analysersRef.current.get('__self__')?.source.disconnect()
+        analysersRef.current.delete('__self__')
       }
-      if (localStreamRef.current !== previous) return
       previous.getTracks().forEach(t => t.stop())
-      analysersRef.current.get('__self__')?.source.disconnect()
-      analysersRef.current.delete('__self__')
       localStreamRef.current = nextStream
     } catch (err) {
       setError(voiceErrorMessage(err, true))
@@ -750,6 +875,8 @@ export function useVoice(options: {
     micOn,
     micBusy,
     micMuted: mix.micMuted,
+    micGain,
+    micGainActive,
     canSend,
     canReceive,
     globalEnabled: voiceState?.enabled !== false,
@@ -770,6 +897,7 @@ export function useVoice(options: {
     speakingIds,
     toggleMic,
     toggleMicMute,
+    setMicGain,
     switchDevice,
     switchOutput,
     handleOutputFallback,
@@ -858,8 +986,10 @@ export function VoiceSettingsSection({ state, isHost, disabled, onSendPlayback }
   disabled: boolean
   onSendPlayback: (command: PlaybackCommand) => boolean
 }) {
+  const micGainId = useId()
   const others = state.members.filter(m => m.id !== state.selfId)
   const activeSet = new Set(state.activeSpeakers)
+  const micGainText = formatMicGain(state.micGain, state.micMuted, state.micOn)
   return <div className="voice-settings">
     {!state.micSupported && <p className="voice-note">Microphone capture requires a trusted Secure HTTPS origin on LAN browsers. You can still listen and adjust participant volumes.</p>}
     {!state.canReceive && <p className="voice-note" role="status">Voice receiving is restricted by the host.</p>}
@@ -880,6 +1010,42 @@ export function VoiceSettingsSection({ state, isHost, disabled, onSendPlayback }
           {state.devices.map((d, idx) => <option key={d.deviceId || idx} value={d.deviceId}>{d.label || `Microphone ${idx + 1}`}</option>)}
         </select>
       </label>
+    </div>}
+
+    {state.micSupported && <div className="voice-device voice-mic-gain">
+      <div className="voice-gain-header">
+        <label htmlFor={micGainId}>Microphone transmit gain</label>
+        <output htmlFor={micGainId} data-testid="mic-gain-value">{micGainText}</output>
+      </div>
+      <div className="voice-gain-row">
+        <input
+          id={micGainId}
+          data-testid="mic-gain-slider"
+          type="range"
+          min={MIN_MIC_GAIN}
+          max={MAX_MIC_GAIN}
+          step={MIC_GAIN_STEP}
+          value={state.micGain}
+          disabled={state.micOn && !state.micGainActive}
+          aria-label="Microphone transmit gain"
+          aria-valuetext={micGainText}
+          onChange={e => state.setMicGain(Number(e.target.value))}
+        />
+        {state.micGain !== DEFAULT_MIC_GAIN && (
+          <button
+            type="button"
+            className="voice-gain-reset"
+            aria-label="Reset microphone transmit gain to 100%"
+            disabled={state.micOn && !state.micGainActive}
+            onClick={() => state.setMicGain(DEFAULT_MIC_GAIN)}
+          >
+            Reset
+          </button>
+        )}
+      </div>
+      {state.micOn && !state.micGainActive && (
+        <small className="voice-note" role="status">Transmit gain adjustment is unavailable in this browser; sending raw microphone level.</small>
+      )}
     </div>}
 
     <div className="voice-device">

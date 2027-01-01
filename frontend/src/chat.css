@@ -11,6 +11,37 @@
   border: 1px solid #2b3432;
   border-radius: 14px;
   overflow: hidden;
+  transition: opacity .28s ease, background-color .28s ease, box-shadow .28s ease;
+}
+.chat-panel.chat-idle {
+  opacity: .78;
+}
+.chat-panel.chat-floating {
+  position: fixed;
+  width: min(340px, calc(100vw - 16px));
+  height: min(420px, calc(100dvh - 190px));
+  min-height: 220px;
+  right: 12px;
+  top: 68px;
+  bottom: auto;
+  background: #17201fee;
+  border-color: #35433d;
+  box-shadow: 0 14px 38px #000a;
+  z-index: 210;
+  backdrop-filter: blur(8px);
+}
+.chat-panel.chat-floating.chat-idle {
+  opacity: .62;
+}
+.chat-panel.chat-floating .chat-heading {
+  cursor: grab;
+  touch-action: none;
+}
+.chat-panel.chat-floating.chat-dragging .chat-heading {
+  cursor: grabbing;
+}
+.chat-panel:hover, .chat-panel:focus-within {
+  opacity: 1;
 }
 .chat-heading {
   display: flex;
@@ -24,7 +55,9 @@
   flex: none;
 }
 .chat-heading h2 { margin: 0; font-size: 16px; letter-spacing: -.02em }
+.chat-heading-actions { display: inline-flex; align-items: center; gap: 6px; flex: none }
 .chat-heading button { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; font-size: 18px; line-height: 1 }
+.chat-heading button.chat-layout-btn { width: auto; height: 28px; padding: 0 9px; font-size: 11.5px; font-weight: 600; border-radius: 8px; line-height: 1 }
 .chat-status { margin: 0; padding: 8px 12px; font-size: 12px; color: #b1bfb6; background: #101716; border-bottom: 1px solid #2b3432 }
 .chat-list-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column }
 .chat-messages {
@@ -72,7 +105,7 @@
 .chat-form button { padding: 9px 14px; font-size: 13px; flex: none }
 .chat-member-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center }
 @media (max-width: 959px) {
-  .chat-panel {
+  .chat-panel:not(.chat-floating) {
     position: fixed;
     left: max(8px, env(safe-area-inset-left));
     right: max(8px, env(safe-area-inset-right));
@@ -87,9 +120,13 @@
     z-index: 205;
     backdrop-filter: blur(8px);
   }
+  .chat-panel.chat-floating {
+    width: min(320px, calc(100vw - 16px));
+    height: min(46dvh, 340px);
+  }
 }
 @media (max-width: 959px) and (max-height: 540px) {
-  .chat-panel {
+  .chat-panel:not(.chat-floating) {
     bottom: calc(64px + env(safe-area-inset-bottom));
     height: min(62dvh, 270px);
   }

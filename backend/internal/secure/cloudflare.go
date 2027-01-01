@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ const (
 	cfCleanupTimeout         = 15 * time.Second
 	maxCFResponseBytes       = 256 * 1024
 	cfTXTComment             = "vibesync-acme-dns01"
+	cfARecordComment         = "vibesync-lan-a-record"
 	cfMaxRetries             = 3
 )
 
@@ -32,7 +34,11 @@ var (
 	ErrCFZoneNotFound     = errors.New("Cloudflare Zone ID was not found or is not accessible by this token.")
 	ErrCFRateLimited      = errors.New("Cloudflare API rate limit reached. Wait briefly and retry.")
 	ErrCFUnavailable      = errors.New("Cloudflare API is temporarily unavailable.")
-	ErrCFChallengeScope   = errors.New("ACME challenge hostname does not match the configured VibeSync hostname.")
+	ErrCFChallengeScope        = errors.New("ACME challenge hostname does not match the configured VibeSync hostname.")
+	ErrCFARecordConflict       = errors.New("Conflicting DNS records exist (CNAME, AAAA, or multiple A records). Update DNS manually in Cloudflare.")
+	ErrCFPublicRecordProtected = errors.New("Refusing to overwrite a public IP A record with a private LAN IP. Use a dedicated same-Wi-Fi LAN subdomain or update Cloudflare DNS manually.")
+	ErrCFARecordMissing        = errors.New("No A record exists for this hostname. Explicitly confirm creation if this is a dedicated same-Wi-Fi LAN subdomain.")
+	ErrCFPrivateLANRequired    = errors.New("Confirm that this dedicated hostname is for same-Wi-Fi LAN access only before updating its A record.")
 )
 
 // CloudflareOptions configures the custom DNS Write-only Cloudflare DNS-01 provider.
@@ -48,9 +54,36 @@ type CloudflareOptions struct {
 
 // CloudflareARecordSummary reports non-secret A-record diagnostics for LAN setup verification.
 type CloudflareARecordSummary struct {
-	Found   bool     `json:"found"`
-	IPs     []string `json:"ips,omitempty"`
-	Proxied bool     `json:"proxied,omitempty"`
+	Found        bool     `json:"found"`
+	IPs          []string `json:"ips,omitempty"`
+	Proxied      bool     `json:"proxied,omitempty"`
+	HasPublicIP  bool     `json:"hasPublicIp,omitempty"`
+	HasPrivateIP bool     `json:"hasPrivateIp,omitempty"`
+	HasCNAME     bool     `json:"hasCname,omitempty"`
+	HasAAAA      bool     `json:"hasAaaa,omitempty"`
+	MultipleA    bool     `json:"multipleA,omitempty"`
+}
+
+// UpdateARecordOptions explicitly gates destructive or record-creating Cloudflare DNS mutations.
+type UpdateARecordOptions struct {
+	ConfirmPrivateLAN bool // Required acknowledgement that hostname is same-Wi-Fi LAN only
+	AllowCreate       bool // Required before creating a missing A record manually
+	AutoSync          bool // Background mode: never creates and never touches non-private/ambiguous records
+}
+
+func isPrivateIPv4(raw string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	return err == nil && addr.Is4() && addr.IsPrivate()
+}
+
+// CloudflareARecordUpdateResult reports the outcome of syncing a hostname's A record to a LAN IPv4 address.
+type CloudflareARecordUpdateResult struct {
+	Action   string   `json:"action"` // "unchanged", "updated", "created", or "skipped"
+	Hostname string   `json:"hostname"`
+	TargetIP string   `json:"targetIp"`
+	Previous []string `json:"previousIps,omitempty"`
+	Proxied  bool     `json:"proxied"`
+	RecordID string   `json:"recordId,omitempty"`
 }
 
 // CloudflareProvider implements github.com/go-acme/lego/v5/challenge.Provider
@@ -267,25 +300,181 @@ func (p *CloudflareProvider) VerifyAccess(ctx context.Context, hostname string) 
 		return CloudflareARecordSummary{}, classifyCFError(http.StatusOK, txtResp.Errors)
 	}
 
-	// Best-effort read of the A record for orange-cloud proxy & LAN IP diagnostics.
+	// Best-effort read of A/CNAME/AAAA records for proxy, public-vs-private IP, and conflict diagnostics.
 	aq := url.Values{}
-	aq.Set("type", "A")
 	aq.Set("name", cleanHost)
-	aq.Set("per_page", "10")
-	var aResp cfEnvelope[[]cfDNSRecord]
+	aq.Set("per_page", "50")
+	var dnsResp cfEnvelope[[]cfDNSRecord]
 	var summary CloudflareARecordSummary
-	if err := p.doJSON(ctx, http.MethodGet, "/zones/"+p.zoneID+"/dns_records?"+aq.Encode(), nil, &aResp, false); err == nil && aResp.Success {
-		for _, rec := range aResp.Result {
-			if strings.EqualFold(rec.Type, "A") && strings.EqualFold(dns01.UnFqdn(rec.Name), cleanHost) {
+	if err := p.doJSON(ctx, http.MethodGet, "/zones/"+p.zoneID+"/dns_records?"+aq.Encode(), nil, &dnsResp, false); err == nil && dnsResp.Success {
+		aCount := 0
+		for _, rec := range dnsResp.Result {
+			if !strings.EqualFold(dns01.UnFqdn(rec.Name), cleanHost) {
+				continue
+			}
+			switch strings.ToUpper(rec.Type) {
+			case "A":
+				aCount++
 				summary.Found = true
 				summary.IPs = append(summary.IPs, rec.Content)
 				if rec.Proxied {
 					summary.Proxied = true
 				}
+				if isPrivateIPv4(rec.Content) {
+					summary.HasPrivateIP = true
+				} else {
+					summary.HasPublicIP = true
+				}
+			case "CNAME":
+				summary.HasCNAME = true
+			case "AAAA":
+				summary.HasAAAA = true
 			}
 		}
+		summary.MultipleA = aCount > 1
 	}
 	return summary, nil
+}
+
+// UpdateARecord points the configured hostname's single private-IPv4 A record to targetIP
+// (DNS-only / proxied=false, TTL 120) or creates one when explicitly permitted by opts.
+// Public IP A records, CNAME/AAAA conflicts, and multi-A records are ALWAYS protected and never overwritten.
+func (p *CloudflareProvider) UpdateARecord(ctx context.Context, hostname, targetIP string, opts UpdateARecordOptions) (CloudflareARecordUpdateResult, error) {
+	cleanHost, err := ValidateHostname(hostname)
+	if err != nil {
+		return CloudflareARecordUpdateResult{}, err
+	}
+	if p.allowedHostname != "" && cleanHost != p.allowedHostname {
+		return CloudflareARecordUpdateResult{}, ErrCFChallengeScope
+	}
+	if !opts.ConfirmPrivateLAN {
+		return CloudflareARecordUpdateResult{}, ErrCFPrivateLANRequired
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(targetIP))
+	if err != nil || !addr.Is4() || !addr.IsPrivate() {
+		return CloudflareARecordUpdateResult{}, errors.New("Target IP must be a valid private IPv4 LAN address.")
+	}
+	cleanIP := addr.String()
+
+	q := url.Values{}
+	q.Set("name", cleanHost)
+	q.Set("per_page", "50")
+	var list cfEnvelope[[]cfDNSRecord]
+	if err := p.doJSON(ctx, http.MethodGet, "/zones/"+p.zoneID+"/dns_records?"+q.Encode(), nil, &list, false); err != nil {
+		return CloudflareARecordUpdateResult{}, err
+	}
+	if !list.Success {
+		return CloudflareARecordUpdateResult{}, classifyCFError(http.StatusOK, list.Errors)
+	}
+	var matches []cfDNSRecord
+	for _, rec := range list.Result {
+		if !strings.EqualFold(dns01.UnFqdn(rec.Name), cleanHost) {
+			continue
+		}
+		switch strings.ToUpper(rec.Type) {
+		case "CNAME", "AAAA":
+			return CloudflareARecordUpdateResult{}, ErrCFARecordConflict
+		case "A":
+			matches = append(matches, rec)
+		}
+	}
+	if len(matches) > 1 {
+		return CloudflareARecordUpdateResult{}, ErrCFARecordConflict
+	}
+	if len(matches) == 1 {
+		existing := matches[0]
+		// Never overwrite a public/non-private A record with a private RFC1918 LAN IP
+		// in either manual or automatic mode — protects remote-access and public websites.
+		if !isPrivateIPv4(existing.Content) {
+			if opts.AutoSync {
+				return CloudflareARecordUpdateResult{
+					Action:   "skipped",
+					Hostname: cleanHost,
+					TargetIP: cleanIP,
+					Previous: []string{existing.Content},
+					Proxied:  existing.Proxied,
+					RecordID: existing.ID,
+				}, nil
+			}
+			return CloudflareARecordUpdateResult{}, ErrCFPublicRecordProtected
+		}
+		if existing.Content == cleanIP && !existing.Proxied {
+			return CloudflareARecordUpdateResult{
+				Action:   "unchanged",
+				Hostname: cleanHost,
+				TargetIP: cleanIP,
+				Previous: []string{existing.Content},
+				Proxied:  false,
+				RecordID: existing.ID,
+			}, nil
+		}
+		cleanID := strings.TrimSpace(existing.ID)
+		if cleanID == "" || strings.ContainsAny(cleanID, "/\\?# ") {
+			return CloudflareARecordUpdateResult{}, errors.New("Invalid Cloudflare DNS record ID.")
+		}
+		payload := map[string]any{
+			"type":    "A",
+			"name":    cleanHost,
+			"content": cleanIP,
+			"ttl":     120,
+			"proxied": false,
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return CloudflareARecordUpdateResult{}, err
+		}
+		var resp cfEnvelope[cfDNSRecord]
+		if err := p.doJSON(ctx, http.MethodPatch, "/zones/"+p.zoneID+"/dns_records/"+url.PathEscape(cleanID), body, &resp, true); err != nil {
+			return CloudflareARecordUpdateResult{}, err
+		}
+		if !resp.Success {
+			return CloudflareARecordUpdateResult{}, classifyCFError(http.StatusOK, resp.Errors)
+		}
+		return CloudflareARecordUpdateResult{
+			Action:   "updated",
+			Hostname: cleanHost,
+			TargetIP: cleanIP,
+			Previous: []string{existing.Content},
+			Proxied:  false,
+			RecordID: existing.ID,
+		}, nil
+	}
+	if opts.AutoSync {
+		return CloudflareARecordUpdateResult{
+			Action:   "skipped",
+			Hostname: cleanHost,
+			TargetIP: cleanIP,
+		}, nil
+	}
+	if !opts.AllowCreate {
+		return CloudflareARecordUpdateResult{}, ErrCFARecordMissing
+	}
+	payload := map[string]any{
+		"type":    "A",
+		"name":    cleanHost,
+		"content": cleanIP,
+		"ttl":     120,
+		"proxied": false,
+		"comment": cfARecordComment,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return CloudflareARecordUpdateResult{}, err
+	}
+	var resp cfEnvelope[cfDNSRecord]
+	if err := p.doJSON(ctx, http.MethodPost, "/zones/"+p.zoneID+"/dns_records", body, &resp, true); err != nil {
+		return CloudflareARecordUpdateResult{}, err
+	}
+	if !resp.Success || resp.Result.ID == "" {
+		return CloudflareARecordUpdateResult{}, classifyCFError(http.StatusOK, resp.Errors)
+	}
+	return CloudflareARecordUpdateResult{
+		Action:   "created",
+		Hostname: cleanHost,
+		TargetIP: cleanIP,
+		Proxied:  false,
+		RecordID: resp.Result.ID,
+	}, nil
 }
 
 func (p *CloudflareProvider) createTXTRecord(ctx context.Context, recordName, value string) (string, error) {

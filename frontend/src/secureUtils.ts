@@ -29,6 +29,8 @@ export type SecureStatus = {
   providerMode: 'manual' | 'dns01-cloudflare'
   certSource: string
   dnsRecordNote?: string
+  dnsSyncMode?: 'diagnostics-only' | 'cloudflare-private-lan'
+  dnsSyncNote?: string
   cloudflareZoneId?: string
   acmeEmail?: string
   acmeStaging?: boolean
@@ -144,12 +146,32 @@ export type CloudflareVerifyResult = {
   ok: boolean
   message: string
   tokenInvalid?: boolean
-  aRecord?: { found: boolean; ips?: string[]; proxied?: boolean }
+  aRecord?: {
+    found: boolean
+    ips?: string[]
+    proxied?: boolean
+    hasPublicIp?: boolean
+    hasPrivateIp?: boolean
+    hasCname?: boolean
+    hasAaaa?: boolean
+    multipleA?: boolean
+  }
   resolvedIps: string[]
   expectedLanIps: string[]
   matchesLan: boolean
   proxyWarning?: string
   dnsWarning?: string
+}
+
+export type SyncARecordResult = {
+  ok: boolean
+  action: 'unchanged' | 'updated' | 'created' | 'skipped'
+  hostname: string
+  targetIp: string
+  previousIps?: string[]
+  expectedLanIps: string[]
+  message: string
+  tokenInvalid?: boolean
 }
 
 export function validateZoneIdDraft(raw: string): string | null {

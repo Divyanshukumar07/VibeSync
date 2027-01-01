@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  DEFAULT_MIC_GAIN,
+  MAX_MIC_GAIN,
+  MIC_GAIN_STORAGE_KEY,
+  MIN_MIC_GAIN,
   bufferPendingIce,
+  clampMicGain,
+  formatMicGain,
   iceQueueKey,
   isAudioOutputSelectionSupported,
   isValidIceInit,
   isValidSdpInit,
+  loadMicGain,
+  micGainFactor,
   resolveAudioOutputFallback,
+  saveMicGain,
   toggleSelectiveSpeaker,
   voiceErrorMessage,
 } from '../../frontend/src/voiceUtils.ts'
@@ -68,4 +77,57 @@ test('FR-101 resolveAudioOutputFallback preserves valid output and reverts on un
   assert.equal(unplugged.deviceId, '')
   assert.equal(unplugged.reverted, true)
   assert.match(unplugged.notice, /unplugged/i)
+})
+
+test('FR-090 mic transmit gain clamps cleanly and defaults to 100% unity', () => {
+  assert.equal(MIN_MIC_GAIN, 0)
+  assert.equal(DEFAULT_MIC_GAIN, 100)
+  assert.equal(MAX_MIC_GAIN, 200)
+  assert.equal(clampMicGain(-25), 0)
+  assert.equal(clampMicGain(0), 0)
+  assert.equal(clampMicGain(50.4), 50)
+  assert.equal(clampMicGain(100), 100)
+  assert.equal(clampMicGain(155.6), 156)
+  assert.equal(clampMicGain(350), 200)
+  assert.equal(clampMicGain(Number.NaN), 100)
+  assert.equal(clampMicGain(Number.POSITIVE_INFINITY), 100)
+  assert.equal(micGainFactor(0), 0)
+  assert.equal(micGainFactor(50), 0.5)
+  assert.equal(micGainFactor(100), 1)
+  assert.equal(micGainFactor(200), 2)
+  assert.equal(micGainFactor(999), 2)
+})
+
+test('FR-090 mic transmit gain formatting reflects mute state without altering gain', () => {
+  assert.equal(formatMicGain(100, true, false), '100%')
+  assert.equal(formatMicGain(145, false, true), '145%')
+  assert.equal(formatMicGain(145, true, true), '145% (muted)')
+  assert.equal(formatMicGain(0, false, true), '0%')
+  assert.equal(formatMicGain(250, true, true), '200% (muted)')
+})
+
+test('FR-090 mic transmit gain persists cleanly and tolerates corrupt or throwing storage', () => {
+  const data = new Map()
+  const store = {
+    getItem: k => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => { data.set(k, v) },
+  }
+  assert.equal(loadMicGain(store), 100)
+  saveMicGain(175, store)
+  assert.equal(data.get(MIC_GAIN_STORAGE_KEY), '175')
+  assert.equal(loadMicGain(store), 175)
+  saveMicGain(-10, store)
+  assert.equal(loadMicGain(store), 0)
+  saveMicGain(999, store)
+  assert.equal(loadMicGain(store), 200)
+  data.set(MIC_GAIN_STORAGE_KEY, 'not-a-number')
+  assert.equal(loadMicGain(store), 100)
+  data.set(MIC_GAIN_STORAGE_KEY, '')
+  assert.equal(loadMicGain(store), 100)
+  const broken = {
+    getItem: () => { throw new Error('blocked') },
+    setItem: () => { throw new Error('quota') },
+  }
+  assert.equal(loadMicGain(broken), 100)
+  assert.doesNotThrow(() => saveMicGain(125, broken))
 })

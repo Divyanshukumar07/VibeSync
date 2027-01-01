@@ -155,6 +155,30 @@ func (a api) secureVerifyCloudflare(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, res)
 }
 
+func (a api) secureSyncDNS(w http.ResponseWriter, r *http.Request) {
+	if !a.allowSecureWrite(r) {
+		fail(w, 403, room.ErrDenied)
+		return
+	}
+	if a.secure == nil {
+		fail(w, 501, secure.ErrNotConfigured)
+		return
+	}
+	var req secure.SyncARecordRequest
+	if !decodeWithLimit(w, r, &req, 8192) {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, err := a.secure.SyncARecord(ctx, req)
+	if err != nil {
+		respond(w, 400, map[string]any{"error": err.Error(), "result": res})
+		return
+	}
+	respond(w, 200, res)
+}
+
 func (a api) secureProvision(w http.ResponseWriter, r *http.Request) {
 	if !a.allowSecureWrite(r) {
 		fail(w, 403, room.ErrDenied)

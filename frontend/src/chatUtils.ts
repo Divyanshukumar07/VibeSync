@@ -1,6 +1,20 @@
 export const MAX_CHAT_HISTORY = 100
 export const MAX_CHAT_LENGTH = 500
 export const NEAR_BOTTOM_PX = 48
+export const CHAT_IDLE_MS = 4000
+export const CHAT_LAYOUT_KEY = 'vibesync.chat.layout'
+export const CHAT_POS_KEY = 'vibesync.chat.position'
+
+export type ChatLayoutMode = 'docked' | 'floating'
+export type StorageLike = Pick<Storage, 'getItem' | 'setItem'>
+
+function defaultSessionStorage(): StorageLike | undefined {
+  try {
+    return typeof sessionStorage === 'undefined' ? undefined : sessionStorage
+  } catch {
+    return undefined
+  }
+}
 
 export type ChatMessage = {
   id: number
@@ -58,4 +72,73 @@ export function maxChatId(messages: ChatMessage[]): number {
   let max = 0
   for (const msg of messages) if (msg.id > max) max = msg.id
   return max
+}
+
+export function defaultFloatingPanelPosition(
+  panelWidth: number,
+  panelHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 12,
+  topReserve = 68,
+): PanelPosition {
+  return clampPanelPosition(
+    { x: viewportWidth - panelWidth - margin, y: viewportHeight >= 560 ? topReserve : margin },
+    panelWidth,
+    panelHeight,
+    viewportWidth,
+    viewportHeight,
+    margin,
+  )
+}
+
+export function loadChatLayout(storage: StorageLike | undefined = defaultSessionStorage()): ChatLayoutMode {
+  try {
+    return storage?.getItem(CHAT_LAYOUT_KEY) === 'floating' ? 'floating' : 'docked'
+  } catch {
+    return 'docked'
+  }
+}
+
+export function saveChatLayout(mode: ChatLayoutMode, storage: StorageLike | undefined = defaultSessionStorage()): void {
+  try {
+    storage?.setItem(CHAT_LAYOUT_KEY, mode)
+  } catch {
+    // Optional session preference.
+  }
+}
+
+export function loadChatPosition(storage: StorageLike | undefined = defaultSessionStorage()): PanelPosition | null {
+  try {
+    const raw = storage?.getItem(CHAT_POS_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<PanelPosition>
+    if (typeof parsed?.x === 'number' && Number.isFinite(parsed.x) && typeof parsed?.y === 'number' && Number.isFinite(parsed.y)) {
+      return { x: parsed.x, y: parsed.y }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function saveChatPosition(pos: PanelPosition, storage: StorageLike | undefined = defaultSessionStorage()): void {
+  try {
+    storage?.setItem(CHAT_POS_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }))
+  } catch {
+    // Optional session preference.
+  }
+}
+
+/** Decide whether chat should dim for FR-041 (stays crisp while hovered, focused, typing, or recently active). */
+export function shouldChatBeIdle(input: {
+  hovered: boolean
+  focused: boolean
+  hasDraft: boolean
+  dragging: boolean
+  elapsedMs: number
+  idleMs?: number
+}): boolean {
+  if (input.hovered || input.focused || input.hasDraft || input.dragging) return false
+  return input.elapsedMs >= (input.idleMs ?? CHAT_IDLE_MS)
 }

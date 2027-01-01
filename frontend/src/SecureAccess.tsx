@@ -11,6 +11,7 @@ import {
   type ConnectionMode,
   type SecureStatus,
   type SecureTestReport,
+  type SyncARecordResult,
 } from './secureUtils'
 import './secure.css'
 
@@ -332,6 +333,9 @@ export function SecureGuestAccessSection({
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [verifyResult, setVerifyResult] = useState<CloudflareVerifyResult>()
+  const [targetLanIp, setTargetLanIp] = useState('')
+  const [confirmPrivateLan, setConfirmPrivateLan] = useState(false)
+  const [allowCreateARecord, setAllowCreateARecord] = useState(false)
   const [report, setReport] = useState<SecureTestReport>()
 
   // Backup / profile controls
@@ -391,6 +395,89 @@ export function SecureGuestAccessSection({
       setNotice(res.message)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Cloudflare verification failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    const wifiIfaces = (status?.interfaces ?? []).filter(i => i.preferredWiFi)
+    if (wifiIfaces.length === 1 && !targetLanIp) {
+      setTargetLanIp(wifiIfaces[0].ip)
+    } else if (targetLanIp && status?.interfaces && !status.interfaces.some(i => i.ip === targetLanIp)) {
+      setTargetLanIp(wifiIfaces.length === 1 ? wifiIfaces[0].ip : '')
+    }
+  }, [status?.interfaces, targetLanIp])
+
+  const dnsConflict = Boolean(verifyResult?.aRecord?.hasPublicIp || verifyResult?.aRecord?.hasCname || verifyResult?.aRecord?.hasAaaa || verifyResult?.aRecord?.multipleA)
+  const dnsMissing = Boolean(verifyResult?.ok && verifyResult.aRecord && !verifyResult.aRecord.found)
+  const autoSyncEnabled = status?.dnsSyncMode === 'cloudflare-private-lan'
+
+  async function saveDnsSyncMode(nextMode: 'diagnostics-only' | 'cloudflare-private-lan') {
+    setError(''); setNotice('')
+    setBusy(true)
+    try {
+      const updated = await post<SecureStatus>('secure/config', {
+        enabled: Boolean(status?.enabled),
+        hostname: (hostname || status?.hostname || '').trim(),
+        httpsPort: Number(port) || status?.httpsPort || 8443,
+        providerMode: status?.providerMode || 'dns01-cloudflare',
+        dnsRecordNote: dnsRecordNote.trim(),
+        dnsSyncMode: nextMode,
+      })
+      onStatusChange(updated)
+      setNotice(nextMode === 'cloudflare-private-lan'
+        ? 'Automatic updates enabled for an existing single private-LAN A record only. Public, conflicting, and multi-adapter cases remain untouched.'
+        : 'Automatic DNS updates disabled (diagnostics only).')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update DNS sync policy.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function syncDnsARecord() {
+    setError(''); setNotice('')
+    const hErr = validateHostnameDraft(hostname)
+    if (hErr) { setError(hErr); return }
+    const zErr = validateZoneIdDraft(zoneId)
+    if (zErr) { setError(zErr); return }
+    if (!dnsToken.trim() && !status?.hasDnsToken) {
+      setError('Enter a Cloudflare API token with DNS Edit permission for this zone.')
+      return
+    }
+    if (!confirmPrivateLan) {
+      setError('Confirm that this dedicated hostname is for same-Wi-Fi LAN access only before updating its A record.')
+      return
+    }
+    if (!targetLanIp) {
+      setError('Select the active Wi-Fi or LAN IPv4 address for this PC before updating DNS.')
+      return
+    }
+    if (dnsConflict) {
+      setError('Refusing to overwrite a public or conflicting DNS record. Update Cloudflare DNS manually or use a dedicated LAN-only subdomain.')
+      return
+    }
+    setBusy(true)
+    try {
+      const res = await post<SyncARecordResult>('secure/dns/sync', {
+        targetIp: targetLanIp,
+        hostname: hostname.trim(),
+        cloudflareZoneId: zoneId.trim(),
+        dnsToken: dnsToken.trim(),
+        confirmPrivateLan: true,
+        allowCreate: allowCreateARecord,
+      }, 35_000)
+      setNotice(res.message)
+      setVerifyResult(prev => prev ? {
+        ...prev,
+        aRecord: { found: true, ips: [res.targetIp], proxied: false, hasPrivateIp: true },
+        matchesLan: false,
+        proxyWarning: undefined,
+        dnsWarning: `Updated in Cloudflare to ${res.targetIp}. Propagation may take a minute — click Verify Cloudflare or Test Connection to confirm local resolution.`,
+      } : prev)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update the Cloudflare DNS A record.')
     } finally {
       setBusy(false)
     }
@@ -623,6 +710,37 @@ export function SecureGuestAccessSection({
         {verifyResult.proxyWarning && <small>{verifyResult.proxyWarning}</small>}
         {verifyResult.dnsWarning && <small>{verifyResult.dnsWarning}</small>}
         {verifyResult.matchesLan && <small>DNS matches this PC&apos;s LAN IP ({verifyResult.resolvedIps.join(', ')}).</small>}
+        {verifyResult.aRecord?.hasPublicIp && (
+          <small>Public IP detected ({verifyResult.aRecord.ips?.join(', ')}) — VibeSync protects public/remote hostnames and will never overwrite them with a private LAN IP.</small>
+        )}
+        {!dnsConflict && (verifyResult.proxyWarning || verifyResult.dnsWarning || (verifyResult.ok && !verifyResult.matchesLan)) && (
+          <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {(status?.interfaces?.length ?? 0) > 0 && (
+              <label className="settings-note" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span>Target LAN IP:</span>
+                <select aria-label="Target LAN IP for DNS update" value={targetLanIp} onChange={e => setTargetLanIp(e.target.value)} style={{ width: 'auto' }}>
+                  <option value="">Choose adapter…</option>
+                  {(status?.interfaces ?? []).map(i => (
+                    <option key={i.ip} value={i.ip}>{i.name}: {i.ip}{i.preferredWiFi ? ' (Wi-Fi)' : ' (other/virtual)'}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label className="settings-note" style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
+              <input type="checkbox" style={{ width: 'auto', marginTop: 2 }} checked={confirmPrivateLan} onChange={e => setConfirmPrivateLan(e.target.checked)} />
+              <span>This dedicated hostname is for <strong>same-Wi-Fi LAN access only</strong> (not remote internet guests).</span>
+            </label>
+            {dnsMissing && (
+              <label className="settings-note" style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
+                <input type="checkbox" style={{ width: 'auto', marginTop: 2 }} checked={allowCreateARecord} onChange={e => setAllowCreateARecord(e.target.checked)} />
+                <span>Create a new DNS-only (gray cloud) A record because none exists yet.</span>
+              </label>
+            )}
+            <button type="button" data-testid="secure-sync-dns" disabled={busy || !confirmPrivateLan || !targetLanIp || (dnsMissing && !allowCreateARecord)} onClick={() => void syncDnsARecord()}>
+              Update DNS A record to LAN IP
+            </button>
+          </div>
+        )}
       </div>
     )}
 
@@ -684,6 +802,13 @@ export function SecureGuestAccessSection({
 
     <div className="secure-actions">
       <button type="button" disabled={busy} onClick={() => void verifyCloudflare()}>Verify Cloudflare</button>
+      {status?.providerMode === 'dns01-cloudflare' && status?.hasDnsToken && Boolean(zoneId.trim()) && (
+        <label className="settings-note" style={{ display: 'flex', gap: 6, alignItems: 'center', width: '100%' }}>
+          <input type="checkbox" style={{ width: 'auto' }} checked={autoSyncEnabled} disabled={busy} onChange={e => void saveDnsSyncMode(e.target.checked ? 'cloudflare-private-lan' : 'diagnostics-only')} />
+          <span>Auto-update single private-LAN A record on IP change (off by default; never overwrites public/conflicting DNS)</span>
+        </label>
+      )}
+      {status?.dnsSyncNote && <small className="settings-note" data-testid="secure-dns-sync-note">{status.dnsSyncNote}</small>}
       <button type="button" className="primary" disabled={busy} onClick={() => void provisionHTTPS()}>
         {provisioning ? 'Enabling Secure HTTPS…' : 'Enable Secure HTTPS'}
       </button>

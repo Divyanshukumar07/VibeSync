@@ -67,6 +67,7 @@ type ConfigUpdate struct {
 	ProviderMode  string `json:"providerMode"`
 	CertSource    string `json:"certSource,omitempty"`
 	DNSRecordNote string `json:"dnsRecordNote,omitempty"`
+	DNSSyncMode   string `json:"dnsSyncMode,omitempty"`
 	CertChainPEM  string `json:"certChainPem,omitempty"`
 	PrivateKeyPEM string `json:"privateKeyPem,omitempty"`
 	DNSToken      string `json:"dnsToken,omitempty"`
@@ -85,6 +86,8 @@ type Status struct {
 	ProviderMode      string     `json:"providerMode"`
 	CertSource        string     `json:"certSource"`
 	DNSRecordNote     string     `json:"dnsRecordNote,omitempty"`
+	DNSSyncMode       string     `json:"dnsSyncMode,omitempty"`
+	DNSSyncNote       string     `json:"dnsSyncNote,omitempty"`
 	HasCertificate    bool       `json:"hasCertificate"`
 	HasPrivateKey     bool       `json:"hasPrivateKey"`
 	HasDNSToken       bool       `json:"hasDnsToken"`
@@ -160,6 +163,7 @@ type Manager struct {
 	lifeCtx              context.Context
 	lifeCancel           context.CancelFunc
 	lastDNSDiag          *DNSDiagnostics
+	lastDNSSyncNote      string
 	lastRenewalAttemptAt int64
 	lastRenewalResult    string
 	lastRenewalError     string
@@ -476,6 +480,16 @@ func (m *Manager) SaveConfig(upd ConfigUpdate) (Status, error) {
 		return m.statusLocked(), errors.New("DNS record note exceeds maximum length.")
 	}
 	nextCfg.DNSRecordNote = strings.TrimSpace(upd.DNSRecordNote)
+	switch strings.TrimSpace(upd.DNSSyncMode) {
+	case "":
+		if nextCfg.DNSSyncMode == "" {
+			nextCfg.DNSSyncMode = DNSSyncModeDiagnostics
+		}
+	case DNSSyncModeDiagnostics, DNSSyncModePrivateLAN:
+		nextCfg.DNSSyncMode = strings.TrimSpace(upd.DNSSyncMode)
+	default:
+		return m.statusLocked(), errors.New("Invalid DNS sync mode.")
+	}
 	nextCfg.Enabled = upd.Enabled
 
 	if strings.TrimSpace(upd.CertChainPEM) != "" {
@@ -687,6 +701,13 @@ func (m *Manager) statusLocked() Status {
 		ProviderMode:      m.cfg.ProviderMode,
 		CertSource:        m.cfg.CertSource,
 		DNSRecordNote:     m.cfg.DNSRecordNote,
+		DNSSyncMode: func() string {
+			if m.cfg.DNSSyncMode == DNSSyncModePrivateLAN {
+				return DNSSyncModePrivateLAN
+			}
+			return DNSSyncModeDiagnostics
+		}(),
+		DNSSyncNote:       m.lastDNSSyncNote,
 		HasCertificate:    strings.TrimSpace(m.sec.CertChainPEM) != "",
 		HasPrivateKey:     strings.TrimSpace(m.sec.PrivateKeyPEM) != "",
 		HasDNSToken:       strings.TrimSpace(m.sec.DNSToken) != "",

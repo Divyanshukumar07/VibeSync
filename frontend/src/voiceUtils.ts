@@ -1,4 +1,55 @@
 export const MAX_PENDING_ICE = 64
+export const MIC_GAIN_STORAGE_KEY = 'vibesync.voice.micGain'
+export const MIN_MIC_GAIN = 0
+export const MAX_MIC_GAIN = 200
+export const DEFAULT_MIC_GAIN = 100
+export const MIC_GAIN_STEP = 5
+
+type StorageLike = Pick<Storage, 'getItem' | 'setItem'>
+
+function defaultSessionStorage(): StorageLike | undefined {
+  try {
+    return typeof sessionStorage === 'undefined' ? undefined : sessionStorage
+  } catch {
+    return undefined
+  }
+}
+
+/** Clamp outgoing microphone transmit gain percentage to 0..200 (default 100% unity). */
+export function clampMicGain(percent: number): number {
+  if (!Number.isFinite(percent)) return DEFAULT_MIC_GAIN
+  return Math.max(MIN_MIC_GAIN, Math.min(MAX_MIC_GAIN, Math.round(percent)))
+}
+
+/** Convert transmit gain percentage (0..200) to linear Web Audio GainNode factor (0.0..2.0). */
+export function micGainFactor(percent: number): number {
+  return clampMicGain(percent) / 100
+}
+
+/** Format transmit gain label for output and aria-valuetext without altering mic state. */
+export function formatMicGain(percent: number, micMuted: boolean, micOn: boolean): string {
+  const clamped = clampMicGain(percent)
+  return micOn && micMuted ? `${clamped}% (muted)` : `${clamped}%`
+}
+
+export function loadMicGain(storage: StorageLike | undefined = defaultSessionStorage()): number {
+  try {
+    const raw = storage?.getItem(MIC_GAIN_STORAGE_KEY)
+    if (raw === null || raw === undefined || raw.trim() === '') return DEFAULT_MIC_GAIN
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? clampMicGain(parsed) : DEFAULT_MIC_GAIN
+  } catch {
+    return DEFAULT_MIC_GAIN
+  }
+}
+
+export function saveMicGain(percent: number, storage: StorageLike | undefined = defaultSessionStorage()): void {
+  try {
+    storage?.setItem(MIC_GAIN_STORAGE_KEY, String(clampMicGain(percent)))
+  } catch {
+    // Optional session preference; ignore blocked or quota-exceeded storage.
+  }
+}
 
 export type VoiceRole = 'send' | 'recv'
 export type VoiceSignalKind = 'offer' | 'answer' | 'ice' | 'hangup' | 'ready'

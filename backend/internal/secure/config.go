@@ -22,6 +22,8 @@ const (
 
 	ProviderManual           = "manual"
 	ProviderDNS01Cloudflare  = "dns01-cloudflare"
+	DNSSyncModeDiagnostics   = "diagnostics-only"
+	DNSSyncModePrivateLAN    = "cloudflare-private-lan"
 	CertSourceImportedPEM    = "imported-pem"
 	CertSourceACMEDNS01      = "acme-dns01"
 	maxConfigFileBytes       = 16 * 1024
@@ -53,6 +55,7 @@ type Config struct {
 	ProviderMode     string `json:"providerMode"`
 	CertSource       string `json:"certSource"`
 	DNSRecordNote    string `json:"dnsRecordNote,omitempty"`
+	DNSSyncMode      string `json:"dnsSyncMode,omitempty"`
 	CloudflareZoneID string `json:"cloudflareZoneId,omitempty"`
 	ACMEEmail        string `json:"acmeEmail,omitempty"`
 	ACMEStaging      bool   `json:"acmeStaging,omitempty"`

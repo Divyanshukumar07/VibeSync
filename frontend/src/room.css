@@ -101,6 +101,11 @@ body:has(.room) .brand img {
   }
 }
 
+/* Floating chat stays mounted inside watch-shell fullscreen target without reserving a side column. */
+.watch-grid.chat-floating .watch-side {
+  display: contents;
+}
+
 /* On narrow/mobile screens, keep movie primary and render ChatPanel as a fixed bottom sheet. */
 @media (max-width: 959px) {
   .watch-grid.chat-open .watch-side {

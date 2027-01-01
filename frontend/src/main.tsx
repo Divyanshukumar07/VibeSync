@@ -422,7 +422,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
     <VoiceAudioElements state={voiceState} />
     <div className="watch-shell">
       {voiceState.autoplayBlocked && <div className="voice-banner" role="status"><span>Voice playback paused</span><button type="button" className="primary" onClick={voiceState.enableAutoplayAudio}>Enable Audio</button></div>}
-      <div className={'watch-grid' + (chatState.open ? ' chat-open' : '')}>
+      <div className={'watch-grid' + (chatState.open ? (chatState.layout === 'floating' ? ' chat-floating' : ' chat-open') : '')}>
         <div className="watch-main" ref={cameraState.bindContainer}>
           {movieReady ? <MoviePlayer
             key={view.movie!.id}

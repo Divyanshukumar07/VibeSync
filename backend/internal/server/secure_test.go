@@ -236,6 +236,7 @@ func TestSecureHTTPSGuestAccessBoundariesAndWSS(t *testing.T) {
 		{"host admin blocked on TLS", "POST", "/api/admin", hostPort, "https://" + hostPort},
 		{"secure config blocked on TLS", "GET", "/api/secure/status", hostPort, "https://" + hostPort},
 		{"secure renew blocked on TLS", "POST", "/api/secure/renew", hostPort, "https://" + hostPort},
+		{"secure dns sync blocked on TLS", "POST", "/api/secure/dns/sync", hostPort, "https://" + hostPort},
 		{"cache blocked on TLS", "GET", "/api/cache", hostPort, "https://" + hostPort},
 		{"http downgrade origin blocked", "POST", "/api/join", hostPort, "http://" + hostPort},
 		{"foreign https origin blocked", "POST", "/api/join", hostPort, "https://attacker.example"},

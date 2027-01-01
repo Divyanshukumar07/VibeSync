@@ -156,10 +156,17 @@ async function main() {
     console.log('PASS FR-101: Audio output enabled on localhost, setSinkId failure reverted cleanly to System default without stopping playback')
 
     // FR-009: Lock room -> GuestOne & active movie stay intact, GuestTwo blocked.
+    // The switch is server-controlled (checked={!!view.locked}), so use click() + wait for authoritative state
+    // rather than Playwright's synchronous check()/uncheck() post-condition assertion.
     await openSettings(host)
     const lockSwitch = host.getByRole('switch', { name: 'Lock room' })
-    await lockSwitch.check()
-    await host.waitForFunction(() => /Locked/i.test(document.querySelector('[data-testid="room-lock-status"]')?.textContent || ''), null, { timeout: 5000 })
+    assert.equal(await lockSwitch.isChecked(), false, 'Expected Lock room switch to start unchecked')
+    await lockSwitch.click()
+    await host.waitForFunction(() => {
+      const sw = document.querySelector('input[aria-label="Lock room"]')
+      const st = document.querySelector('[data-testid="room-lock-status"]')?.textContent || ''
+      return sw instanceof HTMLInputElement && sw.checked && /Locked/i.test(st)
+    }, null, { timeout: 5000 })
 
     const ctx2 = await chrome.newContext()
     const g2 = await ctx2.newPage()
@@ -170,8 +177,13 @@ async function main() {
     assert.equal(await g1.evaluate(() => !document.querySelector('video')?.paused), true, 'Locking room interrupted GuestOne playback')
 
     // Unlock room -> GuestTwo joins successfully.
-    await lockSwitch.uncheck()
-    await host.waitForFunction(() => /Unlocked/i.test(document.querySelector('[data-testid="room-lock-status"]')?.textContent || ''), null, { timeout: 5000 })
+    assert.equal(await lockSwitch.isChecked(), true, 'Expected Lock room switch to be checked before unlocking')
+    await lockSwitch.click()
+    await host.waitForFunction(() => {
+      const sw = document.querySelector('input[aria-label="Lock room"]')
+      const st = document.querySelector('[data-testid="room-lock-status"]')?.textContent || ''
+      return sw instanceof HTMLInputElement && !sw.checked && /Unlocked/i.test(st)
+    }, null, { timeout: 5000 })
     await btn(g2, 'Join room').click()
     await g2.waitForFunction(() => { const v = document.querySelector('video'); return v && v.readyState >= 2 }, null, { timeout: 15000 })
     console.log('PASS FR-009 (lock/unlock): Existing member + movie intact, locked join blocked, unlock allowed GuestTwo')
