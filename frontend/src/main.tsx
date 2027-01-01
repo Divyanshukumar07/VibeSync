@@ -15,6 +15,7 @@ import { useVoice, VoiceAudioElements, VoiceDockButtons, VoiceSettingsSection } 
 import { CameraDockButton, CameraFloatingLayer, CameraSettingsSection, CameraStrip, useCamera } from './Camera'
 import { UpdateBanner, UpdateSettingsSection, useDesktopUpdates } from './UpdateStatus'
 import { ConnectionModePicker, SecureGuestAccessSection, SecureSettingsModal, useSecureStatus } from './SecureAccess'
+import { SystemAConsentDialog, useSystemAConsent } from './SystemAConsent'
 import type { ConnectionMode } from './secureUtils'
 
 function Approval({ checked, change, disabled }: {
@@ -483,6 +484,7 @@ function App() {
   const [headerCodeEl, setHeaderCodeEl] = useState<HTMLDivElement | null>(null)
   const [headerExitEl, setHeaderExitEl] = useState<HTMLDivElement | null>(null)
   const updates = useDesktopUpdates()
+  const consent = useSystemAConsent()
   useEffect(() => {
     const onHashChange = () => {
       const next = parseInvite(location.search, location.hash)
@@ -521,6 +523,8 @@ function App() {
       </div></header>
     <UpdateBanner state={updates} />
     {closing ? <main className="panel notice" role="status"><h2>Closing VibeSync</h2><p>Cleaning temporary movie files…</p></main> :
+      !consent.checked ? <main>Opening VibeSync…</main> :
+      consent.required && consent.status ? <SystemAConsentDialog status={consent.status} onAccepted={consent.setStatus} /> :
       loading ? <main>Opening VibeSync…</main> : failed ?
       <main className="panel notice">Cannot reach the server. <button onClick={() => location.reload()}>Retry</button></main> :
       session ? <Room session={session} headerCodeEl={headerCodeEl} headerExitEl={headerExitEl} updates={updates} exit={() => {

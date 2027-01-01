@@ -1,6 +1,6 @@
 # VibeSync v1.3 Release Readiness Report (SRS v2.7.2 Audit)
 
-- **Branch**: `stable` | **Commit**: `aeeb164489bc936798b2e5a81658368f07cce2cb` (+ uncommitted `FR-090`, `FR-040`, `FR-041`, `FR-145`/`AC-062` edits)
+- **Branch**: `stable` | **Commit**: `5746820fe280c13b8e40bfe3d2c475346a03295d` (+ uncommitted `FR-047`/`FR-163`/`BR-028`/`AC-074` portable System A consent edits)
 - **Master SRS**: `DOCUMENTATION/VibeSync_SRS_v2.7.2.docx` (`459` requirements: `FR-001..220`, `NFR-001..064`, `BR-001..047`, `AC-001..128`)
 - **Companion tracker**: `DOCUMENTATION/VibeSync_SRS_Implementation_Tracker.md`
 - **AppVersion metadata**: `0.1.0` (`Channel = "stable"`, untouched during this read-only audit)
@@ -12,16 +12,16 @@
 | Metric | Formula | Result |
 |---|---|---:|
 | **Strict Completion** | `IMPLEMENTED_AND_TESTED / 459` | **274 / 459 (59.7%)** |
-| **Code-Complete Progress** | `(IT + INT) / 459` | **357 / 459 (77.8%)** |
+| **Code-Complete Progress** | `(IT + INT) / 459` | **361 / 459 (78.6%)** |
 | **Any Implementation Started** | `(IT + INT + PI) / 459` | **373 / 459 (81.3%)** |
 | **Core Non-Helper Strict** *(excl. 82 Systems A/B items)* | `IT_core / 377` | **274 / 377 (72.7%)** |
-| **Core Non-Helper Code-Complete** | `(IT_core + INT_core) / 377` | **357 / 377 (94.7%)** |
+| **Core Non-Helper Code-Complete** | `(IT_core + INT_core) / 377` | **361 / 377 (95.8%)** |
 
 | Status | Count | % of 459 |
 |---|---:|---:|
 | `IMPLEMENTED_AND_TESTED` | 274 | 59.7% |
-| `IMPLEMENTED_BUT_NOT_FULLY_TESTED` | 83 | 18.1% |
-| `PARTIALLY_IMPLEMENTED` | 16 | 3.5% |
+| `IMPLEMENTED_BUT_NOT_FULLY_TESTED` | 87 | 19.0% |
+| `PARTIALLY_IMPLEMENTED` | 12 | 2.6% |
 | `NOT_IMPLEMENTED` | 85 | 18.5% |
 | `BLOCKED` | 1 | 0.2% |
 | `NOT_APPLICABLE` | 0 | 0.0% |
@@ -39,13 +39,13 @@
 - **Embedded Subtitle Classification & Unsupported Disclosure (`FR-199` / `AC-101`, committed at `aeeb164`)**: Classifies embedded subtitle tracks as `text`, `styled`, `bitmap` (`PGS`/`VOBSUB`/`DVBSUB`/`XSUB`), or `unsupported` without spawning FFmpeg for unsupported tracks or shifting/renumbering supported indices (`subtitles.go`, `movie.go`, `subtitles.ts`, `SubtitleMenu.tsx`, `MoviePlayer.tsx`, `movie.css`); renders disabled unsupported items, ASS/SSA plain-text notice, and bitmap-only meta-line disclosure while keeping `Off` and local `SRT/VTT` usable and emitting zero false warnings. Verified by `TestSubtitleHintAndBitmapClassification`, `tests/unit/subtitles.test.mjs`, and `verify_subtitles_fr199.cjs` (`4/4`, desktop keyboard + `390x844`/`360x740` mobile). *(Physical phone check and real PGS/VobSub MKV fixture remain pending — `AC-101` stays `IMPLEMENTED_BUT_NOT_FULLY_TESTED`.)*
 - **Independent Local Microphone Transmit Gain (`FR-090`, uncommitted on `stable`, `IMPLEMENTED_BUT_NOT_FULLY_TESTED`)**: Web Audio `MediaStreamAudioSourceNode → GainNode → MediaStreamAudioDestinationNode` pipeline (`0–200%`, `step="5"`, `100%` unity default, 15ms linear ramp de-zippering) with `sessionStorage` persistence (`vibesync.voice.micGain`), accessible slider + conditional `Reset` button, zero-renegotiation hot-swap on device switching, `AudioContext` cleanup on mic off/unmount, and safe raw-track fallback if Web Audio is unavailable/suspended. Verified by `tests/unit/voice.test.mjs` (`+3` unit tests) and `verify_mic_gain.cjs` (`8/8`, real WebRTC remote RMS scaling `0%=0.0000`, `50%=0.1068`, `100%=0.2090`, `200%=0.4384`, mute/deafen/movie/chime/remote-volume isolation, device switch, lifecycle/reload, plain HTTP LAN hiding, `360x740` mobile). *(Physical human microphone/speech clipping/echo-cancellation/speaker mix checks remain pending.)*
 - **Personal Floating/Docked Chat & Idle Dimming (`FR-040` / `FR-041`, uncommitted on `stable`)**: Keeps Milestone 3A.2's docked desktop right-side / mobile bottom-sheet default while adding a personal `Float` / `Dock` header toggle (`sessionStorage` layout + clamped position), draggable viewport-clamped floating panel (defaults top-right `y=68px` clear of `Fullscreen` & bottom controls), resize/fullscreen re-clamping, Escape-to-launcher minimizing, and smooth active/idle dimming (`4s` timeout, `0.62` floating / `0.78` docked idle → `1.00` on hover/focus/typing/incoming message) without ever pausing playback (`Chat.tsx`, `chatUtils.ts`, `chat.css`, `room.css`, `main.tsx`). Verified by `tests/unit/Chat.test.mjs` (`+2` tests), `verify_chat_polish.cjs` (`6/6`), and `verify_3a2.cjs` (`7/7`).
-- **Cloudflare DNS A-Record Sync on LAN IP Change (`FR-145` / `AC-062`, uncommitted on `stable`, `IMPLEMENTED_BUT_NOT_FULLY_TESTED`, DNS-safety audited)**: Defaults to **`diagnostics-only`** (never auto-writes DNS unless the host explicitly opts into `cloudflare-private-lan`). Strictly protects public IP A records (`ErrCFPublicRecordProtected` in both manual and auto modes), detects and refuses `CNAME`/`AAAA`/multiple-`A` conflicts (`ErrCFARecordConflict`), requires `confirmPrivateLan: true` (plus `allowCreate: true` for missing records), avoids guessing across multi-NIC hosts (never overwrites an A record matching any active local IP), provides explicit LAN-adapter selection, and never fakes `matchesLan: true` prior to DNS propagation (`config.go`, `cloudflare.go`, `acme.go`, `manager.go`, `server/{http,secure}.go`, `SecureAccess.tsx`, `secureUtils.ts`). Verified by `TestCloudflareUpdateARecordAndManagerSync`, `server/secure_test.go` (`-race`), and `verify_secure_access.cjs`. *(Live Cloudflare API & real DHCP LAN IP change drill remain pending.)*
+- **Cloudflare DNS A-Record Sync on LAN IP Change (`FR-145` / `AC-062`, committed at `5746820`, `IMPLEMENTED_BUT_NOT_FULLY_TESTED`, DNS-safety audited)**: Defaults to **`diagnostics-only`** (never auto-writes DNS unless the host explicitly opts into `cloudflare-private-lan`). Strictly protects public IP A records (`ErrCFPublicRecordProtected` in both manual and auto modes), detects and refuses `CNAME`/`AAAA`/multiple-`A` conflicts (`ErrCFARecordConflict`), requires `confirmPrivateLan: true` (plus `allowCreate: true` for missing records), avoids guessing across multi-NIC hosts (never overwrites an A record matching any active local IP), provides explicit LAN-adapter selection, and never fakes `matchesLan: true` prior to DNS propagation (`config.go`, `cloudflare.go`, `acme.go`, `manager.go`, `server/{http,secure}.go`, `SecureAccess.tsx`, `secureUtils.ts`). Verified by `TestCloudflareUpdateARecordAndManagerSync`, `server/secure_test.go` (`-race`), and `verify_secure_access.cjs`. *(Live Cloudflare API & real DHCP LAN IP change drill remain pending.)*
+- **Portable System A First-Run Consent Gate (`FR-047`, `FR-163`, `BR-028`, `AC-074`, uncommitted on `stable`, `IMPLEMENTED_BUT_NOT_FULLY_TESTED`)**: Mirrors `scripts/windows/VibeSync.iss` for portable/no-installer Windows launches (`consent.go`, `consent_windows.go`, `consent_other.go`, `app.go`, `main.go`, `server/http.go`, `SystemAConsent.tsx`, `consent.css`, `main.tsx`). Recognizes installer registry acceptance (`HKCU\Software\VibeSync\SystemAConsent=1` + version) or atomic `system_a_consent.json` acceptance; enforces server-side `403` on `POST /api/create` and `POST /api/desktop/join` until explicitly accepted; discloses exact caps (`20%` CPU, `1,024 MB` RAM, `50 Mbps` upload, host toggle OFF by default); defaults unchecked; closes app cleanly on Decline while noting browser viewing stays available; skips completely for browser guests; fits `400x560` min window. Production builds always enforce consent; test builds opt in via `-require-system-a-consent` / `-consent-dir`. Verified by `desktop/consent_test.go` (`-race`) and `verify_system_a_consent.cjs` (`5/5`). *(Clean Windows VM installer wizard/decline check and System A runtime helper engine remain pending.)*
 
 ## 3. Partially Completed Capabilities (Code Gaps Remaining)
 
 | Area | SRS IDs | Gap |
 |---|---|---|
-| **System A installer consent** | `FR-047`, `FR-163`, `BR-028`, `AC-074` | Inno Setup `VibeSync.iss` enforces mandatory consent, but portable/no-installer first-run consent UI and runtime helper engine do not exist. |
 | **Optional QR code** | `FR-003` | Join code and link work; optional QR presentation is not implemented. |
 | **Container coverage** | `FR-017` | MP4/M4V/WebM/MKV supported; AVI/legacy formats and video transcoding are not implemented. |
 | **Endurance & pressure coverage** | `FR-206`, `NFR-057`, `BR-042`, `AC-116` | Only 181s real-time combined run completed (`p2_22m.mkv` 22.4 Mbps at 256/512/1024 MiB); 45/70 Mbps fixtures absent and 2–3h unattended run not executed. |
@@ -84,9 +84,9 @@
 |---|---|---|
 | Host/guest/pending/rejected/cross-room auth | **PASS (automated)** | `v2_7_phase1_hardening_results.md`, `server/auth_audit_test.go`, `desktop/auth_audit_test.go`, `verify_client_trust.cjs` |
 | XSS / invite / secret redaction | **PASS (automated)** | `xss_and_invite_security.test.mjs` (`3/3`), `dns_check_test.go`, `secure_test.go` |
-| Go race detector (`-race`) | **PASS (rerun)** | `go vet ./...` (`EXIT=0`) + `secure` (`27.209s`), `server` (`6.963s`), `room` (`1.824s`), `compat` (`5.891s`), `logs` (`1.524s`) PASS with `VIBESYNC_FFMPEG_DIR` |
-| Frontend unit & build | **PASS (rerun)** | `110/110` unit tests PASS (`802.55ms`), `tsc --noEmit && vite build` PASS (`347ms`), desktop rebuild `EXIT=0` |
-| Combined batch E2E | **PASS (final sweep)** | `verify_room_controls.cjs` (`5/5` consecutive PASS, `EXIT_RC1..RC5=0`), `verify_chat_polish.cjs` (`6/6`), `verify_secure_access.cjs`, `verify_mic_gain.cjs` (`8/8`), `verify_notification_volume.cjs` (`6/6`), `verify_subtitles_fr199.cjs` (`4/4`), `verify_3a2.cjs` (`7/7`), `verify_compact_ui.cjs` all exited `0` (`STRAY=0`); earlier `FR-090` batch: `voice-test.cjs` (`EXIT_VT=0`), `verify_3b1.cjs` (`4/5` core PASS; pre-existing HTTPS `Guest link` mismatch) |
+| Go race detector (`-race`) | **PASS (rerun)** | `go vet ./...` (`EXIT=0`) + `desktop` (`2.006s`), `server` (`5.424s`), `room` (`1.661s`) PASS on portable System A consent; earlier `secure`/`compat`/`logs` PASS on `5746820` |
+| Frontend unit & build | **PASS (rerun)** | `110/110` unit tests PASS (`805.94ms`), `tsc --noEmit && vite build` PASS (`667ms`), desktop rebuild `EXIT=0` |
+| System A consent & regressions E2E | **PASS (uncommitted)** | `verify_system_a_consent.cjs` (`5/5`, `EXIT_CONSENT=0`), `verify_room_controls.cjs` (`EXIT_RC=0`), `verify_compact_ui.cjs` (`EXIT_CU=0`), `verify_3a2.cjs` (`7/7`, `EXIT_3A2=0`), `verify_secure_access.cjs` (`EXIT_SA=0`) |
 | High-bitrate Stage 6 cache stress (`256/512/1024 MiB`) | **PARTIAL** | `p2_22m.mkv` (`22.4 Mbps`) PASS; `45/70 Mbps` multi-rendition fixtures missing on disk |
 | Full 2–3-hour real-time endurance | **BLOCKED / NOT TESTED** | Only `181s` bounded run executed (`maxSyncSpreadSec: 0`, `leftoverCacheBytes: 0`) |
 | 10/20/50-participant physical LAN benchmark | **NOT TESTED** | Simulated HTTP rate-limit test only |

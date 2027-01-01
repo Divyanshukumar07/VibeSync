@@ -43,7 +43,15 @@ type Desktop struct {
 	secureAddrs       func() []string
 	localPort         int
 	updater           *updater.Service
+	consent           *ConsentStore
+	requestQuit       func()
 	slots             chan struct{}
+}
+
+// SystemAConsentAllowed reports whether this Windows desktop launch has satisfied
+// the mandatory one-time System A agreement (installed registry or portable consent file).
+func (d *Desktop) SystemAConsentAllowed() bool {
+	return d.consent == nil || d.consent.HasAccepted()
 }
 
 func (d *Desktop) UpdateStatus() updater.UpdateStatus {
@@ -361,10 +369,20 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.movie(w, r)
 		return
 	}
-	if (r.URL.Path == "/api/desktop/update/status" || r.URL.Path == "/api/desktop/update/pair/pending") && r.Method == "GET" {
+	if (r.URL.Path == "/api/desktop/update/status" || r.URL.Path == "/api/desktop/update/pair/pending" || r.URL.Path == "/api/desktop/consent/status") && r.Method == "GET" {
 		c, e := r.Cookie("vs_desktop")
 		if !loopback(r) || !sameOriginRead(r) || e != nil || !room.EqualSecret(c.Value, d.secret) {
 			problem(w, 403, "Desktop session unavailable.")
+			return
+		}
+		if r.URL.Path == "/api/desktop/consent/status" {
+			if d.consent == nil {
+				st := baseConsentStatus()
+				st.Accepted = true
+				writeJSON(w, http.StatusOK, st)
+				return
+			}
+			writeJSON(w, http.StatusOK, d.consent.Status())
 			return
 		}
 		if r.URL.Path == "/api/desktop/update/pair/pending" {
@@ -379,6 +397,40 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route := strings.TrimPrefix(r.URL.Path, "/api/desktop/")
+	if route == "consent/accept" && r.Method == "POST" {
+		var body struct {
+			Accepted bool `json:"accepted"`
+			Version  int  `json:"version"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil || dec.Decode(new(any)) != io.EOF {
+			problem(w, http.StatusBadRequest, "Invalid request.")
+			return
+		}
+		if d.consent == nil {
+			st := baseConsentStatus()
+			st.Accepted = true
+			writeJSON(w, http.StatusOK, st)
+			return
+		}
+		st, err := d.consent.Accept(body.Accepted, body.Version)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "status": st})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+		return
+	}
+	if route == "consent/decline" && r.Method == "POST" {
+		st := baseConsentStatus()
+		writeJSON(w, http.StatusOK, map[string]any{"declined": true, "browserNote": st.BrowserNote})
+		if d.requestQuit != nil {
+			quit := d.requestQuit
+			go quit()
+		}
+		return
+	}
 	if route == "update/check" && r.Method == "POST" {
 		writeJSON(w, http.StatusOK, d.CheckUpdates(r.Context()))
 		return
@@ -690,6 +742,10 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer d.mu.Unlock()
 	switch route {
 	case "join":
+		if !d.SystemAConsentAllowed() {
+			problem(w, http.StatusForbidden, ErrSystemAConsentRequired.Error())
+			return
+		}
 		if d.token != "" {
 			problem(w, 409, "Leave the current room before joining another.")
 			return

@@ -39,6 +39,8 @@ func main() {
 	debug := flag.Int("debug-port", 0, "WebView2 inspection port in test builds only")
 	versionJSON := flag.Bool("version-json", false, "Print version metadata JSON and exit (post-install health probe)")
 	enforceUpdate := flag.Bool("enforce-update-version", false, "Test-only flag: block mismatched NEW native desktop joins with HTTP 426")
+	requireConsent := flag.Bool("require-system-a-consent", false, "Test-only flag: enforce portable System A first-run consent in test builds")
+	consentDirFlag := flag.String("consent-dir", "", "Test-only flag: isolated directory for System A consent persistence")
 	flag.Parse()
 	if *versionJSON {
 		_ = json.NewEncoder(os.Stdout).Encode(version.Current())
@@ -98,6 +100,14 @@ func main() {
 	desktop := newDesktop()
 	desktop.updater = updaterSvc
 	desktop.localPort = actual
+	enforceConsent := testMode != "true" || *requireConsent
+	consentDir := DefaultConsentDir()
+	registryCheck := readInstallerSystemAConsent
+	if testMode == "true" && *consentDirFlag != "" {
+		consentDir = filepath.Clean(*consentDirFlag)
+		registryCheck = nil
+	}
+	desktop.consent = NewConsentStore(consentDir, enforceConsent, registryCheck)
 	secureMgr := secure.Open(secure.Options{
 		Logger:          logger,
 		ConflictProbeFn: discovery.FindHostnameConflicts,
@@ -229,6 +239,12 @@ func main() {
 			return fmt.Errorf("Could not open the browser.")
 		}
 		return nil
+	}
+	desktop.requestQuit = func() {
+		time.Sleep(150 * time.Millisecond)
+		if app != nil {
+			app.Quit()
+		}
 	}
 	if err := app.Run(); err != nil {
 		logger.Record(logs.ServiceError)

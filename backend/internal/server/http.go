@@ -26,6 +26,7 @@ type api struct {
 	limits          *limits
 	desktopVerified func(*http.Request) bool
 	desktopRead     func(*http.Request) bool
+	consentAllowed  func() bool
 	updater         UpdaterProvider
 	secure          *secure.Manager
 }
@@ -42,6 +43,9 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		}
 		if reader, ok := desktop[0].(interface{ VerifiedDesktopRead(*http.Request) bool }); ok {
 			a.desktopRead = reader.VerifiedDesktopRead
+		}
+		if consent, ok := desktop[0].(interface{ SystemAConsentAllowed() bool }); ok {
+			a.consentAllowed = consent.SystemAConsentAllowed
 		}
 		if up, ok := desktop[0].(UpdaterProvider); ok {
 			a.updater = up
@@ -326,6 +330,10 @@ func (a api) host(w http.ResponseWriter, r *http.Request) {
 func (a api) create(w http.ResponseWriter, r *http.Request) {
 	if !isLocalHost(r) {
 		fail(w, 403, room.ErrDenied)
+		return
+	}
+	if a.consentAllowed != nil && !a.consentAllowed() {
+		fail(w, 403, errors.New("Accept the System A automatic-movie-helper agreement before using the VibeSync Windows app. You can still watch in a web browser without accepting."))
 		return
 	}
 	var body struct {
