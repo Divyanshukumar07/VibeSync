@@ -1,7 +1,6 @@
 package server
 
 import (
-	"io"
 	"net/http"
 
 	"vibesync/internal/room"
@@ -118,6 +117,48 @@ func (a api) secureRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, err := a.secure.AttemptRenewal(r.Context())
+	if err != nil {
+		respond(w, 400, map[string]any{"error": err.Error(), "status": st})
+		return
+	}
+	respond(w, 200, st)
+}
+
+func (a api) secureVerifyCloudflare(w http.ResponseWriter, r *http.Request) {
+	if !a.allowSecureWrite(r) {
+		fail(w, 403, room.ErrDenied)
+		return
+	}
+	if a.secure == nil {
+		fail(w, 501, secure.ErrNotConfigured)
+		return
+	}
+	var req secure.CloudflareVerifyRequest
+	if !decodeWithLimit(w, r, &req, 8192) {
+		return
+	}
+	res, err := a.secure.VerifyCloudflare(r.Context(), req)
+	if err != nil {
+		respond(w, 400, map[string]any{"error": err.Error(), "result": res})
+		return
+	}
+	respond(w, 200, res)
+}
+
+func (a api) secureProvision(w http.ResponseWriter, r *http.Request) {
+	if !a.allowSecureWrite(r) {
+		fail(w, 403, room.ErrDenied)
+		return
+	}
+	if a.secure == nil {
+		fail(w, 501, secure.ErrNotConfigured)
+		return
+	}
+	var req secure.ProvisionRequest
+	if !decodeWithLimit(w, r, &req, 8192) {
+		return
+	}
+	st, err := a.secure.ProvisionAndEnableHTTPS(r.Context(), req)
 	if err != nil {
 		respond(w, 400, map[string]any{"error": err.Error(), "status": st})
 		return
@@ -244,6 +285,3 @@ func (a api) secureImportBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, 200, map[string]any{"preview": preview, "status": st, "applied": body.Apply})
 }
-
-// Drain body helper retained strictly for future streaming endpoints if needed.
-var _ = io.Discard

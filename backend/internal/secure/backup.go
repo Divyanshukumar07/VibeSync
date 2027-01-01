@@ -97,6 +97,7 @@ type BackupPreview struct {
 	HasCertificate bool   `json:"hasCertificate"`
 	HasPrivateKey  bool   `json:"hasPrivateKey"`
 	HasDNSToken    bool   `json:"hasDnsToken"`
+	HasACMEAccount bool   `json:"hasAcmeAccount,omitempty"`
 	SchemaVersion  int    `json:"schemaVersion"`
 	InstallationID string `json:"installationId,omitempty"`
 	KDF            string `json:"kdf"`
@@ -191,14 +192,21 @@ func ExportEncryptedBackup(cfg Config, sec Secrets, passphrase string, confirmed
 	// Never include active room tokens, passwords, join codes, or local movie paths.
 	payload, err := json.Marshal(backupPayload{
 		Config: Config{
-			SchemaVersion:  SchemaVersion,
-			Enabled:        false, // Restore safely disabled until user explicitly verifies/enables.
-			Hostname:       cfg.Hostname,
-			HTTPSPort:      cfg.HTTPSPort,
-			ProviderMode:   cfg.ProviderMode,
-			CertSource:     cfg.CertSource,
-			DNSRecordNote:  cfg.DNSRecordNote,
-			InstallationID: cfg.InstallationID,
+			SchemaVersion:    SchemaVersion,
+			Enabled:          false, // Restore safely disabled until user explicitly verifies/enables.
+			Hostname:         cfg.Hostname,
+			HTTPSPort:        cfg.HTTPSPort,
+			ProviderMode:     cfg.ProviderMode,
+			CertSource:       cfg.CertSource,
+			DNSRecordNote:    cfg.DNSRecordNote,
+			CloudflareZoneID: cfg.CloudflareZoneID,
+			ACMEEmail:        cfg.ACMEEmail,
+			ACMEStaging:      cfg.ACMEStaging,
+			ACMEAccountURL:   cfg.ACMEAccountURL,
+			ACMECertURL:      cfg.ACMECertURL,
+			LastRenewedAt:    cfg.LastRenewedAt,
+			NextRenewalAt:    cfg.NextRenewalAt,
+			InstallationID:   cfg.InstallationID,
 		},
 		Secrets: sec,
 	})
@@ -322,11 +330,25 @@ func DecryptEncryptedBackup(raw []byte, passphrase string) (Config, Secrets, Bac
 		return Config{}, Secrets{}, BackupPreview{}, err
 	}
 	payload.Config.ProviderMode = mode
-	if len(payload.Secrets.CertChainPEM) > maxCertPEMBytes || len(payload.Secrets.PrivateKeyPEM) > maxKeyPEMBytes || len(payload.Secrets.DNSToken) > maxDNSTokenBytes {
+	if len(payload.Secrets.CertChainPEM) > maxCertPEMBytes || len(payload.Secrets.PrivateKeyPEM) > maxKeyPEMBytes || len(payload.Secrets.DNSToken) > maxDNSTokenBytes || len(payload.Secrets.ACMEAccountKeyPEM) > maxKeyPEMBytes {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
 	}
-	if !isValidPEMInput(payload.Secrets.CertChainPEM) || !isValidPEMInput(payload.Secrets.PrivateKeyPEM) {
+	if !isValidPEMInput(payload.Secrets.CertChainPEM) || !isValidPEMInput(payload.Secrets.PrivateKeyPEM) || !isValidPEMInput(payload.Secrets.ACMEAccountKeyPEM) {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
+	}
+	if payload.Config.CloudflareZoneID != "" {
+		z, zerr := ValidateZoneID(payload.Config.CloudflareZoneID)
+		if zerr != nil {
+			return Config{}, Secrets{}, BackupPreview{}, zerr
+		}
+		payload.Config.CloudflareZoneID = z
+	}
+	if payload.Config.ACMEEmail != "" {
+		em, eerr := ValidateEmail(payload.Config.ACMEEmail)
+		if eerr != nil {
+			return Config{}, Secrets{}, BackupPreview{}, eerr
+		}
+		payload.Config.ACMEEmail = em
 	}
 	payload.Config.Enabled = false // Never silently auto-enable restored secrets without user action.
 	disclosure := "Restoring replaces saved domain configuration and secrets on this host only. HTTPS remains disabled until you verify and enable it."
@@ -340,6 +362,7 @@ func DecryptEncryptedBackup(raw []byte, passphrase string) (Config, Secrets, Bac
 		HasCertificate: strings.TrimSpace(payload.Secrets.CertChainPEM) != "",
 		HasPrivateKey:  strings.TrimSpace(payload.Secrets.PrivateKeyPEM) != "",
 		HasDNSToken:    strings.TrimSpace(payload.Secrets.DNSToken) != "",
+		HasACMEAccount: strings.TrimSpace(payload.Secrets.ACMEAccountKeyPEM) != "",
 		SchemaVersion:  payload.Config.SchemaVersion,
 		InstallationID: payload.Config.InstallationID,
 		KDF:            env.KDF,

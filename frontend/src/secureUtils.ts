@@ -29,6 +29,16 @@ export type SecureStatus = {
   providerMode: 'manual' | 'dns01-cloudflare'
   certSource: string
   dnsRecordNote?: string
+  cloudflareZoneId?: string
+  acmeEmail?: string
+  acmeStaging?: boolean
+  hasAcmeAccount?: boolean
+  tokenInvalid?: boolean
+  setupProgress?: {
+    busy: boolean
+    stage?: string
+    message?: string
+  }
   hasCertificate: boolean
   hasPrivateKey: boolean
   hasDnsToken: boolean
@@ -43,9 +53,13 @@ export type SecureStatus = {
   renewal?: {
     automatedAvailable: boolean
     renewalDue: boolean
+    nextRenewalAt?: number
+    lastRenewedAt?: number
     lastAttemptAt?: number
     lastResult?: string
     lastError?: string
+    tokenInvalid?: boolean
+    backoffUntil?: number
     manualSteps: string
   }
   conflict?: {
@@ -111,6 +125,44 @@ export function validateHostnameDraft(raw: string): string | null {
   }
   return null
 }
+
+export type CloudflareVerifyResult = {
+  ok: boolean
+  message: string
+  tokenInvalid?: boolean
+  aRecord?: { found: boolean; ips?: string[]; proxied?: boolean }
+  resolvedIps: string[]
+  expectedLanIps: string[]
+  matchesLan: boolean
+  proxyWarning?: string
+  dnsWarning?: string
+}
+
+export function validateZoneIdDraft(raw: string): string | null {
+  const z = raw.trim().toLowerCase()
+  if (!/^[a-f0-9]{32}$/.test(z)) {
+    return 'Enter a valid 32-character Cloudflare Zone ID (hexadecimal letters and digits).'
+  }
+  return null
+}
+
+export function validateEmailDraft(raw: string): string | null {
+  const e = raw.trim()
+  if (!e) return null
+  if (e.length > 254 || !/^[^\s@<>'"]+@[^\s@<>'"]+\.[^\s@<>'"]+$/.test(e)) {
+    return 'Enter a valid contact email address or leave it blank.'
+  }
+  return null
+}
+
+export const SECURE_SETUP_STAGES = [
+  { id: 'verifying-cloudflare', label: 'Verifying Cloudflare access' },
+  { id: 'creating-challenge', label: 'Creating DNS challenge' },
+  { id: 'waiting-propagation', label: 'Waiting for DNS propagation' },
+  { id: 'requesting-certificate', label: 'Requesting certificate' },
+  { id: 'validating-certificate', label: 'Validating certificate' },
+  { id: 'enabling-https', label: 'Enabling HTTPS' },
+] as const
 
 export function validatePortDraft(port: number): string | null {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {

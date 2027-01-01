@@ -40,9 +40,14 @@ func main() {
 	links := server.Addresses(*port)
 	compatEngine := compat.Open()
 	rooms := &room.Store{Logger: logger, Compat: compatEngine}
-	secureMgr := secure.Open(secure.Options{Logger: logger, ConflictProbeFn: discovery.FindHostnameConflicts})
+	secureMgr := secure.Open(secure.Options{
+		Logger:          logger,
+		ConflictProbeFn: discovery.FindHostnameConflicts,
+		ACMEIssuer:      secure.NewLegoACMEAdapter(secure.LegoOptions{}),
+	})
 	handler := server.NewSecure(rooms, http.FileServer(http.Dir(*web)), links, secureMgr)
 	secureMgr.SetHandler(handler)
+	secureMgr.StartRenewalScheduler()
 	srv := server.HTTPServer(*port, handler)
 	listener, err := net.Listen("tcp4", srv.Addr)
 	if err != nil {

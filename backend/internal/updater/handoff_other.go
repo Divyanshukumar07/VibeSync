@@ -3,7 +3,6 @@
 package updater
 
 import (
-	"errors"
 	"os/exec"
 	"time"
 )
@@ -19,5 +18,3 @@ func spawnDetached(exePath string, args ...string) error {
 	}
 	return nil
 }
-
-var _ = errors.New

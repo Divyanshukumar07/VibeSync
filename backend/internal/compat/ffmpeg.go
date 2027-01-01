@@ -1256,12 +1256,6 @@ func (s *Session) BudgetInputs() (bps float64, targetDur int, reason string) {
 	return s.avgBps, td, reason
 }
 
-func (s *Session) avgBitrateBps() float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.avgBps
-}
-
 // SyncPlayback reuses a generation only inside its currently published source window.
 // Called ONLY from authorized server playback mutations or initial selection.
 func (s *Session) SyncPlayback(position float64, force bool) (uint64, float64, error) {

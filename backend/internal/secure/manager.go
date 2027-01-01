@@ -29,9 +29,14 @@ type Options struct {
 	CustomRoots     *x509.CertPool // Test-only isolated root pool; nil uses OS trust store.
 	LookupIPFn      func(ctx context.Context, host string) ([]netip.Addr, error)
 	ConflictProbeFn func(ctx context.Context, hostHash, selfInstHash string) []string
-	ACMEClient      ACMEClient
-	DNSProvider     DNS01Provider
-	NowFn           func() time.Time
+	ACMEClient           ACMEClient
+	ACMEIssuer           ACMEIssuer
+	DNSProvider          DNS01Provider
+	CFProviderFactory    func(zoneID, token, hostname string) (*CloudflareProvider, error)
+	RenewalCheckInterval time.Duration
+	RenewalBackoffBase   time.Duration
+	RenewalBackoffMax    time.Duration
+	NowFn                func() time.Time
 }
 
 // InterfaceInfo describes a usable private IPv4 interface (Wi-Fi, hotspot, Ethernet).
@@ -88,6 +93,12 @@ type Status struct {
 	StoragePath       string     `json:"storagePath"`
 	SavedLocally      bool       `json:"savedLocally"`
 	LastUpdatedAt     int64      `json:"lastUpdatedAt"`
+	CloudflareZoneID  string           `json:"cloudflareZoneId,omitempty"`
+	ACMEEmail         string           `json:"acmeEmail,omitempty"`
+	ACMEStaging       bool             `json:"acmeStaging,omitempty"`
+	HasACMEAccount    bool             `json:"hasAcmeAccount,omitempty"`
+	TokenInvalid      bool             `json:"tokenInvalid,omitempty"`
+	SetupProgress     SetupProgress    `json:"setupProgress"`
 	HTTPSAddresses    []string         `json:"httpsAddresses"`
 	Interfaces        []InterfaceInfo  `json:"interfaces,omitempty"`
 	Certificate       CertReport       `json:"certificate"`
@@ -130,22 +141,37 @@ type Manager struct {
 	lookupIPFn           func(ctx context.Context, host string) ([]netip.Addr, error)
 	conflictProbeFn      func(ctx context.Context, hostHash, selfInstHash string) []string
 	acmeClient           ACMEClient
+	acmeIssuer           ACMEIssuer
 	dnsProvider          DNS01Provider
+	cfProviderFactory    func(zoneID, token, hostname string) (*CloudflareProvider, error)
+	renewalCheckInterval time.Duration
+	renewalBackoffBase   time.Duration
+	renewalBackoffMax    time.Duration
+	consecutiveFailures  int
+	nextRetryAt          time.Time
+	tokenInvalid         bool
+	setupBusy            bool
+	setupStage           string
+	setupMessage         string
+	schedCtx             context.Context
+	schedCancel          context.CancelFunc
+	schedWG              sync.WaitGroup
 	lastRenewalAttemptAt int64
 	lastRenewalResult    string
 	lastRenewalError     string
 	lastConflict         HostnameConflict
 	nowFn                func() time.Time
-	cfg          Config
-	sec          Secrets
-	savedLocally bool
-	lastErr      string
-	srv          *http.Server
-	listener     net.Listener
-	listenAddr   string
-	activeHost   string
-	activePort   int
-	lastCert     CertReport
+	cfg                  Config
+	sec                  Secrets
+	savedLocally         bool
+	lastErr              string
+	srv                  *http.Server
+	listener             net.Listener
+	listenAddr           string
+	activeHost           string
+	activePort           int
+	activePair           *tls.Certificate
+	lastCert             CertReport
 }
 
 func Open(opts Options) *Manager {
@@ -163,18 +189,32 @@ func Open(opts Options) *Manager {
 	if opts.NowFn == nil {
 		opts.NowFn = time.Now
 	}
+	if opts.RenewalCheckInterval <= 0 {
+		opts.RenewalCheckInterval = 6 * time.Hour
+	}
+	if opts.RenewalBackoffBase <= 0 {
+		opts.RenewalBackoffBase = 15 * time.Minute
+	}
+	if opts.RenewalBackoffMax <= 0 {
+		opts.RenewalBackoffMax = 24 * time.Hour
+	}
 	m := &Manager{
-		dir:             opts.Dir,
-		logger:          opts.Logger,
-		handler:         opts.Handler,
-		localIPsFn:      opts.LocalIPsFn,
-		customRoots:     opts.CustomRoots,
-		lookupIPFn:      opts.LookupIPFn,
-		conflictProbeFn: opts.ConflictProbeFn,
-		acmeClient:      opts.ACMEClient,
-		dnsProvider:     opts.DNSProvider,
-		nowFn:           opts.NowFn,
-		cfg:             defaultConfig(),
+		dir:                  opts.Dir,
+		logger:               opts.Logger,
+		handler:              opts.Handler,
+		localIPsFn:           opts.LocalIPsFn,
+		customRoots:          opts.CustomRoots,
+		lookupIPFn:           opts.LookupIPFn,
+		conflictProbeFn:      opts.ConflictProbeFn,
+		acmeClient:           opts.ACMEClient,
+		acmeIssuer:           opts.ACMEIssuer,
+		dnsProvider:          opts.DNSProvider,
+		cfProviderFactory:    opts.CFProviderFactory,
+		renewalCheckInterval: opts.RenewalCheckInterval,
+		renewalBackoffBase:   opts.RenewalBackoffBase,
+		renewalBackoffMax:    opts.RenewalBackoffMax,
+		nowFn:                opts.NowFn,
+		cfg:                  defaultConfig(),
 	}
 	if cfg, err := loadConfigFile(opts.Dir); err == nil {
 		m.cfg = cfg
@@ -203,12 +243,6 @@ func (m *Manager) SetHandler(h http.Handler) {
 	}
 }
 
-func (m *Manager) SetConflictProbeFn(fn func(ctx context.Context, hostHash, selfInstHash string) []string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.conflictProbeFn = fn
-}
-
 // HostAdvert returns non-secret hashed hostname/installation identity for LAN conflict checks.
 func (m *Manager) HostAdvert() discovery.HostAdvert {
 	m.mu.Lock()
@@ -225,6 +259,14 @@ func (m *Manager) HostAdvert() discovery.HostAdvert {
 }
 
 func (m *Manager) Close() {
+	m.mu.Lock()
+	cancel := m.schedCancel
+	m.schedCancel = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		m.schedWG.Wait()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopListenerLocked()
@@ -248,6 +290,7 @@ func (m *Manager) stopListenerLocked() {
 	m.listenAddr = ""
 	m.activeHost = ""
 	m.activePort = 0
+	m.activePair = nil
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -285,10 +328,19 @@ func (m *Manager) startListenerLocked() error {
 		m.lastErr = fmt.Sprintf("Could not listen on HTTPS port %d (%v).", m.cfg.HTTPSPort, err)
 		return errors.New(m.lastErr)
 	}
+	cp := pair
+	m.activePair = &cp
 	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{pair},
-		NextProtos:   []string{"http/1.1"},
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.activePair == nil {
+				return nil, errors.New("TLS certificate unavailable")
+			}
+			return m.activePair, nil
+		},
+		NextProtos: []string{"http/1.1"},
 	}
 	srv := &http.Server{
 		Handler:           m.handler,
@@ -342,10 +394,6 @@ func (m *Manager) SecureAddresses() []string {
 		return nil
 	}
 	return []string{"https://" + net.JoinHostPort(m.activeHost, strconv.Itoa(m.activePort))}
-}
-
-func (m *Manager) IsReady() bool {
-	return len(m.SecureAddresses()) > 0
 }
 
 func (m *Manager) Status() Status {
@@ -491,6 +539,9 @@ func (m *Manager) SetEnabled(enabled bool) (Status, error) {
 func (m *Manager) Clear(clearSecrets bool) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.setupBusy {
+		return m.statusLocked(), errors.New("Cannot clear Secure HTTPS while setup or renewal is running.")
+	}
 	m.stopListenerLocked()
 	m.cfg.Enabled = false
 	m.lastErr = ""
@@ -498,6 +549,13 @@ func (m *Manager) Clear(clearSecrets bool) (Status, error) {
 		m.cfg = defaultConfig()
 		m.sec = Secrets{}
 		m.lastCert = CertReport{}
+		m.tokenInvalid = false
+		m.consecutiveFailures = 0
+		m.nextRetryAt = time.Time{}
+		m.lastRenewalResult = ""
+		m.lastRenewalError = ""
+		m.setupStage = StageIdle
+		m.setupMessage = ""
 		if err := saveSecretsFile(m.dir, Secrets{}); err != nil {
 			return m.statusLocked(), err
 		}
@@ -603,6 +661,12 @@ func (m *Manager) statusLocked() Status {
 		HasCertificate:    strings.TrimSpace(m.sec.CertChainPEM) != "",
 		HasPrivateKey:     strings.TrimSpace(m.sec.PrivateKeyPEM) != "",
 		HasDNSToken:       strings.TrimSpace(m.sec.DNSToken) != "",
+		HasACMEAccount:    strings.TrimSpace(m.sec.ACMEAccountKeyPEM) != "",
+		CloudflareZoneID:  m.cfg.CloudflareZoneID,
+		ACMEEmail:         m.cfg.ACMEEmail,
+		ACMEStaging:       m.cfg.ACMEStaging,
+		TokenInvalid:      m.tokenInvalid,
+		SetupProgress:     SetupProgress{Busy: m.setupBusy, Stage: m.setupStage, Message: m.setupMessage},
 		OSProtected:       osProtectedStorage,
 		StorageNote:       storageProtectionNote,
 		StoragePath:       m.dir,
@@ -612,12 +676,21 @@ func (m *Manager) statusLocked() Status {
 		Interfaces:     PrivateIPv4Interfaces(),
 		Certificate:    m.lastCert,
 		Renewal: RenewalStatus{
-			AutomatedAvailable: m.acmeClient != nil && m.dnsProvider != nil,
+			AutomatedAvailable: (m.acmeIssuer != nil) || (m.acmeClient != nil && m.dnsProvider != nil),
 			RenewalDue:         m.lastCert.Present && (m.lastCert.Expired || m.lastCert.DaysUntilExpiry <= renewalWindowDays),
+			NextRenewalAt:      m.cfg.NextRenewalAt,
+			LastRenewedAt:      m.cfg.LastRenewedAt,
 			LastAttemptAt:      m.lastRenewalAttemptAt,
 			LastResult:         m.lastRenewalResult,
 			LastError:          m.lastRenewalError,
-			ManualSteps:        manualDNS01Steps(m.cfg.Hostname),
+			TokenInvalid:       m.tokenInvalid,
+			BackoffUntil: func() int64 {
+				if m.nextRetryAt.IsZero() {
+					return 0
+				}
+				return m.nextRetryAt.UnixMilli()
+			}(),
+			ManualSteps: manualDNS01Steps(m.cfg.Hostname),
 		},
 		Conflict:    m.lastConflict,
 		LastError:   m.lastErr,

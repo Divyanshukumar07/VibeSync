@@ -2,8 +2,12 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { desktop, post } from './client'
 import {
   describeSecureReadiness,
+  SECURE_SETUP_STAGES,
+  validateEmailDraft,
   validateHostnameDraft,
   validatePortDraft,
+  validateZoneIdDraft,
+  type CloudflareVerifyResult,
   type ConnectionMode,
   type SecureStatus,
   type SecureTestReport,
@@ -313,8 +317,10 @@ export function SecureGuestAccessSection({
   onStatusChange: (next: SecureStatus) => void
 }) {
   const [hostname, setHostname] = useState(status?.hostname ?? '')
+  const [zoneId, setZoneId] = useState(status?.cloudflareZoneId ?? '')
+  const [email, setEmail] = useState(status?.acmeEmail ?? '')
+  const [staging, setStaging] = useState(Boolean(status?.acmeStaging))
   const [port, setPort] = useState(String(status?.httpsPort ?? 8443))
-  const [providerMode, setProviderMode] = useState<'manual' | 'dns01-cloudflare'>(status?.providerMode ?? 'manual')
   const [dnsRecordNote, setDnsRecordNote] = useState(status?.dnsRecordNote ?? '')
   const [certChainPem, setCertChainPem] = useState('')
   const [privateKeyPem, setPrivateKeyPem] = useState('')
@@ -322,8 +328,10 @@ export function SecureGuestAccessSection({
   const [helpOpen, setHelpOpen] = useState(false)
   const [helpHover, setHelpHover] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [provisioning, setProvisioning] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [verifyResult, setVerifyResult] = useState<CloudflareVerifyResult>()
   const [report, setReport] = useState<SecureTestReport>()
 
   // Backup / profile controls
@@ -332,19 +340,104 @@ export function SecureGuestAccessSection({
   const [backupPass, setBackupPass] = useState('')
   const [backupConfirm, setBackupConfirm] = useState(false)
   const [backupText, setBackupText] = useState('')
-  const [backupPreview, setBackupPreview] = useState<{ hostname: string; httpsPort: number; hasPrivateKey: boolean; hasDnsToken: boolean; kdf?: string; legacyKdf?: boolean; disclosure: string }>()
+  const [backupPreview, setBackupPreview] = useState<{ hostname: string; httpsPort: number; hasPrivateKey: boolean; hasDnsToken: boolean; hasAcmeAccount?: boolean; kdf?: string; legacyKdf?: boolean; disclosure: string }>()
 
   useEffect(() => {
     if (!status) return
     setHostname(status.hostname || '')
+    setZoneId(status.cloudflareZoneId || '')
+    setEmail(status.acmeEmail || '')
+    setStaging(Boolean(status.acmeStaging))
     setPort(String(status.httpsPort || 8443))
-    setProviderMode(status.providerMode || 'manual')
     setDnsRecordNote(status.dnsRecordNote || '')
-  }, [status?.hostname, status?.httpsPort, status?.providerMode, status?.dnsRecordNote]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [status?.hostname, status?.cloudflareZoneId, status?.acmeEmail, status?.acmeStaging, status?.httpsPort, status?.dnsRecordNote]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Poll /api/secure/status while provisioning so live 6-stage progress updates smoothly.
+  useEffect(() => {
+    if (!provisioning) return
+    const timer = window.setInterval(() => {
+      void fetch('/api/secure/status', { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() as Promise<SecureStatus> : undefined))
+        .then(next => { if (next) onStatusChange(next) })
+        .catch(() => {})
+    }, 700)
+    return () => window.clearInterval(timer)
+  }, [provisioning, onStatusChange])
 
   const badges = describeSecureReadiness(status)
+  const tokenWarn = Boolean(status?.tokenInvalid || status?.renewal?.tokenInvalid)
+  const currentStage = status?.setupProgress?.stage || ''
+  const stageIdx = SECURE_SETUP_STAGES.findIndex(s => s.id === currentStage)
+  const showProgress = provisioning || (currentStage && currentStage !== 'idle')
 
-  async function save(enableAfter: boolean) {
+  async function verifyCloudflare() {
+    setError(''); setNotice(''); setVerifyResult(undefined)
+    const hErr = validateHostnameDraft(hostname)
+    if (hErr) { setError(hErr); return }
+    const zErr = validateZoneIdDraft(zoneId)
+    if (zErr) { setError(zErr); return }
+    if (!dnsToken.trim() && !status?.hasDnsToken) {
+      setError('Enter a Cloudflare API token with DNS Edit permission for this zone.')
+      return
+    }
+    setBusy(true)
+    try {
+      const res = await post<CloudflareVerifyResult>('secure/cloudflare/verify', {
+        hostname: hostname.trim(),
+        cloudflareZoneId: zoneId.trim(),
+        dnsToken: dnsToken.trim(),
+      })
+      setVerifyResult(res)
+      setNotice(res.message)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Cloudflare verification failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function provisionHTTPS() {
+    setError(''); setNotice(''); setVerifyResult(undefined)
+    const hErr = validateHostnameDraft(hostname)
+    if (hErr) { setError(hErr); return }
+    const zErr = validateZoneIdDraft(zoneId)
+    if (zErr) { setError(zErr); return }
+    const eErr = validateEmailDraft(email)
+    if (eErr) { setError(eErr); return }
+    const portNum = Number(port)
+    const pErr = validatePortDraft(portNum)
+    if (pErr) { setError(pErr); return }
+    if (!dnsToken.trim() && !status?.hasDnsToken) {
+      setError('Enter a Cloudflare API token with DNS Edit permission for this zone.')
+      return
+    }
+    setBusy(true)
+    setProvisioning(true)
+    try {
+      const next = await post<SecureStatus>('secure/provision', {
+        hostname: hostname.trim(),
+        httpsPort: portNum,
+        cloudflareZoneId: zoneId.trim(),
+        dnsToken: dnsToken.trim(),
+        acmeEmail: email.trim(),
+        acmeStaging: staging,
+      })
+      onStatusChange(next)
+      setDnsToken('')
+      setNotice(staging ? 'Staging certificate issued and enabled (not trusted by browsers).' : 'Certificate issued and Secure HTTPS enabled.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Automatic Secure HTTPS setup failed.')
+      try {
+        const refreshed = await fetch('/api/secure/status', { cache: 'no-store' })
+        if (refreshed.ok) onStatusChange(await refreshed.json() as SecureStatus)
+      } catch {}
+    } finally {
+      setProvisioning(false)
+      setBusy(false)
+    }
+  }
+
+  async function saveManual(enableAfter: boolean) {
     setError(''); setNotice('')
     const hErr = hostname.trim() || enableAfter ? validateHostnameDraft(hostname) : null
     if (hErr) { setError(hErr); return }
@@ -357,7 +450,7 @@ export function SecureGuestAccessSection({
         enabled: enableAfter,
         hostname: hostname.trim(),
         httpsPort: portNum,
-        providerMode,
+        providerMode: 'manual',
         dnsRecordNote: dnsRecordNote.trim(),
         certChainPem,
         privateKeyPem,
@@ -367,7 +460,7 @@ export function SecureGuestAccessSection({
       setCertChainPem('')
       setPrivateKeyPem('')
       setDnsToken('')
-      setNotice(enableAfter ? 'Saved locally and Secure HTTPS enabled.' : 'Saved locally. Offline LAN remains active.')
+      setNotice(enableAfter ? 'Certificate imported and Secure HTTPS enabled.' : 'Saved locally. Offline LAN remains active.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save Secure Guest Access settings.')
     } finally {
@@ -488,15 +581,9 @@ export function SecureGuestAccessSection({
     </div>
 
     <div className="secure-requirements" aria-label="HTTPS requirements">
-      <strong>What Secure HTTPS requires</strong>
-      <ol>
-        <li>A domain or subdomain you own.</li>
-        <li>DNS resolving to this Windows host&apos;s reachable LAN IP.</li>
-        <li>A valid publicly trusted certificate issued for that hostname.</li>
-        <li>The matching certificate private key.</li>
-      </ol>
+      <strong>Automatic Cloudflare DNS-01 + Let&apos;s Encrypt (LAN HTTPS)</strong>
       <small>
-        Cloudflare DNS alone does not create a certificate for VibeSync. For Cloudflare A records, choose <strong>DNS only (gray cloud)</strong> for direct LAN access. Certificates are issued/renewed using a <strong>DNS-01 TXT challenge</strong> (manual import is supported today; VibeSync does not automatically modify DNS, firewall, or router settings).
+        Provides trusted HTTPS for <strong>same-Wi-Fi LAN access only</strong> (no public tunnel, router port forwarding, or public relay). Create a <strong>DNS only (gray cloud)</strong> A record pointing to your Windows Wi-Fi IP, and a scoped Cloudflare token limited to <strong>Zone &gt; DNS &gt; Edit</strong> for one zone (Zone Read is not required).
       </small>
     </div>
 
@@ -506,6 +593,9 @@ export function SecureGuestAccessSection({
       <div className="secure-badge-row"><strong>Browser Mic / Camera</strong><span className={status?.browserMediaReady ? 'secure-badge-ok' : 'secure-badge-muted'}>{badges.browserMedia}</span></div>
     </div>
 
+    {tokenWarn && <p className="error" role="alert" data-testid="secure-token-invalid">
+      Cloudflare API token appears invalid or revoked. Enter a fresh DNS Edit token and click Verify Cloudflare to keep automatic renewals working.
+    </p>}
     {status?.savedLocally && <span className="secure-saved-pill" role="status">Saved locally on this installation ({status.osProtected ? 'Windows DPAPI protected' : '0600 file protected'})</span>}
     {status?.conflict?.detected && <p className="error" role="alert" data-testid="secure-conflict">{status.conflict.message}</p>}
     {status?.interfaces && status.interfaces.length > 0 && (() => {
@@ -518,48 +608,70 @@ export function SecureGuestAccessSection({
         {otherIfaces.length > 0 && <small className="settings-note">Other/virtual adapters (verify before using): {otherIfaces.map(i => `${i.name} (${i.ip})`).join(' · ')}</small>}
       </div>
     })()}
-    {status?.renewal?.manualSteps && <p className="settings-note" data-testid="secure-renewal-note">
-      {status.renewal.automatedAvailable ? 'Automated ACME DNS-01 available.' : 'Manual DNS-01 issuance/renewal:'} {status.renewal.manualSteps}
-      {status.renewal.lastError ? ` Last check: ${status.renewal.lastError}` : ''}
-    </p>}
+    {status?.renewal && (status.renewal.nextRenewalAt || status.renewal.lastResult || status.renewal.lastError) && (
+      <div className="secure-renewal-box" data-testid="secure-renewal-note">
+        {status.renewal.nextRenewalAt ? <div><strong>Next renewal check:</strong> {new Date(status.renewal.nextRenewalAt).toLocaleDateString()}</div> : null}
+        {status.renewal.lastResult ? <div><strong>Last renewal result:</strong> {status.renewal.lastResult}</div> : null}
+        {status.renewal.lastError ? <small className="settings-note">{status.renewal.lastError}</small> : null}
+      </div>
+    )}
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p className="settings-note" role="status">{notice}</p>}
+    {verifyResult && (
+      <div className={'secure-verify-box ' + (verifyResult.ok && !verifyResult.proxyWarning && !verifyResult.dnsWarning ? 'ok' : 'warn')} data-testid="secure-cf-verify">
+        <div><strong>Cloudflare check:</strong> {verifyResult.ok ? 'Token & Zone verified' : 'Failed'}</div>
+        {verifyResult.proxyWarning && <small>{verifyResult.proxyWarning}</small>}
+        {verifyResult.dnsWarning && <small>{verifyResult.dnsWarning}</small>}
+        {verifyResult.matchesLan && <small>DNS matches this PC&apos;s LAN IP ({verifyResult.resolvedIps.join(', ')}).</small>}
+      </div>
+    )}
 
     <div className="secure-form">
-      <label>Custom hostname (FQDN)
+      <label>Hostname (FQDN)
         <input aria-label="Secure hostname" placeholder="watch.example.com" value={hostname} onChange={e => setHostname(e.target.value)} />
       </label>
-      <label>HTTPS port
-        <input aria-label="HTTPS port" type="number" min={1024} max={65535} value={port} onChange={e => setPort(e.target.value)} />
+      <label>Cloudflare Zone ID
+        <input aria-label="Cloudflare Zone ID" placeholder="32-character Zone ID from Cloudflare Overview" value={zoneId} onChange={e => setZoneId(e.target.value)} />
+        <small className="secure-field-help">Used directly with <code>/zones/&#123;zone_id&#125;/dns_records</code> so Zone Read permission is not required.</small>
       </label>
-      <label>Certificate / DNS mode
-        <select aria-label="Certificate provider mode" value={providerMode} onChange={e => setProviderMode(e.target.value as 'manual' | 'dns01-cloudflare')}>
-          <option value="manual">Manual publicly trusted certificate (PEM)</option>
-          <option value="dns01-cloudflare">DNS-01 provider config (Cloudflare-compatible note/token)</option>
-        </select>
+      <label>Cloudflare API token (write-only){status?.hasDnsToken ? ' — saved securely' : ''}
+        <input aria-label="Cloudflare API token" type="password" autoComplete="off" placeholder="DNS Edit token scoped to this zone (never shown back)" value={dnsToken} onChange={e => setDnsToken(e.target.value)} />
+        <small className="secure-field-help">Stored locally with OS protection ({status?.osProtected ? 'Windows DPAPI' : '0600'}). Never sent to guests or logs.</small>
       </label>
-      <label>DNS note (optional)
-        <input aria-label="DNS record note" placeholder="A record pointing to host private LAN IP" maxLength={240} value={dnsRecordNote} onChange={e => setDnsRecordNote(e.target.value)} />
-        <small className="secure-field-help">Informational only — does not create or update actual DNS records.</small>
+      <label>ACME contact email (optional)
+        <input aria-label="ACME contact email" type="email" placeholder="you@example.com (expiry notices from Let's Encrypt)" value={email} onChange={e => setEmail(e.target.value)} />
       </label>
-      <label>Certificate chain (PEM, write-only){status?.hasCertificate ? ' — saved' : ''}
-        <textarea aria-label="Certificate chain PEM" placeholder="Paste fullchain.cer / fullchain.pem (never shown back after save)" value={certChainPem} onChange={e => setCertChainPem(e.target.value)} />
-        <small className="secure-field-help">Paste the PEM full certificate chain issued for your hostname (e.g. <code>fullchain.cer</code> — public certificate chain).</small>
+      <label className="settings-note" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <input type="checkbox" style={{ width: 'auto' }} checked={staging} onChange={e => setStaging(e.target.checked)} />
+        <span>Use Let&apos;s Encrypt staging (testing only — not browser-trusted)</span>
       </label>
-      <label>Private key (PEM, write-only){status?.hasPrivateKey ? ' — saved securely' : ''}
-        <textarea aria-label="Private key PEM" placeholder="Paste cert.key / privkey.pem (stored via OS protection, never logged)" value={privateKeyPem} onChange={e => setPrivateKeyPem(e.target.value)} />
-        <small className="secure-field-help">Paste the matching PEM private key (e.g. <code>cert.key</code> — secret key). It is stored locally using OS protection and must never be shared.</small>
-      </label>
-      {providerMode === 'dns01-cloudflare' && <label>Least-privilege DNS API token (write-only){status?.hasDnsToken ? ' — saved securely' : ''}
-        <input aria-label="DNS API token" type="password" autoComplete="off" placeholder="Optional scoped DNS token (never shown back)" value={dnsToken} onChange={e => setDnsToken(e.target.value)} />
-      </label>}
     </div>
 
+    {showProgress && <ol className="secure-progress" data-testid="secure-setup-progress" aria-live="polite">
+      {SECURE_SETUP_STAGES.map((st, idx) => {
+        const state = currentStage === 'done'
+          ? 'done'
+          : currentStage === 'failed'
+            ? (idx < Math.max(stageIdx, 0) ? 'done' : idx === stageIdx ? 'fail' : 'pending')
+            : stageIdx > idx
+              ? 'done'
+              : stageIdx === idx
+                ? 'active'
+                : 'pending'
+        return <li key={st.id} className={`secure-progress-step ${state}`}>
+          <span className="secure-step-dot" aria-hidden="true">{state === 'done' ? '✓' : state === 'fail' ? '!' : state === 'active' ? '●' : '○'}</span>
+          <span>{st.label}</span>
+        </li>
+      })}
+    </ol>}
+
     <div className="secure-actions">
-      <button type="button" disabled={busy} onClick={() => void save(false)}>Save locally</button>
-      <button type="button" className="primary" disabled={busy} onClick={() => void save(true)}>Save &amp; enable HTTPS</button>
+      <button type="button" disabled={busy} onClick={() => void verifyCloudflare()}>Verify Cloudflare</button>
+      <button type="button" className="primary" disabled={busy} onClick={() => void provisionHTTPS()}>
+        {provisioning ? 'Enabling Secure HTTPS…' : 'Enable Secure HTTPS'}
+      </button>
       {status?.listenerRunning && <button type="button" disabled={busy} onClick={() => void toggle(false)}>Disable HTTPS</button>}
-      {!status?.listenerRunning && status?.configured && status?.hasCertificate && <button type="button" disabled={busy} onClick={() => void toggle(true)}>Enable HTTPS</button>}
+      {!status?.listenerRunning && status?.configured && status?.hasCertificate && <button type="button" disabled={busy} onClick={() => void toggle(true)}>Start HTTPS</button>}
       <button type="button" disabled={busy} onClick={() => void testConnection()}>Test Connection</button>
       {status?.configured && <button type="button" disabled={busy} onClick={() => {
         setBusy(true); setError(''); setNotice('')
@@ -572,6 +684,31 @@ export function SecureGuestAccessSection({
         <button type="button" className="leave" disabled={busy} onClick={() => void clearAll(true)}>Remove credentials</button>
       )}
     </div>
+
+    <details className="secure-advanced-pem" data-testid="secure-advanced-manual">
+      <summary>Advanced &gt; Import Existing Certificate</summary>
+      <div className="secure-form" style={{ marginTop: 8 }}>
+        <label>HTTPS port
+          <input aria-label="HTTPS port" type="number" min={1024} max={65535} value={port} onChange={e => setPort(e.target.value)} />
+        </label>
+        <label>DNS note (optional)
+          <input aria-label="DNS record note" placeholder="A record pointing to host private LAN IP" maxLength={240} value={dnsRecordNote} onChange={e => setDnsRecordNote(e.target.value)} />
+          <small className="secure-field-help">Informational only — does not create or update actual DNS records.</small>
+        </label>
+        <label>Certificate chain (PEM, write-only){status?.hasCertificate ? ' — saved' : ''}
+          <textarea aria-label="Certificate chain PEM" placeholder="Paste fullchain.cer / fullchain.pem (never shown back after save)" value={certChainPem} onChange={e => setCertChainPem(e.target.value)} />
+          <small className="secure-field-help">Paste the PEM full certificate chain issued for your hostname (e.g. <code>fullchain.cer</code> — public certificate chain).</small>
+        </label>
+        <label>Private key (PEM, write-only){status?.hasPrivateKey ? ' — saved securely' : ''}
+          <textarea aria-label="Private key PEM" placeholder="Paste cert.key / privkey.pem (stored via OS protection, never logged)" value={privateKeyPem} onChange={e => setPrivateKeyPem(e.target.value)} />
+          <small className="secure-field-help">Paste the matching PEM private key (e.g. <code>cert.key</code> — secret key). It is stored locally using OS protection and must never be shared.</small>
+        </label>
+        <div className="secure-actions">
+          <button type="button" disabled={busy} onClick={() => void saveManual(false)}>Save locally</button>
+          <button type="button" disabled={busy} onClick={() => void saveManual(true)}>Save &amp; enable HTTPS</button>
+        </div>
+      </div>
+    </details>
 
     {report && <div data-testid="secure-test-report">
       <p className="settings-note">{report.summary}</p>

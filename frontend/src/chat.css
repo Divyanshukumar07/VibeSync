@@ -1,6 +1,4 @@
 .chat-widget { position: relative; z-index: 6 }
-.room-overlay-bar { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin: 8px 0 }
-.room-overlay-bar .notifications { margin: 0 }
 .chat-trigger { position: relative }
 .chat-panel {
   display: flex;

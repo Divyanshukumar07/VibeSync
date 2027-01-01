@@ -63,9 +63,18 @@ async function main() {
     await host.getByRole('button', { name: 'Open Secure Guest Access Settings' }).click()
     await host.getByTestId('secure-access-panel').waitFor({ timeout: 5000 })
 
+    // Verify simplified 6-field wizard defaults (manual PEM hidden inside Advanced > Import Existing Certificate).
+    await host.getByLabel('Cloudflare Zone ID').waitFor({ timeout: 3000 })
+    await host.getByLabel('Cloudflare API token').waitFor({ timeout: 3000 })
+    await host.getByLabel('ACME contact email').waitFor({ timeout: 3000 })
+    await host.getByRole('button', { name: 'Verify Cloudflare' }).waitFor({ timeout: 3000 })
+    await host.getByRole('button', { name: 'Enable Secure HTTPS' }).waitFor({ timeout: 3000 })
+    assert.equal(await host.getByTestId('secure-advanced-manual').getAttribute('open'), null, 'Manual PEM import must start collapsed')
+
     // Verify invalid IP literal rejected client-side and storage help toggles.
     await host.getByRole('button', { name: 'Help for Secure Guest Access storage and backups' }).click()
     await host.getByText(/shareable profiles contain only hostname/i).waitFor()
+    await host.getByTestId('secure-advanced-manual').locator('summary').click()
     await host.getByLabel('Secure hostname').fill('192.168.1.5')
     await host.getByRole('button', { name: 'Save locally' }).click()
     await host.getByRole('alert').waitFor()
@@ -97,7 +106,7 @@ async function main() {
 
     // Host Settings > Advanced > Secure Guest Access is present inside the room.
     await host.getByRole('button', { name: /Settings/ }).click()
-    await host.locator('details.settings-advanced summary').click()
+    await host.locator('details.settings-advanced > summary').click()
     await host.getByTestId('secure-access-panel').waitFor({ timeout: 5000 })
     await host.getByRole('button', { name: 'Test Connection' }).click()
     await host.getByTestId('secure-test-report').waitFor({ timeout: 8000 })
@@ -115,6 +124,14 @@ async function main() {
     await guest.waitForSelector('[data-testid="camera-strip"]', { timeout: 10000 })
     await guest.getByRole('button', { name: /Settings/ }).click()
     assert.equal(await guest.getByTestId('secure-access-panel').count(), 0, 'Guests must never see host TLS configuration')
+    // Host-only Cloudflare verify & provision endpoints must reject unauthenticated/guest requests (403).
+    for (const ep of ['/api/secure/cloudflare/verify', '/api/secure/provision']) {
+      const codeRes = await guest.evaluate(async (p) => {
+        const r = await fetch(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        return r.status
+      }, ep)
+      assert.equal(codeRes, 403, `${ep} must reject guest calls with 403, got ${codeRes}`)
+    }
 
     console.log('SECURE_ACCESS_E2E_PASS (mode picker, help, DPAPI local save, profile/backup export, test report, guest isolation)')
   } finally {

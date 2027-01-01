@@ -5,8 +5,10 @@ import {
   describeSecureReadiness,
   isGuestCaptureSupported,
   preferredInviteLinks,
+  validateEmailDraft,
   validateHostnameDraft,
   validatePortDraft,
+  validateZoneIdDraft,
 } from '../../frontend/src/secureUtils.ts'
 
 test('buildWebSocketUrl matches origin scheme to prevent mixed-content WS on HTTPS', () => {
@@ -33,6 +35,12 @@ test('validateHostnameDraft and validatePortDraft reject invalid inputs', () => 
   assert.equal(validatePortDraft(8443), null)
   assert.ok(validatePortDraft(80))
   assert.ok(validatePortDraft(70000))
+  assert.equal(validateZoneIdDraft('0123456789abcdef0123456789ABCDEF'), null)
+  assert.ok(validateZoneIdDraft('short'))
+  assert.ok(validateZoneIdDraft('zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'))
+  assert.equal(validateEmailDraft(''), null)
+  assert.equal(validateEmailDraft('owner@example.com'), null)
+  assert.ok(validateEmailDraft('not-an-email'))
 })
 
 test('preferredInviteLinks advertises verified HTTPS while preserving HTTP LAN fallback', () => {

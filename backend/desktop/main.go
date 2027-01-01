@@ -98,11 +98,16 @@ func main() {
 	desktop := newDesktop()
 	desktop.updater = updaterSvc
 	desktop.localPort = actual
-	secureMgr := secure.Open(secure.Options{Logger: logger, ConflictProbeFn: discovery.FindHostnameConflicts})
+	secureMgr := secure.Open(secure.Options{
+		Logger:          logger,
+		ConflictProbeFn: discovery.FindHostnameConflicts,
+		ACMEIssuer:      secure.NewLegoACMEAdapter(secure.LegoOptions{}),
+	})
 	desktop.secureAddrs = secureMgr.SecureAddresses
 	web, _ := fs.Sub(assets, "web")
 	handler := server.NewSecure(rooms, desktop.web(http.FileServer(http.FS(web))), server.Addresses(actual), secureMgr, desktop)
 	secureMgr.SetHandler(handler)
+	secureMgr.StartRenewalScheduler()
 	srv := server.HTTPServer(actual, handler)
 	go func() {
 		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {

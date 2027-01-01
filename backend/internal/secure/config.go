@@ -37,6 +37,8 @@ var (
 	ErrInvalidHostname = errors.New("Enter a valid domain or subdomain (for example, watch.example.com), without http://, port, path, or wildcard.")
 	ErrInvalidPort     = errors.New("HTTPS port must be between 1024 and 65535.")
 	ErrInvalidProvider = errors.New("Choose Manual certificate or DNS-01 provider configuration.")
+	ErrInvalidZoneID   = errors.New("Enter a valid 32-character Cloudflare Zone ID (hexadecimal letters and digits).")
+	ErrInvalidEmail    = errors.New("Enter a valid contact email address or leave it blank.")
 	ErrNotConfigured   = errors.New("Secure HTTPS is not configured yet. Open Settings > Advanced > Secure Guest Access.")
 	ErrNotReady        = errors.New("Secure HTTPS is not ready or trusted yet. Check certificate and hostname status in Settings.")
 )
@@ -44,23 +46,31 @@ var (
 // Config stores non-secret domain preferences on the host installation only.
 // No room passwords, join codes, reconnect tokens, private keys, or DNS API tokens live here.
 type Config struct {
-	SchemaVersion  int    `json:"schemaVersion"`
-	Enabled        bool   `json:"enabled"`
-	Hostname       string `json:"hostname"`
-	HTTPSPort      int    `json:"httpsPort"`
-	ProviderMode   string `json:"providerMode"`
-	CertSource     string `json:"certSource"`
-	DNSRecordNote  string `json:"dnsRecordNote,omitempty"`
-	InstallationID string `json:"installationId"`
-	LastUpdatedAt  int64  `json:"lastUpdatedAt"`
+	SchemaVersion    int    `json:"schemaVersion"`
+	Enabled          bool   `json:"enabled"`
+	Hostname         string `json:"hostname"`
+	HTTPSPort        int    `json:"httpsPort"`
+	ProviderMode     string `json:"providerMode"`
+	CertSource       string `json:"certSource"`
+	DNSRecordNote    string `json:"dnsRecordNote,omitempty"`
+	CloudflareZoneID string `json:"cloudflareZoneId,omitempty"`
+	ACMEEmail        string `json:"acmeEmail,omitempty"`
+	ACMEStaging      bool   `json:"acmeStaging,omitempty"`
+	ACMEAccountURL   string `json:"acmeAccountUrl,omitempty"`
+	ACMECertURL      string `json:"acmeCertUrl,omitempty"`
+	LastRenewedAt    int64  `json:"lastRenewedAt,omitempty"`
+	NextRenewalAt    int64  `json:"nextRenewalAt,omitempty"`
+	InstallationID   string `json:"installationId"`
+	LastUpdatedAt    int64  `json:"lastUpdatedAt"`
 }
 
 // Secrets is stored exclusively inside OS-protected secrets.bin (DPAPI on Windows).
 // It is never serialized into ordinary config JSON, status replies, or logs.
 type Secrets struct {
-	CertChainPEM  string `json:"certChainPem,omitempty"`
-	PrivateKeyPEM string `json:"privateKeyPem,omitempty"`
-	DNSToken      string `json:"dnsToken,omitempty"`
+	CertChainPEM      string `json:"certChainPem,omitempty"`
+	PrivateKeyPEM     string `json:"privateKeyPem,omitempty"`
+	DNSToken          string `json:"dnsToken,omitempty"`
+	ACMEAccountKeyPEM string `json:"acmeAccountKeyPem,omitempty"`
 }
 
 // DefaultDir returns the per-user Windows/OS configuration directory for Secure Guest Access.
@@ -160,6 +170,41 @@ func validateProvider(mode string) (string, error) {
 	}
 }
 
+// ValidateZoneID enforces Cloudflare's 32-character lowercase hexadecimal Zone ID format.
+func ValidateZoneID(raw string) (string, error) {
+	z := strings.ToLower(strings.TrimSpace(raw))
+	if len(z) != 32 {
+		return "", ErrInvalidZoneID
+	}
+	for i := 0; i < len(z); i++ {
+		c := z[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", ErrInvalidZoneID
+		}
+	}
+	return z, nil
+}
+
+// ValidateEmail accepts an empty optional email or a simple bounded email address.
+func ValidateEmail(raw string) (string, error) {
+	email := strings.TrimSpace(raw)
+	if email == "" {
+		return "", nil
+	}
+	if len(email) > 254 || strings.ContainsAny(email, " \t\r\n<>\"'\\") {
+		return "", ErrInvalidEmail
+	}
+	at := strings.IndexByte(email, '@')
+	if at <= 0 || at != strings.LastIndexByte(email, '@') || at == len(email)-1 {
+		return "", ErrInvalidEmail
+	}
+	domain := email[at+1:]
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return "", ErrInvalidEmail
+	}
+	return email, nil
+}
+
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -254,6 +299,20 @@ func loadConfigFile(dir string) (Config, error) {
 	if len(parsed.DNSRecordNote) > maxNoteBytes {
 		parsed.DNSRecordNote = parsed.DNSRecordNote[:maxNoteBytes]
 	}
+	if parsed.CloudflareZoneID != "" {
+		z, zerr := ValidateZoneID(parsed.CloudflareZoneID)
+		if zerr != nil {
+			return cfg, zerr
+		}
+		parsed.CloudflareZoneID = z
+	}
+	if parsed.ACMEEmail != "" {
+		e, eerr := ValidateEmail(parsed.ACMEEmail)
+		if eerr != nil {
+			return cfg, eerr
+		}
+		parsed.ACMEEmail = e
+	}
 	return parsed, nil
 }
 
@@ -310,7 +369,7 @@ func saveSecretsFile(dir string, sec Secrets) error {
 		return errors.New("Configuration directory unavailable.")
 	}
 	path := filepath.Join(dir, "secrets.bin")
-	if sec.CertChainPEM == "" && sec.PrivateKeyPEM == "" && sec.DNSToken == "" {
+	if sec.CertChainPEM == "" && sec.PrivateKeyPEM == "" && sec.DNSToken == "" && sec.ACMEAccountKeyPEM == "" {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

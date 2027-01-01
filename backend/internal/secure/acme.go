@@ -2,6 +2,7 @@ package secure
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"time"
@@ -16,65 +17,492 @@ type DNS01Provider interface {
 	PresentTXT(ctx context.Context, fqdn, value string) (cleanup func(context.Context), err error)
 }
 
-// ACMEClient abstracts automated certificate issuance/renewal (e.g., via golang.org/x/crypto/acme
-// once a host connects an owned domain and real provider credentials).
+// ACMEClient abstracts automated certificate issuance/renewal for legacy/mock adapters.
 type ACMEClient interface {
 	RenewCertificate(ctx context.Context, hostname string, provider DNS01Provider, dnsToken string) (certChainPEM, privateKeyPEM string, err error)
+}
+
+// SetupProgress reports live non-secret provisioning progress to the host Settings UI.
+type SetupProgress struct {
+	Busy    bool   `json:"busy"`
+	Stage   string `json:"stage,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // RenewalStatus reports expiry guidance and non-secret renewal diagnostics.
 type RenewalStatus struct {
 	AutomatedAvailable bool   `json:"automatedAvailable"`
 	RenewalDue         bool   `json:"renewalDue"`
+	NextRenewalAt      int64  `json:"nextRenewalAt,omitempty"`
+	LastRenewedAt      int64  `json:"lastRenewedAt,omitempty"`
 	LastAttemptAt      int64  `json:"lastAttemptAt,omitempty"`
 	LastResult         string `json:"lastResult,omitempty"`
 	LastError          string `json:"lastError,omitempty"`
+	TokenInvalid       bool   `json:"tokenInvalid,omitempty"`
+	BackoffUntil       int64  `json:"backoffUntil,omitempty"`
 	ManualSteps        string `json:"manualSteps"`
 }
 
-var ErrACMEUnavailable = errors.New("Automated ACME DNS-01 issuance is not connected to a live CA/provider account yet. Use manual DNS-01 issuance and import fullchain.pem + privkey.pem.")
+// CloudflareVerifyRequest carries inputs to test DNS Write-only token + Zone ID + LAN A record.
+type CloudflareVerifyRequest struct {
+	Hostname         string `json:"hostname"`
+	CloudflareZoneID string `json:"cloudflareZoneId"`
+	DNSToken         string `json:"dnsToken,omitempty"`
+}
+
+// CloudflareVerifyResult summarizes token/zone checks and LAN DNS diagnostics (zero secrets).
+type CloudflareVerifyResult struct {
+	OK             bool                     `json:"ok"`
+	Message        string                   `json:"message"`
+	TokenInvalid   bool                     `json:"tokenInvalid,omitempty"`
+	ARecord        CloudflareARecordSummary `json:"aRecord"`
+	ResolvedIPs    []string                 `json:"resolvedIps"`
+	ExpectedLANIPs []string                 `json:"expectedLanIps"`
+	MatchesLAN     bool                     `json:"matchesLan"`
+	ProxyWarning   string                   `json:"proxyWarning,omitempty"`
+	DNSWarning     string                   `json:"dnsWarning,omitempty"`
+}
+
+// ProvisionRequest carries the simplified one-time Secure HTTPS setup parameters.
+type ProvisionRequest struct {
+	Hostname         string `json:"hostname"`
+	HTTPSPort        int    `json:"httpsPort,omitempty"`
+	CloudflareZoneID string `json:"cloudflareZoneId"`
+	DNSToken         string `json:"dnsToken,omitempty"`
+	ACMEEmail        string `json:"acmeEmail,omitempty"`
+	ACMEStaging      bool   `json:"acmeStaging,omitempty"`
+}
+
+var ErrACMEUnavailable = errors.New("Automated ACME DNS-01 issuance is not configured on this build. Use Advanced > Import Existing Certificate as a fallback.")
 
 func manualDNS01Steps(hostname string) string {
 	if hostname == "" {
-		return "Configure your domain first, issue a publicly trusted TLS certificate via DNS-01 (no port forwarding), then import fullchain.pem and privkey.pem."
+		return "Configure your domain, Cloudflare Zone ID, and a DNS Write-only API token for automatic Let's Encrypt issuance — or import an existing PEM certificate under Advanced."
 	}
-	return fmt.Sprintf("Create TXT record _acme-challenge.%s during online DNS-01 validation (no port 80/443 forwarding required), then import fullchain.pem and privkey.pem under Settings > Advanced > Secure Guest Access.", hostname)
+	return fmt.Sprintf("Automatic renewal manages _acme-challenge.%s via Cloudflare DNS-01 (no port 80/443 forwarding required). Manual PEM import remains available under Advanced > Import Existing Certificate.", hostname)
 }
 
-// AttemptRenewal tries automated renewal through the configured ACMEClient + DNS01Provider.
+func (m *Manager) setSetupProgress(busy bool, stage, msg string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.setupBusy = busy
+	m.setupStage = stage
+	m.setupMessage = msg
+}
+
+func (m *Manager) buildCloudflareProvider(zoneID, token, hostname string) (*CloudflareProvider, error) {
+	if m.cfProviderFactory != nil {
+		return m.cfProviderFactory(zoneID, token, hostname)
+	}
+	return NewCloudflareProvider(CloudflareOptions{
+		ZoneID:          zoneID,
+		Token:           token,
+		AllowedHostname: hostname,
+	})
+}
+
+// VerifyCloudflare tests the DNS Write-only token + explicit Zone ID without calling Zone Read
+// and checks whether hostname resolves to a reachable LAN IPv4 address (reporting orange-cloud
+// proxy and DNS-rebinding mismatches clearly).
+func (m *Manager) VerifyCloudflare(ctx context.Context, req CloudflareVerifyRequest) (CloudflareVerifyResult, error) {
+	cleanHost, err := ValidateHostname(req.Hostname)
+	if err != nil {
+		return CloudflareVerifyResult{}, err
+	}
+	cleanZone, err := ValidateZoneID(req.CloudflareZoneID)
+	if err != nil {
+		return CloudflareVerifyResult{}, err
+	}
+	m.mu.Lock()
+	tok := req.DNSToken
+	if tok == "" {
+		tok = m.sec.DNSToken
+	}
+	lookup := m.lookupIPFn
+	localIPs := m.localIPsFn()
+	m.mu.Unlock()
+	if tok == "" {
+		return CloudflareVerifyResult{OK: false, TokenInvalid: true, Message: "Enter a Cloudflare API token with DNS Edit permission for this zone."}, ErrCFAuthInvalid
+	}
+	prov, err := m.buildCloudflareProvider(cleanZone, tok, cleanHost)
+	if err != nil {
+		return CloudflareVerifyResult{OK: false, Message: err.Error()}, err
+	}
+	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	aSum, verr := prov.VerifyAccess(vctx, cleanHost)
+	if verr != nil {
+		invalid := isCFAuthOrPermissionError(verr)
+		if invalid {
+			m.mu.Lock()
+			m.tokenInvalid = true
+			m.mu.Unlock()
+		}
+		return CloudflareVerifyResult{OK: false, TokenInvalid: invalid, Message: verr.Error()}, verr
+	}
+	m.mu.Lock()
+	m.tokenInvalid = false
+	m.mu.Unlock()
+
+	res := CloudflareVerifyResult{
+		OK:             true,
+		ARecord:        aSum,
+		ResolvedIPs:    []string{},
+		ExpectedLANIPs: localIPs,
+	}
+	if aSum.Proxied {
+		res.ProxyWarning = "Cloudflare proxy (orange cloud) is enabled on this A record. Switch it to DNS only (gray cloud) for direct LAN access."
+	}
+	expectedSet := map[string]bool{}
+	for _, ip := range localIPs {
+		expectedSet[ip] = true
+	}
+	dctx, dcancel := context.WithTimeout(ctx, 4*time.Second)
+	ips, derr := lookup(dctx, cleanHost)
+	dcancel()
+	if derr != nil || len(ips) == 0 {
+		res.DNSWarning = "Hostname did not resolve locally yet. Confirm your DNS-only A record exists and check for router DNS-rebinding protection."
+	} else {
+		for _, ip := range ips {
+			s := ip.Unmap().String()
+			res.ResolvedIPs = append(res.ResolvedIPs, s)
+			if expectedSet[s] {
+				res.MatchesLAN = true
+			}
+		}
+		if !res.MatchesLAN {
+			res.DNSWarning = fmt.Sprintf("Hostname resolved to %s instead of this PC's LAN IP (%s). Update your A record or check router DNS-rebinding.", joinIPs(res.ResolvedIPs), joinIPs(localIPs))
+		}
+	}
+	res.Message = "Cloudflare API token and Zone ID verified (DNS Write-only compatible; no Zone Read required)."
+	if res.ProxyWarning != "" {
+		res.Message += " " + res.ProxyWarning
+	} else if res.DNSWarning != "" {
+		res.Message += " " + res.DNSWarning
+	}
+	return res, nil
+}
+
+func joinIPs(ips []string) string {
+	if len(ips) == 0 {
+		return "none"
+	}
+	out := ips[0]
+	for i := 1; i < len(ips); i++ {
+		out += ", " + ips[i]
+	}
+	return out
+}
+
+// ProvisionAndEnableHTTPS executes the complete one-time Cloudflare DNS-01 + Let's Encrypt
+// setup flow, reporting live stage progress and keeping existing HTTPS intact on any failure.
+func (m *Manager) ProvisionAndEnableHTTPS(ctx context.Context, req ProvisionRequest) (Status, error) {
+	m.mu.Lock()
+	if m.setupBusy {
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, errors.New("Secure HTTPS setup is already running.")
+	}
+	issuer := m.acmeIssuer
+	existingCfg := m.cfg
+	existingSec := m.sec
+	m.setupBusy = true
+	m.setupStage = StageVerifyingCF
+	m.setupMessage = "Verifying Cloudflare access…"
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.setupBusy = false
+		m.mu.Unlock()
+	}()
+
+	cleanHost, err := ValidateHostname(req.Hostname)
+	if err != nil {
+		m.setSetupProgress(false, StageFailed, err.Error())
+		return m.Status(), err
+	}
+	port := req.HTTPSPort
+	if port == 0 {
+		port = existingCfg.HTTPSPort
+	}
+	if port == 0 {
+		port = DefaultHTTPSPort
+	}
+	if err := validatePort(port); err != nil {
+		m.setSetupProgress(false, StageFailed, err.Error())
+		return m.Status(), err
+	}
+	cleanZone, err := ValidateZoneID(req.CloudflareZoneID)
+	if err != nil {
+		m.setSetupProgress(false, StageFailed, err.Error())
+		return m.Status(), err
+	}
+	cleanEmail, err := ValidateEmail(req.ACMEEmail)
+	if err != nil {
+		m.setSetupProgress(false, StageFailed, err.Error())
+		return m.Status(), err
+	}
+	tok := req.DNSToken
+	if tok == "" {
+		tok = existingSec.DNSToken
+	}
+	if tok == "" {
+		err = errors.New("Enter a Cloudflare API token with DNS Edit permission for this zone.")
+		m.setSetupProgress(false, StageFailed, err.Error())
+		return m.Status(), err
+	}
+	if issuer == nil {
+		m.setSetupProgress(false, StageFailed, ErrACMEUnavailable.Error())
+		return m.Status(), ErrACMEUnavailable
+	}
+
+	// Step 1: Verify Cloudflare access using DNS Write-only token + explicit Zone ID.
+	if _, err := m.VerifyCloudflare(ctx, CloudflareVerifyRequest{
+		Hostname:         cleanHost,
+		CloudflareZoneID: cleanZone,
+		DNSToken:         tok,
+	}); err != nil {
+		m.setRenewalOutcome("failed", err.Error())
+		m.setSetupProgress(false, StageFailed, err.Error())
+		return m.Status(), err
+	}
+
+	prov, err := m.buildCloudflareProvider(cleanZone, tok, cleanHost)
+	if err != nil {
+		m.setSetupProgress(false, StageFailed, err.Error())
+		return m.Status(), err
+	}
+
+	// Persist non-destructive Cloudflare config + DPAPI token before issuing (keeps Enabled unchanged until cert validates).
+	m.mu.Lock()
+	prepPrevSec := m.sec
+	prepCfg := m.cfg
+	prepSec := m.sec
+	prepCfg.Hostname = cleanHost
+	prepCfg.HTTPSPort = port
+	prepCfg.ProviderMode = ProviderDNS01Cloudflare
+	prepCfg.CertSource = CertSourceACMEDNS01
+	prepCfg.CloudflareZoneID = cleanZone
+	prepCfg.ACMEEmail = cleanEmail
+	prepCfg.ACMEStaging = req.ACMEStaging
+	prepSec.DNSToken = tok
+	if serr := saveSecretsFile(m.dir, prepSec); serr != nil {
+		m.mu.Unlock()
+		m.setSetupProgress(false, StageFailed, serr.Error())
+		return m.Status(), serr
+	}
+	if cerr := saveConfigFile(m.dir, prepCfg); cerr != nil {
+		_ = saveSecretsFile(m.dir, prepPrevSec)
+		m.mu.Unlock()
+		m.setSetupProgress(false, StageFailed, cerr.Error())
+		return m.Status(), cerr
+	}
+	m.cfg = prepCfg
+	m.sec = prepSec
+	m.savedLocally = true
+	m.mu.Unlock()
+
+	// Step 2–4: Issue (or renew) certificate via embedded lego/v5.
+	m.setSetupProgress(true, StageCreatingDNS, "Creating DNS challenge…")
+	issueCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	// Reset account URL when switching between staging and production directories.
+	acctURL := prepCfg.ACMEAccountURL
+	certURL := prepCfg.ACMECertURL
+	if existingCfg.ACMEStaging != req.ACMEStaging {
+		acctURL = ""
+		certURL = ""
+	}
+	issued, err := issuer.IssueOrRenew(issueCtx, ACMEIssueRequest{
+		Hostname:        cleanHost,
+		Email:           cleanEmail,
+		Staging:         req.ACMEStaging,
+		AccountKeyPEM:   prepSec.ACMEAccountKeyPEM,
+		AccountURL:      acctURL,
+		ExistingCertPEM: prepSec.CertChainPEM,
+		ExistingKeyPEM:  prepSec.PrivateKeyPEM,
+		ExistingCertURL: certURL,
+		Provider:        prov,
+		RedactToken:     tok,
+		OnProgress: func(stage, msg string) {
+			m.setSetupProgress(true, stage, msg)
+		},
+	})
+	if err != nil {
+		msg := redactSecrets(err.Error(), tok).Error()
+		m.mu.Lock()
+		if isCFAuthOrPermissionError(err) {
+			m.tokenInvalid = true
+		}
+		m.lastRenewalAttemptAt = m.now().UnixMilli()
+		m.lastRenewalResult = "failed"
+		m.lastRenewalError = msg
+		m.mu.Unlock()
+		m.setSetupProgress(false, StageFailed, msg)
+		return m.Status(), errors.New(msg)
+	}
+
+	// Step 5: Validate cert chain, key match, hostname SAN, trust, and expiry before swapping.
+	m.setSetupProgress(true, StageValidatingCert, "Validating certificate…")
+	rep, pair, verr := validateCertificate(cleanHost, issued.CertChainPEM, issued.PrivateKeyPEM, m.now(), m.customRoots)
+	if verr != nil || !rep.Trusted || !rep.HostnameMatches || rep.Expired || rep.NotYetValid {
+		msg := rep.Error
+		if msg == "" {
+			msg = "Issued certificate failed validation."
+		}
+		m.setRenewalOutcome("invalid", "Issued certificate rejected; previous state retained: "+msg)
+		m.setSetupProgress(false, StageFailed, msg)
+		return m.Status(), errors.New(msg)
+	}
+
+	// Step 6: Persist atomically and enable/hot-reload HTTPS without dropping active users.
+	m.setSetupProgress(true, StageEnablingHTTPS, "Enabling HTTPS…")
+	now := m.now()
+	nextRenewal := time.UnixMilli(rep.NotAfter).Add(-renewalWindowDays * 24 * time.Hour).UnixMilli()
+	m.mu.Lock()
+	prevCfg := m.cfg
+	prevSec := m.sec
+	nextSec := m.sec
+	nextSec.CertChainPEM = issued.CertChainPEM
+	nextSec.PrivateKeyPEM = issued.PrivateKeyPEM
+	if issued.AccountKeyPEM != "" {
+		nextSec.ACMEAccountKeyPEM = issued.AccountKeyPEM
+	}
+	nextCfg := m.cfg
+	nextCfg.Enabled = true
+	nextCfg.CertSource = CertSourceACMEDNS01
+	nextCfg.ACMEAccountURL = issued.AccountURL
+	nextCfg.ACMECertURL = issued.CertURL
+	nextCfg.LastRenewedAt = now.UnixMilli()
+	nextCfg.NextRenewalAt = nextRenewal
+	if serr := saveSecretsFile(m.dir, nextSec); serr != nil {
+		m.mu.Unlock()
+		m.setSetupProgress(false, StageFailed, serr.Error())
+		return m.Status(), serr
+	}
+	if cerr := saveConfigFile(m.dir, nextCfg); cerr != nil {
+		_ = saveSecretsFile(m.dir, prevSec)
+		m.mu.Unlock()
+		m.setSetupProgress(false, StageFailed, cerr.Error())
+		return m.Status(), cerr
+	}
+	m.sec = nextSec
+	m.cfg = nextCfg
+	m.savedLocally = true
+	m.lastCert = rep
+	m.tokenInvalid = false
+	m.consecutiveFailures = 0
+	m.nextRetryAt = time.Time{}
+	m.lastRenewalAttemptAt = now.UnixMilli()
+	m.lastRenewalResult = map[bool]string{true: "renewed", false: "issued"}[issued.Renewed]
+	m.lastRenewalError = ""
+	if err := m.applyCertificateLocked(pair); err != nil {
+		m.cfg.Enabled = prevCfg.Enabled
+		_ = saveConfigFile(m.dir, m.cfg)
+		m.setupStage = StageFailed
+		m.setupMessage = err.Error()
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, err
+	}
+	m.setupStage = StageDone
+	m.setupMessage = "Secure HTTPS is active."
+	st := m.statusLocked()
+	m.mu.Unlock()
+	return st, nil
+}
+
+// AttemptRenewal tries automated renewal through the configured ACMEIssuer (lego/v5) or legacy ACMEClient.
 // If renewal fails or internet/DNS is unavailable, the currently valid working certificate
-// is ALWAYS retained intact (never wiped or overwritten).
+// is ALWAYS retained intact and active HTTPS stays online.
 func (m *Manager) AttemptRenewal(ctx context.Context) (Status, error) {
 	m.mu.Lock()
+	if m.setupBusy {
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, errors.New("Secure HTTPS setup or renewal is already running.")
+	}
+	m.setupBusy = true
 	cfg := m.cfg
 	sec := m.sec
 	acmeClient := m.acmeClient
 	dnsProvider := m.dnsProvider
-	m.lastRenewalAttemptAt = m.now().UnixMilli()
+	acmeIssuer := m.acmeIssuer
+	now := m.now()
+	m.lastRenewalAttemptAt = now.UnixMilli()
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.setupBusy = false
+		m.mu.Unlock()
+	}()
 
 	if cfg.Hostname == "" {
 		m.setRenewalOutcome("skipped", ErrNotConfigured.Error())
 		return m.Status(), ErrNotConfigured
 	}
-	if acmeClient == nil || dnsProvider == nil {
-		m.setRenewalOutcome("manual-required", ErrACMEUnavailable.Error())
-		return m.Status(), ErrACMEUnavailable
-	}
 	if sec.DNSToken == "" {
-		err := errors.New("Save a least-privilege DNS API token before running automated renewal.")
+		err := errors.New("Save a least-privilege Cloudflare API token before running automated renewal.")
 		m.setRenewalOutcome("missing-token", err.Error())
 		return m.Status(), err
 	}
-	rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	certPEM, keyPEM, err := acmeClient.RenewCertificate(rctx, cfg.Hostname, dnsProvider, sec.DNSToken)
-	if err != nil {
-		// Retain existing working certificate and secrets untouched.
-		m.setRenewalOutcome("failed", "Renewal failed; existing certificate retained: "+err.Error())
-		return m.Status(), err
+
+	var certPEM, keyPEM, acctKeyPEM, acctURL, certURL string
+	var err error
+	if acmeClient != nil && dnsProvider != nil {
+		rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		certPEM, keyPEM, err = acmeClient.RenewCertificate(rctx, cfg.Hostname, dnsProvider, sec.DNSToken)
+	} else if acmeIssuer != nil && cfg.CloudflareZoneID != "" {
+		var prov *CloudflareProvider
+		prov, err = m.buildCloudflareProvider(cfg.CloudflareZoneID, sec.DNSToken, cfg.Hostname)
+		if err == nil {
+			rctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+			defer cancel()
+			var issued ACMEIssueResult
+			issued, err = acmeIssuer.IssueOrRenew(rctx, ACMEIssueRequest{
+				Hostname:        cfg.Hostname,
+				Email:           cfg.ACMEEmail,
+				Staging:         cfg.ACMEStaging,
+				AccountKeyPEM:   sec.ACMEAccountKeyPEM,
+				AccountURL:      cfg.ACMEAccountURL,
+				ExistingCertPEM: sec.CertChainPEM,
+				ExistingKeyPEM:  sec.PrivateKeyPEM,
+				ExistingCertURL: cfg.ACMECertURL,
+				Provider:        prov,
+				RedactToken:     sec.DNSToken,
+			})
+			if err == nil {
+				certPEM, keyPEM = issued.CertChainPEM, issued.PrivateKeyPEM
+				acctKeyPEM, acctURL, certURL = issued.AccountKeyPEM, issued.AccountURL, issued.CertURL
+			}
+		}
+	} else {
+		m.setRenewalOutcome("manual-required", ErrACMEUnavailable.Error())
+		return m.Status(), ErrACMEUnavailable
 	}
-	rep, _, verr := validateCertificate(cfg.Hostname, certPEM, keyPEM, m.now(), m.customRoots)
+
+	if err != nil {
+		safeErr := redactSecrets(err.Error(), sec.DNSToken)
+		m.mu.Lock()
+		if isCFAuthOrPermissionError(err) {
+			m.tokenInvalid = true
+		}
+		m.consecutiveFailures++
+		backoff := m.renewalBackoffBase << (min(m.consecutiveFailures-1, 8))
+		if backoff > m.renewalBackoffMax {
+			backoff = m.renewalBackoffMax
+		}
+		m.nextRetryAt = now.Add(backoff)
+		m.lastRenewalResult = "failed"
+		m.lastRenewalError = "Renewal failed; existing certificate retained: " + safeErr.Error()
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, safeErr
+	}
+
+	rep, pair, verr := validateCertificate(cfg.Hostname, certPEM, keyPEM, now, m.customRoots)
 	if verr != nil || !rep.Trusted || !rep.HostnameMatches || rep.Expired || rep.NotYetValid {
 		msg := rep.Error
 		if msg == "" {
@@ -83,10 +511,24 @@ func (m *Manager) AttemptRenewal(ctx context.Context) (Status, error) {
 		m.setRenewalOutcome("invalid", "Renewal rejected; existing certificate retained: "+msg)
 		return m.Status(), errors.New(msg)
 	}
+	nextRenewal := time.UnixMilli(rep.NotAfter).Add(-renewalWindowDays * 24 * time.Hour).UnixMilli()
 	m.mu.Lock()
+	prevSec := m.sec
 	nextSec := m.sec
 	nextSec.CertChainPEM = certPEM
 	nextSec.PrivateKeyPEM = keyPEM
+	if acctKeyPEM != "" {
+		nextSec.ACMEAccountKeyPEM = acctKeyPEM
+	}
+	nextCfg := m.cfg
+	if acctURL != "" {
+		nextCfg.ACMEAccountURL = acctURL
+	}
+	if certURL != "" {
+		nextCfg.ACMECertURL = certURL
+	}
+	nextCfg.LastRenewedAt = now.UnixMilli()
+	nextCfg.NextRenewalAt = nextRenewal
 	if serr := saveSecretsFile(m.dir, nextSec); serr != nil {
 		m.lastRenewalResult = "failed"
 		m.lastRenewalError = serr.Error()
@@ -94,16 +536,40 @@ func (m *Manager) AttemptRenewal(ctx context.Context) (Status, error) {
 		m.mu.Unlock()
 		return st, serr
 	}
+	if cerr := saveConfigFile(m.dir, nextCfg); cerr != nil {
+		_ = saveSecretsFile(m.dir, prevSec)
+		m.lastRenewalResult = "failed"
+		m.lastRenewalError = cerr.Error()
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, cerr
+	}
 	m.sec = nextSec
+	m.cfg = nextCfg
+	m.lastCert = rep
+	m.tokenInvalid = false
+	m.consecutiveFailures = 0
+	m.nextRetryAt = time.Time{}
 	m.lastRenewalResult = "renewed"
 	m.lastRenewalError = ""
-	m.refreshCertLocked()
 	if m.cfg.Enabled {
-		_ = m.startListenerLocked()
+		_ = m.applyCertificateLocked(pair)
 	}
 	st := m.statusLocked()
 	m.mu.Unlock()
 	return st, nil
+}
+
+// applyCertificateLocked atomically replaces the active TLS cert in-place when the listener
+// is already running on the configured host/port (zero dropped WebSockets or movie streams).
+func (m *Manager) applyCertificateLocked(pair tls.Certificate) error {
+	if m.srv != nil && m.activeHost == m.cfg.Hostname && m.activePort == m.cfg.HTTPSPort {
+		cp := pair
+		m.activePair = &cp
+		m.lastErr = ""
+		return nil
+	}
+	return m.startListenerLocked()
 }
 
 func (m *Manager) setRenewalOutcome(result, errMsg string) {
@@ -111,4 +577,57 @@ func (m *Manager) setRenewalOutcome(result, errMsg string) {
 	defer m.mu.Unlock()
 	m.lastRenewalResult = result
 	m.lastRenewalError = errMsg
+}
+
+// StartRenewalScheduler launches a single cancellable background goroutine that checks
+// certificate expiry periodically and renews within the 30-day renewal window using backoff.
+// It never requests a new initial certificate on app launch.
+func (m *Manager) StartRenewalScheduler() {
+	m.mu.Lock()
+	if m.schedCancel != nil {
+		m.mu.Unlock()
+		return
+	}
+	interval := m.renewalCheckInterval
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.schedCtx = ctx
+	m.schedCancel = cancel
+	m.schedWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.schedWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.runScheduledRenewal(ctx)
+			}
+		}
+	}()
+}
+
+func (m *Manager) runScheduledRenewal(ctx context.Context) {
+	m.mu.Lock()
+	now := m.now()
+	shouldRenew := !m.setupBusy &&
+		m.cfg.Enabled &&
+		m.cfg.Hostname != "" &&
+		m.cfg.ProviderMode == ProviderDNS01Cloudflare &&
+		m.sec.DNSToken != "" &&
+		m.lastCert.Present &&
+		(m.lastCert.Expired || m.lastCert.DaysUntilExpiry <= renewalWindowDays) &&
+		(m.nextRetryAt.IsZero() || !now.Before(m.nextRetryAt)) &&
+		((m.acmeIssuer != nil && m.cfg.CloudflareZoneID != "") || (m.acmeClient != nil && m.dnsProvider != nil))
+	m.mu.Unlock()
+	if !shouldRenew {
+		return
+	}
+	_, _ = m.AttemptRenewal(ctx)
 }
