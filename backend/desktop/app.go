@@ -213,6 +213,11 @@ func (d *Desktop) allowed(r *http.Request) bool {
 
 func (d *Desktop) VerifiedDesktop(r *http.Request) bool { return d.allowed(r) }
 
+func (d *Desktop) VerifiedDesktopRead(r *http.Request) bool {
+	c, err := r.Cookie("vs_desktop")
+	return loopback(r) && sameOriginRead(r) && err == nil && room.EqualSecret(c.Value, d.secret)
+}
+
 func (d *Desktop) web(assets http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/desktop/start/") {

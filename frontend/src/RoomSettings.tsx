@@ -3,6 +3,7 @@ import { desktop, post, type CacheStats, type ClearCacheResult, type Member, typ
 import type { IndicatorPrefs } from './indicator'
 import { MEDIA_PERMISSION_OPTIONS, mediaPermissionLabel, normalizeMediaPermissions } from './mediaPermissions'
 import { defaultAudioTrack, formatAudioTrackOption } from './audioTracks'
+import { preferredInviteLinks, type ConnectionMode } from './secureUtils'
 
 function formatMiB(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MiB`
@@ -25,18 +26,26 @@ function SettingsPerson({ member, self, decide, busy, control }: {
   </li>
 }
 
-function GuestInvite({ addresses, code }: { addresses: string[]; code: string }) {
-  const [address, select] = useState(addresses[0])
+function GuestInvite({ addresses, secureAddresses, mode, code }: {
+  addresses: string[]; secureAddresses?: string[]; mode?: ConnectionMode; code: string
+}) {
+  const { primary, fallback } = preferredInviteLinks(addresses, secureAddresses, code, mode)
+  const [selected, select] = useState(primary[0] ?? '')
+  useEffect(() => {
+    if (!primary.includes(selected)) select(primary[0] ?? '')
+  }, [primary.join('|'), selected]) // eslint-disable-line react-hooks/exhaustive-deps
   const [copied, setCopied] = useState(false)
-  const link = address + '/#join=' + code
+  const [copiedFallback, setCopiedFallback] = useState(false)
+  const link = selected || primary[0] || ''
+  const isHttps = link.startsWith('https://')
   return <div className="settings-invite">
-    {address ? <>
-      {addresses.length > 1 && <label>Network address
-        <select value={address} onChange={e => { select(e.target.value); setCopied(false) }}>
-          {addresses.map(a => <option key={a}>{a}</option>)}
+    {link ? <>
+      {primary.length > 1 && <label>Network address
+        <select value={link} onChange={e => { select(e.target.value); setCopied(false) }}>
+          {primary.map(a => <option key={a} value={a}>{a.replace(/\/#join=.*$/, '')}</option>)}
         </select>
       </label>}
-      <label>Guest link<input readOnly value={link} onFocus={e => e.target.select()} /></label>
+      <label>Guest link{isHttps ? ' (Secure HTTPS)' : ''}<input readOnly value={link} onFocus={e => e.target.select()} /></label>
       <button type="button" onClick={async () => {
         try {
           await navigator.clipboard.writeText(link)
@@ -44,7 +53,18 @@ function GuestInvite({ addresses, code }: { addresses: string[]; code: string })
           window.setTimeout(() => setCopied(false), 2000)
         } catch { window.prompt('Copy the guest link', link) }
       }}>{copied ? 'Copied!' : 'Copy guest link'}</button>
-      <a href={desktop ? '/diagnostics.html?desktop=1' : address + '/diagnostics.html'} target={desktop ? undefined : '_blank'} rel="noopener">Check guest connection</a>
+      {!isHttps && <small className="settings-note">Browser mic and camera are unavailable over plain HTTP LAN; watch and text chat work offline.</small>}
+      {fallback.length > 0 && <div className="invite-fallback">
+        <label>HTTP LAN fallback (watch &amp; chat)<input readOnly value={fallback[0]} onFocus={e => e.target.select()} /></label>
+        <button type="button" onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(fallback[0])
+            setCopiedFallback(true)
+            window.setTimeout(() => setCopiedFallback(false), 2000)
+          } catch { window.prompt('Copy the HTTP LAN fallback link', fallback[0]) }
+        }}>{copiedFallback ? 'Copied fallback!' : 'Copy HTTP fallback'}</button>
+      </div>}
+      <a href={desktop ? '/diagnostics.html?desktop=1' : link.replace(/\/#join=.*$/, '') + '/diagnostics.html'} target={desktop ? undefined : '_blank'} rel="noopener">Check guest connection</a>
     </> : <p>No private IPv4 address found. Connect to Wi-Fi and restart the server to share a link.</p>}
   </div>
 }
@@ -65,6 +85,7 @@ export function RoomSettingsPanel({
   voiceSettingsSlot,
   cameraSettingsSlot,
   updateSettingsSlot,
+  secureSettingsSlot,
   indicatorPrefs,
   onIndicatorPrefsChange,
 }: {
@@ -83,6 +104,7 @@ export function RoomSettingsPanel({
   voiceSettingsSlot?: ReactNode
   cameraSettingsSlot?: ReactNode
   updateSettingsSlot?: ReactNode
+  secureSettingsSlot?: ReactNode
   indicatorPrefs?: IndicatorPrefs
   onIndicatorPrefsChange?: (prefs: IndicatorPrefs) => void
 }) {
@@ -142,7 +164,7 @@ export function RoomSettingsPanel({
 
       {session.host && <section className="settings-section" aria-label="Invite and network">
         <h3>Invite &amp; network</h3>
-        <GuestInvite addresses={session.addresses} code={view.code!} />
+        <GuestInvite addresses={session.addresses} secureAddresses={session.secureAddresses} mode={session.mode} code={view.code!} />
       </section>}
 
       {session.host && <section className="settings-section" aria-label="Access and join requests">
@@ -308,6 +330,11 @@ export function RoomSettingsPanel({
       </section>
 
       {updateSettingsSlot}
+
+      {session.host && secureSettingsSlot && <details className="settings-section settings-advanced" aria-label="Advanced settings">
+        <summary>Advanced</summary>
+        {secureSettingsSlot}
+      </details>}
 
       <section className="settings-section settings-actions" aria-label="Room actions">
         {session.host && desktop && onOpenMovie && <button type="button" disabled={busy} onClick={onOpenMovie}>Open Movie</button>}

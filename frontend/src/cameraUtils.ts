@@ -40,7 +40,7 @@ export function isValidCameraIceInit(data: unknown): data is RTCIceCandidateInit
 
 export function cameraErrorMessage(error: unknown, secureContext: boolean): string {
   if (!secureContext) {
-    return 'Camera capture requires HTTPS on LAN browsers (planned for Stage 3B.2). Browser viewing and text chat continue normally.'
+    return 'Camera capture requires a trusted Secure HTTPS origin on LAN browsers. Browser viewing and text chat continue normally.'
   }
   const name = error instanceof DOMException || error instanceof Error ? error.name : ''
   switch (name) {

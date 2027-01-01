@@ -48,7 +48,7 @@ export function useVoice(options: {
   const canSend = voiceState?.canSend !== false
   const canReceive = voiceState?.canReceive !== false
   const activeSpeakers = voiceState?.active ?? []
-  const micSupported = typeof window !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia)
+  const micSupported = typeof window !== 'undefined' && window.isSecureContext !== false && Boolean(navigator.mediaDevices?.getUserMedia)
 
   const [micOn, setMicOn] = useState(false)
   const [micBusy, setMicBusy] = useState(false)
@@ -796,7 +796,7 @@ export function VoiceSettingsSection({ state, isHost, disabled, onSendPlayback }
   const others = state.members.filter(m => m.id !== state.selfId)
   const activeSet = new Set(state.activeSpeakers)
   return <div className="voice-settings">
-    {!state.micSupported && <p className="voice-note">Microphone capture requires HTTPS on LAN browsers (planned for Phase 3B.2). You can still listen and adjust participant volumes.</p>}
+    {!state.micSupported && <p className="voice-note">Microphone capture requires a trusted Secure HTTPS origin on LAN browsers. You can still listen and adjust participant volumes.</p>}
     {!state.canReceive && <p className="voice-note" role="status">Voice receiving is restricted by the host.</p>}
     {!state.canSend && <p className="voice-note" role="status">{state.globalEnabled ? 'Microphone sending is disabled for you.' : 'Microphones are disabled by the host.'}</p>}
     {state.error && <p className="error" role="alert">{state.error}</p>}

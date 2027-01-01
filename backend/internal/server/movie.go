@@ -27,7 +27,7 @@ func (a api) mediaSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Session unavailable", 403)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "vs_media_" + viewer, Value: body.Token, Path: "/api/movie/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	http.SetCookie(w, &http.Cookie{Name: "vs_media_" + viewer, Value: body.Token, Path: "/api/movie/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
 	respond(w, 200, map[string]string{"viewer": viewer})
 }
 func (a api) movie(w http.ResponseWriter, r *http.Request) {

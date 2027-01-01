@@ -102,7 +102,7 @@ export function useCamera(options: {
   const canSend = cameraState?.canSend !== false
   const canReceive = cameraState?.canReceive !== false
   const activeBroadcasters = cameraState?.active ?? []
-  const camSupported = typeof window !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia)
+  const camSupported = typeof window !== 'undefined' && window.isSecureContext !== false && Boolean(navigator.mediaDevices?.getUserMedia)
 
   const [camOn, setCamOn] = useState(false)
   const [camBusy, setCamBusy] = useState(false)
@@ -1117,7 +1117,7 @@ export function CameraSettingsSection({ state, isHost, disabled, onSendPlayback 
   const others = state.members.filter(m => m.id !== state.selfId)
   return <div className="camera-settings" data-testid="camera-settings">
     <h4>Camera</h4>
-    {!state.camSupported && <p className="voice-note">Camera capture requires HTTPS on LAN browsers (planned for Stage 3B.2). Movie watching and text chat continue normally.</p>}
+    {!state.camSupported && <p className="voice-note">Camera capture requires a trusted Secure HTTPS origin on LAN browsers. Movie watching and text chat continue normally.</p>}
     {!state.canReceive && <p className="voice-note" role="status">Camera viewing is restricted by the host.</p>}
     {!state.canSend && <p className="voice-note" role="status">{state.globalEnabled ? 'Camera sharing is disabled for you.' : 'Cameras are disabled by the host.'}</p>}
     {state.error && <p className="error" role="alert">{state.error}</p>}

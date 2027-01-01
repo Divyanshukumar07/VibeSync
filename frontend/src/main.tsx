@@ -14,6 +14,8 @@ import { loadIndicatorPrefs, saveIndicatorPrefs, type IndicatorPrefs } from './i
 import { useVoice, VoiceAudioElements, VoiceDockButtons, VoiceSettingsSection } from './Voice'
 import { CameraDockButton, CameraFloatingLayer, CameraSettingsSection, CameraStrip, useCamera } from './Camera'
 import { UpdateBanner, UpdateSettingsSection, useDesktopUpdates } from './UpdateStatus'
+import { ConnectionModePicker, SecureGuestAccessSection, SecureSettingsModal, useSecureStatus } from './SecureAccess'
+import type { ConnectionMode } from './secureUtils'
 
 function Approval({ checked, change, disabled }: {
   checked: boolean; change: (value: boolean) => void; disabled?: boolean
@@ -44,6 +46,9 @@ function Home({
   const [address, setAddress] = useState('')
   const [manualAddress, setManualAddress] = useState(false)
   const [approval, setApproval] = useState(true)
+  const [roomMode, setRoomMode] = useState<ConnectionMode>('offline-lan')
+  const [secureModalOpen, setSecureModalOpen] = useState(false)
+  const secure = useSecureStatus(local && create)
   const [error, setError] = useState(() => invite.status === 'invalid' ? invite.reason : '')
   const [busy, setBusy] = useState(false)
   const [autoFailed, setAutoFailed] = useState(false)
@@ -135,10 +140,10 @@ function Home({
       setBusy(true)
       setError('')
       try {
-        const data = await post<{ addresses: string[] | null }>('create', { name: validName, approval })
+        const data = await post<{ addresses: string[] | null; secureAddresses?: string[] | null; mode?: ConnectionMode }>('create', { name: validName, approval, mode: roomMode })
         saveDisplayName(validName)
         setSavedName(validName)
-        enter({ host: true, addresses: data.addresses ?? [] })
+        enter({ host: true, addresses: data.addresses ?? [], secureAddresses: data.secureAddresses ?? undefined, mode: data.mode ?? roomMode })
       } catch (err) {
         setError(message(err))
       } finally {
@@ -200,7 +205,16 @@ function Home({
           autoFocus={inviteActive && !savedName}
           value={name} onChange={e => setName(e.target.value)} />
       </label>
-      {!inviteActive && (create ? <Approval checked={approval} change={setApproval} /> :
+      {!inviteActive && (create ? <>
+        <Approval checked={approval} change={setApproval} />
+        <ConnectionModePicker
+          value={roomMode}
+          onChange={nextMode => { setRoomMode(nextMode); setError(''); if (nextMode === 'secure-https') void secure.refresh() }}
+          secureStatus={secure.status}
+          onOpenSettings={() => setSecureModalOpen(true)}
+          disabled={busy}
+        />
+      </> :
         <label>Room code
           <input required autoComplete="off" spellCheck="false" placeholder="8-character code"
             minLength={8} maxLength={8} value={code} onChange={e => setCode(e.target.value.trim().toUpperCase())} />
@@ -222,6 +236,11 @@ function Home({
       <small className="note">{create ? 'Only you can manage this room.' : 'Your display name is saved on this browser for future rooms.'}</small>
       <a className="note" href={desktop ? '/diagnostics.html?desktop=1' : '/diagnostics.html'} target={desktop ? undefined : '_blank'} rel="noopener">Check this connection</a>
     </form>}
+    {secureModalOpen && <SecureSettingsModal
+      status={secure.status}
+      onStatusChange={secure.setStatus}
+      onClose={() => { setSecureModalOpen(false); void secure.refresh() }}
+    />}
   </main>
 }
 
@@ -246,6 +265,10 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
   const chatState = useChat({ feed: chatFeed, chatAck, chatState: view?.chat, selfId: view?.self, sendChat })
   const voiceState = useVoice({ view, connected, sendVoiceState, sendVoiceSignal, voiceSignal, voiceAck })
   const cameraState = useCamera({ view, connected, sendCameraState, sendCameraSignal, cameraSignal, cameraAck })
+  const secure = useSecureStatus(session.host)
+  const effectiveSession = useMemo<Session>(() => (
+    session.host && secure.status ? { ...session, secureAddresses: secure.status.httpsAddresses } : session
+  ), [session, secure.status])
   const selectedAt = useMemo(() => Date.now(), [view?.movie?.id])
   const [logPath, setLogPath] = useState('')
   useEffect(() => {
@@ -354,7 +377,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
     <NotificationsPanel state={notificationState} waiting={waiting} disabled={disabled} error={error}
       decide={session.host ? (id, action) => void send({ action, id }) : undefined} />
     {settingsOpen && <RoomSettingsPanel
-      session={session}
+      session={effectiveSession}
       view={view}
       disabled={disabled}
       busy={busy}
@@ -369,6 +392,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
       voiceSettingsSlot={<VoiceSettingsSection state={voiceState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
       cameraSettingsSlot={<CameraSettingsSection state={cameraState} isHost={session.host} disabled={disabled} onSendPlayback={sendPlayback} />}
       updateSettingsSlot={<UpdateSettingsSection state={updates} />}
+      secureSettingsSlot={session.host ? <SecureGuestAccessSection status={secure.status} onStatusChange={secure.setStatus} /> : undefined}
       indicatorPrefs={indicatorPrefs}
       onIndicatorPrefsChange={updateIndicatorPrefs}
     />}
@@ -480,8 +504,8 @@ function App() {
   }, [])
   useEffect(() => {
     if (!loading) return
-    post<{active: boolean; addresses?: string[]}>('host').then(data => {
-      if (data.active) enter({ host: true, addresses: data.addresses ?? [] })
+    post<{active: boolean; addresses?: string[]; secureAddresses?: string[]}>('host').then(data => {
+      if (data.active) enter({ host: true, addresses: data.addresses ?? [], secureAddresses: data.secureAddresses })
     }).catch(() => setFailed(true)).finally(() => setLoading(false))
   }, [loading])
 

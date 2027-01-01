@@ -420,11 +420,15 @@ async function main() {
     const cx4d = box4d.x + box4d.width / 2, cy4d = box4d.y + box4d.height / 2
     await host.mouse.move(cx4d, cy4d)
     await host.mouse.down()
-    await wait(1500)
+    // Wait deterministically for rAF hold progress to advance into the mid-hold window (no fixed sleep race).
+    await host.waitForFunction(() => {
+      const btn = document.querySelector('.hold-stop-btn')
+      return btn && Number(btn.getAttribute('data-progress')) >= 0.35
+    }, null, { timeout: 2500 })
     const pAttr = Number(await holdBtn.getAttribute('data-progress'))
     const pText = (await holdBtn.innerText()).trim()
     console.log('HOLD_PARTIAL', { pAttr, pText })
-    assert(pAttr > 0.3 && pAttr < 0.78, `unexpected partial progress: ${pAttr}`)
+    assert(pAttr >= 0.35 && pAttr < 0.9, `unexpected partial progress: ${pAttr}`)
     assert.match(pText, /Hold [0-2]\.\ds…/, `unexpected countdown label: ${pText}`)
     await host.screenshot({ path: path.join(outDir, '06_hold_to_stop_partial.png') })
     await host.mouse.move(cx + box.width + 60, cy)

@@ -238,9 +238,15 @@ async function main() {
       const fsTag = await page.evaluate(() => document.fullscreenElement?.className)
       assert(fsTag?.includes('watch-shell'), `wrong fullscreen element: ${fsTag}`)
       assert(await page.locator('.camera-strip').isHidden(), 'camera strip not collapsed in fullscreen')
-      const fsVideo = await page.locator('video').boundingBox()
-      const fsChat = await chatPanel(page).boundingBox()
-      assert(fsChat.x >= fsVideo.x + fsVideo.width - 1, 'chat covered video in desktop fullscreen')
+      // Wait deterministically for the .watch-grid 0.2s CSS transition to settle after fullscreen entry.
+      await page.waitForFunction(() => {
+        const v = document.querySelector('video')
+        const c = document.querySelector('[aria-label="Room chat"]')
+        if (!v || !c) return false
+        const vr = v.getBoundingClientRect()
+        const cr = c.getBoundingClientRect()
+        return cr.left >= vr.right - 1
+      }, null, { timeout: 3000 })
       await page.screenshot({ path: path.join(shotDir, '3a2_desktop_movie_fullscreen.png') })
       await ctx.close()
       return `objectFit=${objectFit}, fsElement=${fsTag}, sideChatDocked=true`

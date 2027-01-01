@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vibesync/internal/room"
+	"vibesync/internal/secure"
 	"vibesync/internal/updater"
 )
 
@@ -24,14 +25,23 @@ type api struct {
 	addresses       []string
 	limits          *limits
 	desktopVerified func(*http.Request) bool
+	desktopRead     func(*http.Request) bool
 	updater         UpdaterProvider
+	secure          *secure.Manager
 }
 
 func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...http.Handler) http.Handler {
-	a := api{rooms: rooms, addresses: addresses, limits: &limits{}}
+	return NewSecure(rooms, web, addresses, nil, desktop...)
+}
+
+func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMgr *secure.Manager, desktop ...http.Handler) http.Handler {
+	a := api{rooms: rooms, addresses: addresses, limits: &limits{}, secure: secureMgr}
 	if len(desktop) > 0 {
 		if verifier, ok := desktop[0].(interface{ VerifiedDesktop(*http.Request) bool }); ok {
 			a.desktopVerified = verifier.VerifiedDesktop
+		}
+		if reader, ok := desktop[0].(interface{ VerifiedDesktopRead(*http.Request) bool }); ok {
+			a.desktopRead = reader.VerifiedDesktopRead
 		}
 		if up, ok := desktop[0].(UpdaterProvider); ok {
 			a.updater = up
@@ -101,6 +111,15 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 	mux.HandleFunc("GET /api/update/pair/status", a.updatePairStatus)
 	mux.HandleFunc("GET /api/update/pair/pending", a.updatePairPending)
 	mux.HandleFunc("POST /api/update/pair/decide", a.updatePairDecide)
+	mux.HandleFunc("GET /api/secure/status", a.secureStatus)
+	mux.HandleFunc("POST /api/secure/config", a.secureConfig)
+	mux.HandleFunc("POST /api/secure/toggle", a.secureToggle)
+	mux.HandleFunc("POST /api/secure/test", a.secureTest)
+	mux.HandleFunc("POST /api/secure/clear", a.secureClear)
+	mux.HandleFunc("POST /api/secure/export-profile", a.secureExportProfile)
+	mux.HandleFunc("POST /api/secure/import-profile", a.secureImportProfile)
+	mux.HandleFunc("POST /api/secure/export-backup", a.secureExportBackup)
+	mux.HandleFunc("POST /api/secure/import-backup", a.secureImportBackup)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"service": "VibeSync", "status": "ok"})
 	})
@@ -114,9 +133,10 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		if !localRequest(r) || (r.Method == "POST" && !sameOrigin(r)) ||
+		if !a.localRequest(r) || (r.TLS != nil && !isGuestHTTPSPath(r.URL.Path)) ||
+			(r.Method == "POST" && !sameOrigin(r)) ||
 			((r.URL.Path == "/api/live" || r.URL.Path == "/api/probe") && (!sameOrigin(r) || !sameOriginRead(r))) ||
-			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/update/") || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
+			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/secure/") || strings.HasPrefix(r.URL.Path, "/api/update/") || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
 			fail(w, 403, room.ErrDenied)
 			return
 		}
@@ -142,7 +162,11 @@ func New(rooms *room.Store, web http.Handler, addresses []string, desktop ...htt
 				return
 			}
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; media-src 'self' blob:; connect-src 'self' ws://"+r.Host+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		wsScheme := "ws://"
+		if r.TLS != nil {
+			wsScheme = "wss://"
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; media-src 'self' blob:; connect-src 'self' "+wsScheme+r.Host+"; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -152,9 +176,31 @@ func endpoint(addr string) netip.Addr {
 	return ap.Addr().Unmap()
 }
 
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
+// Restrict guest TLS listeners to guest-safe endpoints only.
+// Host ownership, room creation, Secure Guest Access settings, cache controls,
+// and desktop proxy routes are never reachable over the HTTPS guest listener.
+func isGuestHTTPSPath(path string) bool {
+	if !strings.HasPrefix(path, "/api/") {
+		return true
+	}
+	switch path {
+	case "/api/health", "/api/probe", "/api/join", "/api/leave", "/api/live", "/api/media-session":
+		return true
+	}
+	return strings.HasPrefix(path, "/api/movie/")
+}
+
 // Validate both the TCP endpoints and Host. Never trust forwarding headers.
-// Requiring the actual interface address also blocks arbitrary DNS aliases.
-func localRequest(r *http.Request) bool {
+// Plain HTTP accepts only loopback or private IPv4 literals.
+// Guest TLS accepts only the exact configured Secure Guest Access hostname + HTTPS port.
+func (a api) localRequest(r *http.Request) bool {
 	local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	if !ok {
 		return false
@@ -165,6 +211,12 @@ func localRequest(r *http.Request) bool {
 	}
 	ip := dest.Addr().Unmap()
 	remote := endpoint(r.RemoteAddr)
+	if r.TLS != nil {
+		if a.secure == nil || !a.secure.AllowedTLSHost(r.Host, int(dest.Port())) {
+			return false
+		}
+		return remote.IsLoopback() || remote.IsPrivate() || remote.IsLinkLocalUnicast()
+	}
 	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil || port != strconv.Itoa(int(dest.Port())) {
 		return false
@@ -178,15 +230,16 @@ func localRequest(r *http.Request) bool {
 
 func sameOrigin(r *http.Request) bool {
 	origins := r.Header.Values("Origin")
-	return len(origins) == 1 && origins[0] == "http://"+r.Host
+	return len(origins) == 1 && origins[0] == requestScheme(r)+"://"+r.Host
 }
 
 // sameOriginRead rejects any present cross-origin Origin or non-same-origin
 // Sec-Fetch-Site (blocking same-site cross-port localhost pages under RFC 6265bis),
-// while preserving plain-HTTP LAN browsers and Go clients that omit both headers.
+// while preserving browsers and Go clients that omit both headers.
 func sameOriginRead(r *http.Request) bool {
+	expected := requestScheme(r) + "://" + r.Host
 	if origins := r.Header.Values("Origin"); len(origins) > 0 {
-		if len(origins) != 1 || origins[0] != "http://"+r.Host {
+		if len(origins) != 1 || origins[0] != expected {
 			return false
 		}
 	}
@@ -199,6 +252,9 @@ func sameOriginRead(r *http.Request) bool {
 }
 
 func isLocalHost(r *http.Request) bool {
+	if r.TLS != nil {
+		return false
+	}
 	host, _, _ := net.SplitHostPort(r.Host)
 	return endpoint(r.RemoteAddr).IsLoopback() && (host == "localhost" || host == "127.0.0.1")
 }
@@ -247,6 +303,11 @@ func (a api) host(w http.ResponseWriter, r *http.Request) {
 	info := map[string]any{"active": active}
 	if active {
 		info["addresses"] = a.addresses
+		if a.secure != nil {
+			if secAddrs := a.secure.SecureAddresses(); len(secAddrs) > 0 {
+				info["secureAddresses"] = secAddrs
+			}
+		}
 	}
 	respond(w, 200, info)
 }
@@ -259,6 +320,7 @@ func (a api) create(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name     string
 		Approval *bool
+		Mode     string
 	}
 	if !decode(w, r, &body) {
 		return
@@ -266,6 +328,28 @@ func (a api) create(w http.ResponseWriter, r *http.Request) {
 	if body.Approval == nil {
 		fail(w, 400, room.ErrAction)
 		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(body.Mode))
+	if mode == "" {
+		mode = "offline-lan"
+	}
+	if mode != "offline-lan" && mode != "secure-https" {
+		fail(w, 400, room.ErrAction)
+		return
+	}
+	var secAddrs []string
+	if mode == "secure-https" {
+		if a.secure == nil {
+			fail(w, http.StatusConflict, secure.ErrNotConfigured)
+			return
+		}
+		secAddrs = a.secure.SecureAddresses()
+		if len(secAddrs) == 0 {
+			fail(w, http.StatusConflict, secure.ErrNotReady)
+			return
+		}
+	} else if a.secure != nil {
+		secAddrs = a.secure.SecureAddresses()
 	}
 	if v2, ok := a.updater.(updaterMeshV2); ok {
 		compat, offer := v2.EvaluateHostCreateCompatibility()
@@ -284,7 +368,11 @@ func (a api) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setOwner(w, token)
-	respond(w, 201, map[string]any{"addresses": a.addresses})
+	reply := map[string]any{"addresses": a.addresses, "mode": mode}
+	if len(secAddrs) > 0 {
+		reply["secureAddresses"] = secAddrs
+	}
+	respond(w, 201, reply)
 }
 
 func decodeWithLimit(w http.ResponseWriter, r *http.Request, v any, maxBytes int64) bool {

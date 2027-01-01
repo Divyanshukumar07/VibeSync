@@ -22,6 +22,7 @@ import (
 	"vibesync/internal/discovery"
 	"vibesync/internal/logs"
 	"vibesync/internal/room"
+	"vibesync/internal/secure"
 	"vibesync/internal/server"
 	"vibesync/internal/updater"
 	"vibesync/internal/version"
@@ -96,8 +97,10 @@ func main() {
 	updaterSvc.StartAsync()
 	desktop := newDesktop()
 	desktop.updater = updaterSvc
+	secureMgr := secure.Open(secure.Options{Logger: logger})
 	web, _ := fs.Sub(assets, "web")
-	handler := server.New(rooms, desktop.web(http.FileServer(http.FS(web))), server.Addresses(actual), desktop)
+	handler := server.NewSecure(rooms, desktop.web(http.FileServer(http.FS(web))), server.Addresses(actual), secureMgr, desktop)
+	secureMgr.SetHandler(handler)
 	srv := server.HTTPServer(actual, handler)
 	go func() {
 		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -117,6 +120,7 @@ func main() {
 				window.ExecJS("window.dispatchEvent(new Event('vibesync-closing'))")
 			}
 			closeDiscovery()
+			secureMgr.Close()
 			rooms.CloseForShutdown()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()

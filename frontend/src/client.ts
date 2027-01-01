@@ -5,8 +5,9 @@ import type { VoiceRole, VoiceSignal, VoiceState } from './voiceUtils'
 import type { CameraRole, CameraSignal, CameraState } from './cameraUtils'
 import type { MediaPermissions } from './mediaPermissions'
 import type { AudioTrack } from './audioTracks'
+import { buildWebSocketUrl, type ConnectionMode } from './secureUtils'
 
-export type { AudioTrack, CameraSignal, CameraState, ChatMessage, MediaPermissions, VoiceSignal, VoiceState }
+export type { AudioTrack, CameraSignal, CameraState, ChatMessage, ConnectionMode, MediaPermissions, VoiceSignal, VoiceState }
 export type VoiceAck = { id: string; accepted: boolean; error?: string }
 export type VoiceHandler = (signal: VoiceSignal, view: View) => void
 export type CameraAck = { id: string; accepted: boolean; error?: string }
@@ -24,7 +25,9 @@ export type ChatFeed = { kind: 'history' | 'live'; messages: ChatMessage[]; seq:
 export type Device = { connection: string; platform: string; browser?: string; verifiedLocal?: boolean }
 export type Member = { id: string; name: string; host: boolean; online: boolean; device?: Device }
 export type RoomNotification = { id: number; kind: string; name?: string; at: number }
-export type Session = { host: true; addresses: string[] } | { host: false; token: string; remote?: boolean }
+export type Session =
+  | { host: true; addresses: string[]; secureAddresses?: string[]; mode?: ConnectionMode }
+  | { host: false; token: string; remote?: boolean }
 export type MovieCompat = {
   available: boolean
   audioCodec?: string
@@ -196,7 +199,7 @@ export function useLive(session: Session) {
     let initialized = false
     let delay = 500
     function connect() {
-      socket = new WebSocket('ws://' + location.host + (session.host || !session.remote ? '/api/live' : '/api/desktop/live'))
+      socket = new WebSocket(buildWebSocketUrl(location.protocol, location.host, session.host || !session.remote ? '/api/live' : '/api/desktop/live'))
       const current = socket
       const calibrate = playbackClock()
       let probes = 0

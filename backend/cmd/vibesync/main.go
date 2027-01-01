@@ -18,6 +18,7 @@ import (
 	"vibesync/internal/discovery"
 	"vibesync/internal/logs"
 	"vibesync/internal/room"
+	"vibesync/internal/secure"
 	"vibesync/internal/server"
 )
 
@@ -39,7 +40,9 @@ func main() {
 	links := server.Addresses(*port)
 	compatEngine := compat.Open()
 	rooms := &room.Store{Logger: logger, Compat: compatEngine}
-	handler := server.New(rooms, http.FileServer(http.Dir(*web)), links)
+	secureMgr := secure.Open(secure.Options{Logger: logger})
+	handler := server.NewSecure(rooms, http.FileServer(http.Dir(*web)), links, secureMgr)
+	secureMgr.SetHandler(handler)
 	srv := server.HTTPServer(*port, handler)
 	listener, err := net.Listen("tcp4", srv.Addr)
 	if err != nil {
@@ -56,6 +59,7 @@ func main() {
 	shutdown := func() {
 		shutdownOnce.Do(func() {
 			closeDiscovery()
+			secureMgr.Close()
 			rooms.CloseForShutdown()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
