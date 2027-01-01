@@ -40,7 +40,7 @@ func main() {
 	links := server.Addresses(*port)
 	compatEngine := compat.Open()
 	rooms := &room.Store{Logger: logger, Compat: compatEngine}
-	secureMgr := secure.Open(secure.Options{Logger: logger})
+	secureMgr := secure.Open(secure.Options{Logger: logger, ConflictProbeFn: discovery.FindHostnameConflicts})
 	handler := server.NewSecure(rooms, http.FileServer(http.Dir(*web)), links, secureMgr)
 	secureMgr.SetHandler(handler)
 	srv := server.HTTPServer(*port, handler)
@@ -50,7 +50,7 @@ func main() {
 		compatEngine.Close()
 		log.Fatal(err)
 	}
-	closeDiscovery, discoveryErr := discovery.Start(*port, rooms.MatchesCode)
+	closeDiscovery, discoveryErr := discovery.StartSecure(*port, rooms.MatchesCode, secureMgr.HostAdvert)
 	if discoveryErr != nil {
 		logger.Record(logs.ServiceError)
 		fmt.Println(discoveryErr)

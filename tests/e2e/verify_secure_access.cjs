@@ -83,7 +83,7 @@ async function main() {
     await host.getByLabel(/I understand this encrypted backup/i).check()
     await host.getByLabel('Backup passphrase').fill('my-strong-test-passphrase-2027')
     await host.getByRole('button', { name: 'Export Encrypted Backup' }).click()
-    await host.waitForFunction(() => document.querySelector('textarea[aria-label="Encrypted backup JSON"]')?.value.includes('pbkdf2-hmac-sha256'))
+    await host.waitForFunction(() => document.querySelector('textarea[aria-label="Encrypted backup JSON"]')?.value.includes('argon2id'))
 
     await host.getByRole('button', { name: 'Close secure settings' }).click()
 

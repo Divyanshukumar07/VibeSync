@@ -147,7 +147,7 @@ export function SecureGuestAccessSection({
   const [backupPass, setBackupPass] = useState('')
   const [backupConfirm, setBackupConfirm] = useState(false)
   const [backupText, setBackupText] = useState('')
-  const [backupPreview, setBackupPreview] = useState<{ hostname: string; httpsPort: number; hasPrivateKey: boolean; hasDnsToken: boolean; disclosure: string }>()
+  const [backupPreview, setBackupPreview] = useState<{ hostname: string; httpsPort: number; hasPrivateKey: boolean; hasDnsToken: boolean; kdf?: string; legacyKdf?: boolean; disclosure: string }>()
 
   useEffect(() => {
     if (!status) return
@@ -271,7 +271,7 @@ export function SecureGuestAccessSection({
   async function importBackup(apply: boolean) {
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = await post<{ preview: { hostname: string; httpsPort: number; hasPrivateKey: boolean; hasDnsToken: boolean; disclosure: string }; status: SecureStatus; applied: boolean }>('secure/import-backup', { backup: backupText, passphrase: backupPass, apply })
+      const res = await post<{ preview: { hostname: string; httpsPort: number; hasPrivateKey: boolean; hasDnsToken: boolean; kdf?: string; legacyKdf?: boolean; disclosure: string }; status: SecureStatus; applied: boolean }>('secure/import-backup', { backup: backupText, passphrase: backupPass, apply })
       if (apply) {
         onStatusChange(res.status)
         setBackupPreview(undefined)
@@ -301,6 +301,14 @@ export function SecureGuestAccessSection({
     </div>
 
     {status?.savedLocally && <span className="secure-saved-pill" role="status">Saved locally on this installation ({status.osProtected ? 'Windows DPAPI protected' : '0600 file protected'})</span>}
+    {status?.conflict?.detected && <p className="error" role="alert" data-testid="secure-conflict">{status.conflict.message}</p>}
+    {status?.interfaces && status.interfaces.length > 0 && <small className="settings-note">
+      Active LAN interfaces: {status.interfaces.map(i => `${i.name} (${i.ip})`).join(' · ')}
+    </small>}
+    {status?.renewal?.manualSteps && <p className="settings-note" data-testid="secure-renewal-note">
+      {status.renewal.automatedAvailable ? 'Automated ACME DNS-01 available.' : 'Manual DNS-01 issuance/renewal:'} {status.renewal.manualSteps}
+      {status.renewal.lastError ? ` Last check: ${status.renewal.lastError}` : ''}
+    </p>}
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p className="settings-note" role="status">{notice}</p>}
 
@@ -337,6 +345,13 @@ export function SecureGuestAccessSection({
       {status?.listenerRunning && <button type="button" disabled={busy} onClick={() => void toggle(false)}>Disable HTTPS</button>}
       {!status?.listenerRunning && status?.configured && status?.hasCertificate && <button type="button" disabled={busy} onClick={() => void toggle(true)}>Enable HTTPS</button>}
       <button type="button" disabled={busy} onClick={() => void testConnection()}>Test Connection</button>
+      {status?.configured && <button type="button" disabled={busy} onClick={() => {
+        setBusy(true); setError(''); setNotice('')
+        void post<SecureStatus>('secure/renew')
+          .then(next => { onStatusChange(next); setNotice('Certificate renewed and reloaded safely.') })
+          .catch(err => setError(err instanceof Error ? err.message : 'Renewal unavailable; existing certificate retained.'))
+          .finally(() => setBusy(false))
+      }}>Check / Renew Cert</button>}
       {(status?.configured || status?.hasCertificate || status?.hasDnsToken) && (
         <button type="button" className="leave" disabled={busy} onClick={() => void clearAll(true)}>Remove credentials</button>
       )}
@@ -366,7 +381,7 @@ export function SecureGuestAccessSection({
     </div>
 
     <div className="secure-backup-box">
-      <h5>Encrypted Full Backup (secrets opt-in)</h5>
+      <h5>Encrypted Full Backup (Argon2id, secrets opt-in)</h5>
       <label className="settings-note" style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
         <input type="checkbox" checked={backupConfirm} onChange={e => setBackupConfirm(e.target.checked)} />
         <span>I understand this encrypted backup may grant DNS or certificate control. I will store it offline and never share it with guests.</span>
@@ -378,7 +393,7 @@ export function SecureGuestAccessSection({
         {backupPreview && <button type="button" className="primary" disabled={busy} onClick={() => void importBackup(true)}>Confirm Restore</button>}
       </div>
       <textarea aria-label="Encrypted backup JSON" placeholder="Exported or pasted encrypted backup JSON" value={backupText} onChange={e => { setBackupText(e.target.value); setBackupPreview(undefined) }} />
-      {backupPreview && <p className="help-popover" role="note">Restore preview: {backupPreview.hostname}:{backupPreview.httpsPort} · Key: {backupPreview.hasPrivateKey ? 'yes' : 'no'} · DNS token: {backupPreview.hasDnsToken ? 'yes' : 'no'}. {backupPreview.disclosure}</p>}
+      {backupPreview && <p className="help-popover" role="note">Restore preview: {backupPreview.hostname}:{backupPreview.httpsPort} · KDF: {backupPreview.kdf || 'argon2id'}{backupPreview.legacyKdf ? ' (legacy — re-export as Argon2id)' : ''} · Key: {backupPreview.hasPrivateKey ? 'yes' : 'no'} · DNS token: {backupPreview.hasDnsToken ? 'yes' : 'no'}. {backupPreview.disclosure}</p>}
     </div>
     <p className="settings-note">Direct LAN P2P WebRTC does not replace a trusted media relay/SFU for cryptographic revocation against malicious modified clients. Never disable browser TLS warnings or silently install root CAs on guest devices.</p>
   </div>

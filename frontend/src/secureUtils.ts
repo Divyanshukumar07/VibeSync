@@ -38,7 +38,22 @@ export type SecureStatus = {
   savedLocally: boolean
   lastUpdatedAt: number
   httpsAddresses: string[]
+  interfaces?: { name: string; ip: string; preferredWiFi: boolean }[]
   certificate?: CertReport
+  renewal?: {
+    automatedAvailable: boolean
+    renewalDue: boolean
+    lastAttemptAt?: number
+    lastResult?: string
+    lastError?: string
+    manualSteps: string
+  }
+  conflict?: {
+    detected: boolean
+    peerAddresses?: string[]
+    checkedAt?: number
+    message?: string
+  }
   lastError?: string
   offlineNote: string
 }

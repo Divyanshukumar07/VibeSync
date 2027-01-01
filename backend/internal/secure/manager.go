@@ -16,18 +16,37 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"vibesync/internal/discovery"
 	"vibesync/internal/logs"
 )
 
 // Options configures the optional in-process HTTPS/WSS manager.
 type Options struct {
-	Dir         string
-	Logger      *logs.Logger
-	Handler     http.Handler
-	LocalIPsFn  func() []string
-	CustomRoots *x509.CertPool // Test-only isolated root pool; nil uses OS trust store.
-	LookupIPFn  func(ctx context.Context, host string) ([]netip.Addr, error)
-	NowFn       func() time.Time
+	Dir             string
+	Logger          *logs.Logger
+	Handler         http.Handler
+	LocalIPsFn      func() []string
+	CustomRoots     *x509.CertPool // Test-only isolated root pool; nil uses OS trust store.
+	LookupIPFn      func(ctx context.Context, host string) ([]netip.Addr, error)
+	ConflictProbeFn func(ctx context.Context, hostHash, selfInstHash string) []string
+	ACMEClient      ACMEClient
+	DNSProvider     DNS01Provider
+	NowFn           func() time.Time
+}
+
+// InterfaceInfo describes a usable private IPv4 interface (Wi-Fi, hotspot, Ethernet).
+type InterfaceInfo struct {
+	Name          string `json:"name"`
+	IP            string `json:"ip"`
+	PreferredWiFi bool   `json:"preferredWiFi"`
+}
+
+// HostnameConflict records duplicate Secure HTTPS hostname detection on the LAN.
+type HostnameConflict struct {
+	Detected      bool     `json:"detected"`
+	PeerAddresses []string `json:"peerAddresses,omitempty"`
+	CheckedAt     int64    `json:"checkedAt,omitempty"`
+	Message       string   `json:"message,omitempty"`
 }
 
 // ConfigUpdate carries optional updates from the host-only settings UI.
@@ -65,10 +84,13 @@ type Status struct {
 	StoragePath       string     `json:"storagePath"`
 	SavedLocally      bool       `json:"savedLocally"`
 	LastUpdatedAt     int64      `json:"lastUpdatedAt"`
-	HTTPSAddresses    []string   `json:"httpsAddresses"`
-	Certificate       CertReport `json:"certificate"`
-	LastError         string     `json:"lastError,omitempty"`
-	OfflineNote       string     `json:"offlineNote"`
+	HTTPSAddresses    []string         `json:"httpsAddresses"`
+	Interfaces        []InterfaceInfo  `json:"interfaces,omitempty"`
+	Certificate       CertReport       `json:"certificate"`
+	Renewal           RenewalStatus    `json:"renewal"`
+	Conflict          HostnameConflict `json:"conflict"`
+	LastError         string           `json:"lastError,omitempty"`
+	OfflineNote       string           `json:"offlineNote"`
 }
 
 // ConnectionCheck is one human-readable diagnostic entry from TestConnection.
@@ -99,10 +121,17 @@ type Manager struct {
 	dir          string
 	logger       *logs.Logger
 	handler      http.Handler
-	localIPsFn   func() []string
-	customRoots  *x509.CertPool
-	lookupIPFn   func(ctx context.Context, host string) ([]netip.Addr, error)
-	nowFn        func() time.Time
+	localIPsFn           func() []string
+	customRoots          *x509.CertPool
+	lookupIPFn           func(ctx context.Context, host string) ([]netip.Addr, error)
+	conflictProbeFn      func(ctx context.Context, hostHash, selfInstHash string) []string
+	acmeClient           ACMEClient
+	dnsProvider          DNS01Provider
+	lastRenewalAttemptAt int64
+	lastRenewalResult    string
+	lastRenewalError     string
+	lastConflict         HostnameConflict
+	nowFn                func() time.Time
 	cfg          Config
 	sec          Secrets
 	savedLocally bool
@@ -131,14 +160,17 @@ func Open(opts Options) *Manager {
 		opts.NowFn = time.Now
 	}
 	m := &Manager{
-		dir:         opts.Dir,
-		logger:      opts.Logger,
-		handler:     opts.Handler,
-		localIPsFn:  opts.LocalIPsFn,
-		customRoots: opts.CustomRoots,
-		lookupIPFn:  opts.LookupIPFn,
-		nowFn:       opts.NowFn,
-		cfg:         defaultConfig(),
+		dir:             opts.Dir,
+		logger:          opts.Logger,
+		handler:         opts.Handler,
+		localIPsFn:      opts.LocalIPsFn,
+		customRoots:     opts.CustomRoots,
+		lookupIPFn:      opts.LookupIPFn,
+		conflictProbeFn: opts.ConflictProbeFn,
+		acmeClient:      opts.ACMEClient,
+		dnsProvider:     opts.DNSProvider,
+		nowFn:           opts.NowFn,
+		cfg:             defaultConfig(),
 	}
 	if cfg, err := loadConfigFile(opts.Dir); err == nil {
 		m.cfg = cfg
@@ -164,6 +196,27 @@ func (m *Manager) SetHandler(h http.Handler) {
 	m.handler = h
 	if m.cfg.Enabled && m.srv == nil && m.handler != nil {
 		_ = m.startListenerLocked()
+	}
+}
+
+func (m *Manager) SetConflictProbeFn(fn func(ctx context.Context, hostHash, selfInstHash string) []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.conflictProbeFn = fn
+}
+
+// HostAdvert returns non-secret hashed hostname/installation identity for LAN conflict checks.
+func (m *Manager) HostAdvert() discovery.HostAdvert {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.srv == nil || m.activeHost == "" || m.cfg.InstallationID == "" {
+		return discovery.HostAdvert{}
+	}
+	return discovery.HostAdvert{
+		Active:   true,
+		HostHash: discovery.HashHostname(m.activeHost),
+		InstHash: discovery.HashInstallation(m.cfg.InstallationID),
+		Port:     m.activePort,
 	}
 }
 
@@ -295,37 +348,7 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.refreshCertLocked()
-	ready := m.srv != nil && m.lastCert.Trusted && !m.lastCert.Expired && !m.lastCert.NotYetValid && m.lastCert.HostnameMatches
-	var addrs []string
-	if ready && m.activeHost != "" {
-		addrs = []string{"https://" + net.JoinHostPort(m.activeHost, strconv.Itoa(m.activePort))}
-	} else {
-		addrs = []string{}
-	}
-	return Status{
-		Configured:        m.cfg.Hostname != "",
-		Enabled:           m.cfg.Enabled,
-		ListenerRunning:   m.srv != nil,
-		Ready:             ready,
-		BrowserMediaReady: ready,
-		Hostname:          m.cfg.Hostname,
-		HTTPSPort:         m.cfg.HTTPSPort,
-		ProviderMode:      m.cfg.ProviderMode,
-		CertSource:        m.cfg.CertSource,
-		DNSRecordNote:     m.cfg.DNSRecordNote,
-		HasCertificate:    strings.TrimSpace(m.sec.CertChainPEM) != "",
-		HasPrivateKey:     strings.TrimSpace(m.sec.PrivateKeyPEM) != "",
-		HasDNSToken:       strings.TrimSpace(m.sec.DNSToken) != "",
-		OSProtected:       osProtectedStorage,
-		StorageNote:       storageProtectionNote,
-		StoragePath:       m.dir,
-		SavedLocally:      m.savedLocally,
-		LastUpdatedAt:     m.cfg.LastUpdatedAt,
-		HTTPSAddresses:    addrs,
-		Certificate:       m.lastCert,
-		LastError:         m.lastErr,
-		OfflineNote:       "Internet is normally needed to set up your domain and for new or returning guests to join. After everyone joins on the same Wi-Fi, movies, chat, and calls use your local network only.",
-	}
+	return m.statusLocked()
 }
 
 func (m *Manager) SaveConfig(upd ConfigUpdate) (Status, error) {
@@ -581,10 +604,20 @@ func (m *Manager) statusLocked() Status {
 		StoragePath:       m.dir,
 		SavedLocally:      m.savedLocally,
 		LastUpdatedAt:     m.cfg.LastUpdatedAt,
-		HTTPSAddresses:    addrs,
-		Certificate:       m.lastCert,
-		LastError:         m.lastErr,
-		OfflineNote:       "Internet is normally needed to set up your domain and for new or returning guests to join. After everyone joins on the same Wi-Fi, movies, chat, and calls use your local network only.",
+		HTTPSAddresses: addrs,
+		Interfaces:     PrivateIPv4Interfaces(),
+		Certificate:    m.lastCert,
+		Renewal: RenewalStatus{
+			AutomatedAvailable: m.acmeClient != nil && m.dnsProvider != nil,
+			RenewalDue:         m.lastCert.Present && (m.lastCert.Expired || m.lastCert.DaysUntilExpiry <= renewalWindowDays),
+			LastAttemptAt:      m.lastRenewalAttemptAt,
+			LastResult:         m.lastRenewalResult,
+			LastError:          m.lastRenewalError,
+			ManualSteps:        manualDNS01Steps(m.cfg.Hostname),
+		},
+		Conflict:    m.lastConflict,
+		LastError:   m.lastErr,
+		OfflineNote: "Internet is normally needed to set up your domain and for new or returning guests to join. After everyone joins on the same Wi-Fi, movies, chat, and calls use your local network only.",
 	}
 }
 
@@ -742,7 +775,34 @@ func (m *Manager) TestConnection(ctx context.Context) TestReport {
 		)
 	}
 
-	mediaReady := certOK && httpsOK && wssOK
+	// Duplicate hostname conflict check over LAN multicast (never exposes plaintext hostname or private keys).
+	conflictPeers := []string{}
+	if m.conflictProbeFn != nil {
+		conflictPeers = m.conflictProbeFn(ctx, discovery.HashHostname(cfg.Hostname), discovery.HashInstallation(cfg.InstallationID))
+	}
+	conflict := HostnameConflict{
+		Detected:      len(conflictPeers) > 0,
+		PeerAddresses: conflictPeers,
+		CheckedAt:     now.UnixMilli(),
+	}
+	if conflict.Detected {
+		conflict.Message = fmt.Sprintf("Another VibeSync installation (%s) is already advertising this hostname on the LAN. Use distinct hostnames or stop the other host; certificates are never auto-transferred.", strings.Join(conflictPeers, ", "))
+	}
+	m.mu.Lock()
+	m.lastConflict = conflict
+	m.mu.Unlock()
+	rep.Checks = append(rep.Checks, ConnectionCheck{
+		ID:     "conflict",
+		Label:  "Duplicate hostname check",
+		OK:     !conflict.Detected,
+		Status: map[bool]string{true: "ok", false: "conflict"}[!conflict.Detected],
+		Detail: map[bool]string{
+			true:  "No conflicting VibeSync host detected on this LAN.",
+			false: conflict.Message,
+		}[!conflict.Detected],
+	})
+
+	mediaReady := certOK && httpsOK && wssOK && !conflict.Detected
 	rep.Checks = append(rep.Checks, ConnectionCheck{
 		ID:     "media",
 		Label:  "Browser mic & camera",
@@ -750,13 +810,15 @@ func (m *Manager) TestConnection(ctx context.Context) TestReport {
 		Status: map[bool]string{true: "ready", false: "unavailable"}[mediaReady],
 		Detail: map[bool]string{
 			true:  "Trusted HTTPS/WSS origin verified. Guests still need to approve browser/OS permission prompts and host permissions.",
-			false: "Unavailable until trusted HTTPS, matching hostname, and WSS checks pass. Offline LAN watch and chat remain available.",
+			false: "Unavailable until trusted HTTPS, matching hostname, no conflict, and WSS checks pass. Offline LAN watch and chat remain available.",
 		}[mediaReady],
 	})
 	rep.Ready = mediaReady
 	rep.BrowserMediaReady = mediaReady
-	if mediaReady && !dnsMatchesLAN {
-		rep.Summary = "Local HTTPS/WSS passed, but DNS does not currently point to this PC's LAN IP. Guest devices may be unable to reach it."
+	if conflict.Detected {
+		rep.Summary = conflict.Message
+	} else if mediaReady && !dnsMatchesLAN {
+		rep.Summary = "Local HTTPS/WSS passed, but DNS does not currently point to this PC's LAN IP. Guest devices may be unable to reach it (check router DNS-rebinding filter, dynamic IP, or hotspot subnet)."
 	} else if mediaReady {
 		rep.Summary = "Secure HTTPS and WSS are ready. Supported LAN browsers can prompt for microphone and camera when guests join."
 	} else {
@@ -765,9 +827,9 @@ func (m *Manager) TestConnection(ctx context.Context) TestReport {
 	return rep
 }
 
-// PrivateIPv4Addresses returns active private IPv4 addresses (Wi-Fi preferred).
-func PrivateIPv4Addresses() []string {
-	var wifi, other []string
+// PrivateIPv4Interfaces lists active private IPv4 interfaces (Wi-Fi, hotspot, Ethernet).
+func PrivateIPv4Interfaces() []InterfaceInfo {
+	var wifi, other []InterfaceInfo
 	interfaces, _ := net.Interfaces()
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -784,12 +846,24 @@ func PrivateIPv4Addresses() []string {
 				continue
 			}
 			name := strings.ToLower(iface.Name)
-			if strings.Contains(name, "wi-fi") || strings.Contains(name, "wlan") {
-				wifi = append(wifi, ip.String())
+			isWifi := strings.Contains(name, "wi-fi") || strings.Contains(name, "wlan")
+			info := InterfaceInfo{Name: iface.Name, IP: ip.String(), PreferredWiFi: isWifi}
+			if isWifi {
+				wifi = append(wifi, info)
 			} else {
-				other = append(other, ip.String())
+				other = append(other, info)
 			}
 		}
 	}
 	return append(wifi, other...)
+}
+
+// PrivateIPv4Addresses returns active private IPv4 addresses (Wi-Fi preferred).
+func PrivateIPv4Addresses() []string {
+	ifaces := PrivateIPv4Interfaces()
+	out := make([]string, 0, len(ifaces))
+	for _, info := range ifaces {
+		out = append(out, info.IP)
+	}
+	return out
 }

@@ -2,13 +2,19 @@ package secure
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/pbkdf2"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/netip"
@@ -258,13 +264,148 @@ func TestManagerLifecycleBackupAndSecretRedaction(t *testing.T) {
 		t.Fatal("expected tampered backup rejection")
 	}
 
+	// Ensure new backups always use Argon2id with bounded OWASP parameters.
+	if env.KDF != backupKDFArgon2id || env.Time != argon2Time || env.MemoryKiB != argon2MemoryKiB || env.Threads != argon2Threads {
+		t.Fatalf("expected Argon2id export, got %+v", env)
+	}
+	// Attacker-controlled Argon2id DoS parameters must fail closed immediately without large allocations.
+	for _, bad := range []struct {
+		tVal uint32
+		mVal uint32
+		pVal uint8
+	}{
+		{3, 4 * 1024 * 1024, 4}, // 4 GiB OOM attempt
+		{99, argon2MemoryKiB, 4},
+		{3, argon2MemoryKiB, 64},
+		{3, 1024, 1}, // below minimum bound
+	} {
+		crafted := env
+		crafted.Time, crafted.MemoryKiB, crafted.Threads = bad.tVal, bad.mVal, bad.pVal
+		raw, _ := json.Marshal(crafted)
+		if _, _, err := mgr.RestoreBackup(raw, "a-very-strong-passphrase-123", false); err == nil {
+			t.Fatalf("expected DoS param rejection for %+v", bad)
+		}
+	}
+
 	// Clear and restore from valid encrypted backup into same dir (safe disabled state).
 	st, err = mgr.Clear(true)
 	if err != nil || st.Configured || st.HasPrivateKey || st.HasDNSToken {
 		t.Fatalf("expected clear to wipe config & secrets: %+v err=%v", st, err)
 	}
 	prev, st, err := mgr.RestoreBackup(envBytes, "a-very-strong-passphrase-123", true)
-	if err != nil || !prev.HasPrivateKey || !prev.HasDNSToken || st.Enabled || !st.HasPrivateKey {
+	if err != nil || !prev.HasPrivateKey || !prev.HasDNSToken || prev.KDF != backupKDFArgon2id || prev.LegacyKDF || st.Enabled || !st.HasPrivateKey {
 		t.Fatalf("restore failed or auto-enabled unexpectedly: prev=%+v st=%+v err=%v", prev, st, err)
+	}
+}
+
+func TestLegacyPBKDF2BackupMigrationToArgon2id(t *testing.T) {
+	const pass = "legacy-migration-pass-123"
+	var salt [backupSaltBytes]byte
+	var nonce [backupNonceBytes]byte
+	_, _ = rand.Read(salt[:])
+	_, _ = rand.Read(nonce[:])
+	key, err := pbkdf2.Key(sha256.New, pass, salt[:], 100000, backupKeyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _ := json.Marshal(backupPayload{
+		Config:  Config{SchemaVersion: SchemaVersion, Hostname: "legacy.example.test", HTTPSPort: 8443, ProviderMode: ProviderManual, InstallationID: "inst-legacy"},
+		Secrets: Secrets{DNSToken: "legacy-token"},
+	})
+	env := EncryptedBackup{
+		Kind:          encryptedBackupKind,
+		SchemaVersion: SchemaVersion,
+		KDF:           backupKDFLegacyPBKDF2,
+		Iterations:    100000,
+		Salt:          base64.StdEncoding.EncodeToString(salt[:]),
+		Nonce:         base64.StdEncoding.EncodeToString(nonce[:]),
+		Ciphertext:    base64.StdEncoding.EncodeToString(gcm.Seal(nil, nonce[:], plain, legacyPBKDF2AAD(SchemaVersion, 100000))),
+	}
+	raw, _ := json.Marshal(env)
+	cfg, sec, preview, err := DecryptEncryptedBackup(raw, pass)
+	if err != nil || !preview.LegacyKDF || preview.KDF != backupKDFLegacyPBKDF2 || cfg.Hostname != "legacy.example.test" || sec.DNSToken != "legacy-token" {
+		t.Fatalf("legacy PBKDF2 import failed: cfg=%+v prev=%+v err=%v", cfg, preview, err)
+	}
+	// Re-exporting must upgrade to Argon2id.
+	upgraded, err := ExportEncryptedBackup(cfg, sec, pass, true)
+	if err != nil || upgraded.KDF != backupKDFArgon2id || upgraded.Iterations != 0 {
+		t.Fatalf("re-export did not upgrade to Argon2id: %+v err=%v", upgraded, err)
+	}
+}
+
+type fakeACME struct {
+	cert, key string
+	err       error
+}
+
+func (f fakeACME) RenewCertificate(context.Context, string, DNS01Provider, string) (string, string, error) {
+	return f.cert, f.key, f.err
+}
+
+type fakeDNS struct{}
+
+func (fakeDNS) Name() string { return "fake-dns" }
+func (fakeDNS) PresentTXT(context.Context, string, string) (func(context.Context), error) {
+	return func(context.Context) {}, nil
+}
+
+func TestACMERenewalRetainsValidCertOnFailureAndConflictBlocksReadiness(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	ca, caKey, pool, _ := makeTestCA(t)
+	cert1, key1 := makeLeaf(t, []string{"watch.test.example"}, now.Add(-time.Hour), now.Add(20*24*time.Hour), ca, caKey)
+	cert2, key2 := makeLeaf(t, []string{"watch.test.example"}, now.Add(-time.Hour), now.Add(90*24*time.Hour), ca, caKey)
+
+	acmeStub := &fakeACME{err: errors.New("dns provider unreachable")}
+	conflictPeers := []string{}
+	mgr := Open(Options{
+		Dir:             dir,
+		CustomRoots:     pool,
+		ACMEClient:      acmeStub,
+		DNSProvider:     fakeDNS{},
+		LocalIPsFn:      func() []string { return []string{"192.168.1.42"} },
+		LookupIPFn:      func(context.Context, string) ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("192.168.1.42")}, nil },
+		ConflictProbeFn: func(context.Context, string, string) []string { return conflictPeers },
+	})
+	defer mgr.Close()
+	mgr.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"service": "VibeSync", "status": "ok"})
+	}))
+	if _, err := mgr.SaveConfig(ConfigUpdate{
+		Enabled:       false,
+		Hostname:      "watch.test.example",
+		HTTPSPort:     18444,
+		ProviderMode:  ProviderDNS01Cloudflare,
+		CertChainPEM:  cert1,
+		PrivateKeyPEM: key1,
+		DNSToken:      "scoped-dns-token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Renewal failure retains original 20-day valid cert intact.
+	stFail, err := mgr.AttemptRenewal(context.Background())
+	if err == nil || !stFail.HasCertificate || stFail.Certificate.DaysUntilExpiry > 25 || !strings.Contains(stFail.Renewal.LastError, "retained") {
+		t.Fatalf("expected existing valid cert retained on failure, got st=%+v err=%v", stFail, err)
+	}
+	// Renewal success replaces with valid 90-day cert.
+	acmeStub.err = nil
+	acmeStub.cert, acmeStub.key = cert2, key2
+	stOK, err := mgr.AttemptRenewal(context.Background())
+	if err != nil || stOK.Certificate.DaysUntilExpiry < 80 || stOK.Renewal.LastResult != "renewed" {
+		t.Fatalf("expected renewed 90-day cert, got st=%+v err=%v", stOK, err)
+	}
+	// Duplicate hostname conflict blocks BrowserMediaReady in TestConnection.
+	conflictPeers = []string{"192.168.1.99:8787"}
+	rep := mgr.TestConnection(context.Background())
+	if rep.BrowserMediaReady || rep.Ready {
+		t.Fatalf("expected conflict to block readiness, got %+v", rep)
 	}
 }

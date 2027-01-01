@@ -97,7 +97,7 @@ func main() {
 	updaterSvc.StartAsync()
 	desktop := newDesktop()
 	desktop.updater = updaterSvc
-	secureMgr := secure.Open(secure.Options{Logger: logger})
+	secureMgr := secure.Open(secure.Options{Logger: logger, ConflictProbeFn: discovery.FindHostnameConflicts})
 	web, _ := fs.Sub(assets, "web")
 	handler := server.NewSecure(rooms, desktop.web(http.FileServer(http.FS(web))), server.Addresses(actual), secureMgr, desktop)
 	secureMgr.SetHandler(handler)
@@ -107,7 +107,7 @@ func main() {
 			logger.Record(logs.ServiceError)
 		}
 	}()
-	closeDiscovery, discoveryErr := discovery.Start(actual, rooms.MatchesCode)
+	closeDiscovery, discoveryErr := discovery.StartSecure(actual, rooms.MatchesCode, secureMgr.HostAdvert)
 	if discoveryErr != nil {
 		logger.Record(logs.ServiceError)
 	}

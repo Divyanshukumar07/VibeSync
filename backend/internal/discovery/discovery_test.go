@@ -65,3 +65,42 @@ func TestInvalidAndCancelledDiscovery(t *testing.T) {
 		t.Fatal("cancelled discovery did not stop")
 	}
 }
+
+func TestHostnameHashPrivacyAndConflictDetection(t *testing.T) {
+	h1 := HashHostname("Watch.Example.COM.")
+	h2 := HashHostname("watch.example.com")
+	hOther := HashHostname("other.example.com")
+	if len(h1) != 32 || h1 != h2 || h1 == hOther {
+		t.Fatalf("unexpected hostname hashes: %s %s %s", h1, h2, hOther)
+	}
+	i1 := HashInstallation("install-aaa")
+	i2 := HashInstallation("install-bbb")
+	if len(i1) != 32 || i1 == i2 {
+		t.Fatalf("unexpected installation hashes: %s %s", i1, i2)
+	}
+	if got := FindHostnameConflicts(context.Background(), "short", i1); got != nil {
+		t.Fatalf("invalid hash should return nil, got %v", got)
+	}
+	if os.Getenv("VIBESYNC_LAN_TEST") != "1" {
+		return
+	}
+	closeA, err := StartSecure(18445, func(string) bool { return false }, func() HostAdvert {
+		return HostAdvert{Active: true, HostHash: h1, InstHash: i1, Port: 18445}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeA()
+	// Same installation ID must NOT report self-conflict.
+	if selfConflicts := FindHostnameConflicts(context.Background(), h1, i1); len(selfConflicts) != 0 {
+		t.Fatalf("expected zero self-conflicts, got %v", selfConflicts)
+	}
+	// Different installation ID claiming the same hostname MUST be detected.
+	if conflicts := FindHostnameConflicts(context.Background(), h1, i2); len(conflicts) != 1 {
+		t.Fatalf("expected 1 conflict for duplicate hostname, got %v", conflicts)
+	}
+	// Different hostname must NOT report conflict.
+	if none := FindHostnameConflicts(context.Background(), hOther, i2); len(none) != 0 {
+		t.Fatalf("expected zero conflicts for different hostname, got %v", none)
+	}
+}

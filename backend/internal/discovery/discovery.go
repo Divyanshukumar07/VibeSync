@@ -4,6 +4,7 @@ package discovery
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,26 @@ type packet struct {
 	Nonce    string `json:"nonce"`
 	Port     int    `json:"port,omitempty"`
 	Instance string `json:"instance,omitempty"`
+	HostHash string `json:"hostHash,omitempty"`
+}
+
+// HostAdvert supplies only non-secret hashed identity for duplicate-hostname conflict detection.
+// Never broadcasts plaintext hostnames, private keys, DNS tokens, or room codes.
+type HostAdvert struct {
+	Active   bool
+	HostHash string
+	InstHash string
+	Port     int
+}
+
+func HashHostname(hostname string) string {
+	sum := sha256.Sum256([]byte("vibesync-host:" + strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))))
+	return hex.EncodeToString(sum[:16])
+}
+
+func HashInstallation(installationID string) string {
+	sum := sha256.Sum256([]byte("vibesync-inst:" + strings.TrimSpace(installationID)))
+	return hex.EncodeToString(sum[:16])
 }
 
 func validCode(code string) bool {
@@ -62,6 +83,11 @@ func interfaces() map[int]net.IP {
 // Start listens on each usable interface. A closed app owns no discovery socket.
 // No room is advertised until a query exactly matches its active code.
 func Start(port int, match func(string) bool) (func(), error) {
+	return StartSecure(port, match, nil)
+}
+
+// StartSecure extends LAN discovery with privacy-preserving duplicate-hostname detection.
+func StartSecure(port int, match func(string) bool, advert func() HostAdvert) (func(), error) {
 	var identity [16]byte
 	rand.Read(identity[:])
 	instance := hex.EncodeToString(identity[:])
@@ -118,6 +144,24 @@ func Start(port int, match func(string) bool) (func(), error) {
 					reply, _ := json.Marshal(packet{Kind: "update-reply", Protocol: protocol, Nonce: query.Nonce, Port: port, Instance: instance})
 					c.SetWriteDeadline(time.Now().Add(time.Second))
 					_, _ = c.WriteToUDP(reply, peer)
+					continue
+				}
+				if query.Kind == "host-probe" {
+					if advert != nil && len(query.HostHash) == 32 {
+						adv := advert()
+						if adv.Active && adv.HostHash == query.HostHash && len(adv.InstHash) == 32 && adv.Port > 0 && adv.Port <= 65535 {
+							reply, _ := json.Marshal(packet{
+								Kind:     "host-reply",
+								Protocol: protocol,
+								Nonce:    query.Nonce,
+								Port:     adv.Port,
+								Instance: adv.InstHash,
+								HostHash: adv.HostHash,
+							})
+							c.SetWriteDeadline(time.Now().Add(time.Second))
+							_, _ = c.WriteToUDP(reply, peer)
+						}
+					}
 					continue
 				}
 				if query.Kind != "" || !validCode(query.Code) || !match(query.Code) {
@@ -292,6 +336,74 @@ func FindUpdatePeers(ctx context.Context) []string {
 	wg.Wait()
 	out := make([]string, 0, len(found))
 	for _, addr := range found {
+		out = append(out, addr)
+	}
+	return out
+}
+
+// FindHostnameConflicts probes private IPv4 multicast for another active VibeSync
+// installation claiming the same hashed Secure HTTPS hostname with a different installation ID.
+func FindHostnameConflicts(ctx context.Context, hostHash, selfInstHash string) []string {
+	if len(hostHash) != 32 || len(selfInstHash) != 32 {
+		return nil
+	}
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	request := packet{Kind: "host-probe", Protocol: protocol, Nonce: hex.EncodeToString(nonce[:]), HostHash: hostHash}
+	data, _ := json.Marshal(request)
+	ctx, cancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	conflicts := make(map[string]string)
+	for index, ip := range interfaces() {
+		iface, err := net.InterfaceByIndex(index)
+		if err != nil {
+			continue
+		}
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+		if err != nil {
+			continue
+		}
+		p := ipv4.NewPacketConn(c)
+		if p.SetMulticastInterface(iface) != nil || p.SetMulticastTTL(1) != nil || p.SetMulticastLoopback(true) != nil {
+			c.Close()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer c.Close()
+			stop := context.AfterFunc(ctx, func() { c.Close() })
+			defer stop()
+			_, _ = c.WriteToUDP(data, group)
+			buf := make([]byte, 513)
+			for {
+				n, peer, err := c.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				if n > 512 {
+					continue
+				}
+				var reply packet
+				if json.Unmarshal(buf[:n], &reply) != nil || reply.Kind != "host-reply" || reply.HostHash != hostHash {
+					continue
+				}
+				addr := replyAddress(buf[:n], peer, request.Nonce)
+				if addr != "" && reply.Instance != selfInstHash {
+					mu.Lock()
+					if len(conflicts) < 16 {
+						conflicts[reply.Instance] = addr
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	out := make([]string, 0, len(conflicts))
+	for _, addr := range conflicts {
 		out = append(out, addr)
 	}
 	return out

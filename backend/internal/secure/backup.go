@@ -14,19 +14,35 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/argon2"
 )
 
 const (
 	shareableProfileKind = "vibesync-domain-profile"
 	encryptedBackupKind  = "vibesync-secure-backup"
-	backupKDF            = "pbkdf2-hmac-sha256"
-	backupIterations     = 600000
-	backupSaltBytes      = 16
-	backupNonceBytes     = 12
-	backupKeyBytes       = 32
-	minPassphraseLen     = 12
-	maxProfileJSONBytes  = 16 * 1024
-	maxBackupJSONBytes   = 128 * 1024
+
+	// New backups always use Argon2id (OWASP-aligned memory-hard parameters).
+	backupKDFArgon2id       = "argon2id"
+	argon2Time              = 3
+	argon2MemoryKiB         = 64 * 1024 // 64 MiB
+	argon2Threads           = 4
+	maxArgon2Time           = 10
+	minArgon2MemoryKiB      = 8 * 1024
+	maxArgon2MemoryKiB      = 128 * 1024 // Strict bound prevents attacker-controlled OOM on import
+	maxArgon2Threads        = 8
+
+	// Legacy PBKDF2 backups remain import-only for safe migration; never exported anew.
+	backupKDFLegacyPBKDF2 = "pbkdf2-hmac-sha256"
+	minLegacyIterations   = 100000
+	maxLegacyIterations   = 2000000
+
+	backupSaltBytes     = 16
+	backupNonceBytes    = 12
+	backupKeyBytes      = 32
+	minPassphraseLen    = 12
+	maxProfileJSONBytes = 16 * 1024
+	maxBackupJSONBytes  = 128 * 1024
 )
 
 var (
@@ -48,18 +64,24 @@ type ShareableProfile struct {
 	Disclosure    string `json:"disclosure"`
 }
 
-// EncryptedBackup wraps host-owned TLS/DNS configuration with PBKDF2-HMAC-SHA256 + AES-256-GCM.
-// Uses Go 1.26 stdlib only (no extra dependencies); zero room codes, tokens, or media paths included.
+// EncryptedBackup wraps host-owned TLS/DNS configuration with Argon2id + AES-256-GCM.
+// Legacy pbkdf2-hmac-sha256 backups remain readable during import for smooth migration.
+// Zero room codes, tokens, or local movie paths are ever included.
 type EncryptedBackup struct {
 	Kind          string `json:"kind"`
 	SchemaVersion int    `json:"schemaVersion"`
 	KDF           string `json:"kdf"`
-	Iterations    int    `json:"iterations"`
-	Salt          string `json:"salt"`
-	Nonce         string `json:"nonce"`
-	Ciphertext    string `json:"ciphertext"`
-	ExportedAt    int64  `json:"exportedAt"`
-	Warning       string `json:"warning"`
+	// Argon2id parameters (new exports):
+	Time      uint32 `json:"time,omitempty"`
+	MemoryKiB uint32 `json:"memoryKiB,omitempty"`
+	Threads   uint8  `json:"threads,omitempty"`
+	// Legacy PBKDF2 parameter (import compatibility only):
+	Iterations int    `json:"iterations,omitempty"`
+	Salt       string `json:"salt"`
+	Nonce      string `json:"nonce"`
+	Ciphertext string `json:"ciphertext"`
+	ExportedAt int64  `json:"exportedAt"`
+	Warning    string `json:"warning"`
 }
 
 type backupPayload struct {
@@ -69,15 +91,17 @@ type backupPayload struct {
 
 // BackupPreview summarizes validated backup contents before explicit user overwrite confirmation.
 type BackupPreview struct {
-	Hostname        string `json:"hostname"`
-	HTTPSPort       int    `json:"httpsPort"`
-	ProviderMode    string `json:"providerMode"`
-	HasCertificate  bool   `json:"hasCertificate"`
-	HasPrivateKey   bool   `json:"hasPrivateKey"`
-	HasDNSToken     bool   `json:"hasDnsToken"`
-	SchemaVersion   int    `json:"schemaVersion"`
-	InstallationID  string `json:"installationId,omitempty"`
-	Disclosure      string `json:"disclosure"`
+	Hostname       string `json:"hostname"`
+	HTTPSPort      int    `json:"httpsPort"`
+	ProviderMode   string `json:"providerMode"`
+	HasCertificate bool   `json:"hasCertificate"`
+	HasPrivateKey  bool   `json:"hasPrivateKey"`
+	HasDNSToken    bool   `json:"hasDnsToken"`
+	SchemaVersion  int    `json:"schemaVersion"`
+	InstallationID string `json:"installationId,omitempty"`
+	KDF            string `json:"kdf"`
+	LegacyKDF      bool   `json:"legacyKdf,omitempty"`
+	Disclosure     string `json:"disclosure"`
 }
 
 func ExportShareableProfile(cfg Config) ShareableProfile {
@@ -131,8 +155,12 @@ func ParseShareableProfile(raw []byte) (ShareableProfile, error) {
 	return p, nil
 }
 
-func backupAAD(schemaVersion int, kdf string, iterations int) []byte {
-	return []byte(fmt.Sprintf("%s|v%d|%s|%d", encryptedBackupKind, schemaVersion, kdf, iterations))
+func argon2AAD(schemaVersion int, t, memKiB uint32, threads uint8) []byte {
+	return []byte(fmt.Sprintf("%s|v%d|%s|t=%d|m=%d|p=%d", encryptedBackupKind, schemaVersion, backupKDFArgon2id, t, memKiB, threads))
+}
+
+func legacyPBKDF2AAD(schemaVersion int, iterations int) []byte {
+	return []byte(fmt.Sprintf("%s|v%d|%s|%d", encryptedBackupKind, schemaVersion, backupKDFLegacyPBKDF2, iterations))
 }
 
 func ExportEncryptedBackup(cfg Config, sec Secrets, passphrase string, confirmed bool) (EncryptedBackup, error) {
@@ -150,10 +178,8 @@ func ExportEncryptedBackup(cfg Config, sec Secrets, passphrase string, confirmed
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return EncryptedBackup{}, err
 	}
-	key, err := pbkdf2.Key(sha256.New, passphrase, salt[:], backupIterations, backupKeyBytes)
-	if err != nil {
-		return EncryptedBackup{}, err
-	}
+	key := argon2.IDKey([]byte(passphrase), salt[:], argon2Time, argon2MemoryKiB, argon2Threads, backupKeyBytes)
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return EncryptedBackup{}, err
@@ -179,18 +205,21 @@ func ExportEncryptedBackup(cfg Config, sec Secrets, passphrase string, confirmed
 	if err != nil {
 		return EncryptedBackup{}, err
 	}
-	aad := backupAAD(SchemaVersion, backupKDF, backupIterations)
+	aad := argon2AAD(SchemaVersion, argon2Time, argon2MemoryKiB, argon2Threads)
 	ct := gcm.Seal(nil, nonce[:], payload, aad)
+	clear(payload)
 	return EncryptedBackup{
 		Kind:          encryptedBackupKind,
 		SchemaVersion: SchemaVersion,
-		KDF:           backupKDF,
-		Iterations:    backupIterations,
+		KDF:           backupKDFArgon2id,
+		Time:          argon2Time,
+		MemoryKiB:     argon2MemoryKiB,
+		Threads:       argon2Threads,
 		Salt:          base64.StdEncoding.EncodeToString(salt[:]),
 		Nonce:         base64.StdEncoding.EncodeToString(nonce[:]),
 		Ciphertext:    base64.StdEncoding.EncodeToString(ct),
 		ExportedAt:    time.Now().UnixMilli(),
-		Warning:       "Sensitive encrypted backup: may grant domain/certificate control. Store offline and never share with guests or upload automatically.",
+		Warning:       "Sensitive Argon2id encrypted backup: may grant domain/certificate control. Store offline and never share with guests or upload automatically.",
 	}, nil
 }
 
@@ -204,10 +233,7 @@ func DecryptEncryptedBackup(raw []byte, passphrase string) (Config, Secrets, Bac
 	if err := dec.Decode(&env); err != nil || dec.Decode(new(any)) != io.EOF {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
 	}
-	if env.Kind != encryptedBackupKind || env.SchemaVersion != SchemaVersion || env.KDF != backupKDF {
-		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
-	}
-	if env.Iterations < 100000 || env.Iterations > 2000000 {
+	if env.Kind != encryptedBackupKind || env.SchemaVersion != SchemaVersion {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
 	}
 	salt, err := base64.StdEncoding.DecodeString(env.Salt)
@@ -225,10 +251,36 @@ func DecryptEncryptedBackup(raw []byte, passphrase string) (Config, Secrets, Bac
 	if len(passphrase) == 0 {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupPassphrase
 	}
-	key, err := pbkdf2.Key(sha256.New, passphrase, salt, env.Iterations, backupKeyBytes)
-	if err != nil {
+
+	var key []byte
+	var aad []byte
+	legacyKDF := false
+	switch env.KDF {
+	case backupKDFArgon2id:
+		if env.Time < 1 || env.Time > maxArgon2Time ||
+			env.MemoryKiB < minArgon2MemoryKiB || env.MemoryKiB > maxArgon2MemoryKiB ||
+			env.Threads < 1 || env.Threads > maxArgon2Threads ||
+			env.Iterations != 0 {
+			return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
+		}
+		key = argon2.IDKey([]byte(passphrase), salt, env.Time, env.MemoryKiB, env.Threads, backupKeyBytes)
+		aad = argon2AAD(env.SchemaVersion, env.Time, env.MemoryKiB, env.Threads)
+	case backupKDFLegacyPBKDF2:
+		if env.Iterations < minLegacyIterations || env.Iterations > maxLegacyIterations ||
+			env.Time != 0 || env.MemoryKiB != 0 || env.Threads != 0 {
+			return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
+		}
+		key, err = pbkdf2.Key(sha256.New, passphrase, salt, env.Iterations, backupKeyBytes)
+		if err != nil {
+			return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
+		}
+		aad = legacyPBKDF2AAD(env.SchemaVersion, env.Iterations)
+		legacyKDF = true
+	default:
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
 	}
+	defer clear(key)
+
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
@@ -237,11 +289,12 @@ func DecryptEncryptedBackup(raw []byte, passphrase string) (Config, Secrets, Bac
 	if err != nil {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
 	}
-	aad := backupAAD(env.SchemaVersion, env.KDF, env.Iterations)
 	plain, err := gcm.Open(nil, nonce, ct, aad)
 	if err != nil {
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupPassphrase
 	}
+	defer clear(plain)
+
 	var payload backupPayload
 	pdec := json.NewDecoder(bytes.NewReader(plain))
 	pdec.DisallowUnknownFields()
@@ -276,6 +329,10 @@ func DecryptEncryptedBackup(raw []byte, passphrase string) (Config, Secrets, Bac
 		return Config{}, Secrets{}, BackupPreview{}, ErrBackupInvalid
 	}
 	payload.Config.Enabled = false // Never silently auto-enable restored secrets without user action.
+	disclosure := "Restoring replaces saved domain configuration and secrets on this host only. HTTPS remains disabled until you verify and enable it."
+	if legacyKDF {
+		disclosure += " Imported from legacy PBKDF2 format — re-export a fresh Argon2id backup after restoring."
+	}
 	preview := BackupPreview{
 		Hostname:       payload.Config.Hostname,
 		HTTPSPort:      payload.Config.HTTPSPort,
@@ -285,7 +342,9 @@ func DecryptEncryptedBackup(raw []byte, passphrase string) (Config, Secrets, Bac
 		HasDNSToken:    strings.TrimSpace(payload.Secrets.DNSToken) != "",
 		SchemaVersion:  payload.Config.SchemaVersion,
 		InstallationID: payload.Config.InstallationID,
-		Disclosure:     "Restoring replaces saved domain configuration and secrets on this host only. HTTPS remains disabled until you verify and enable it.",
+		KDF:            env.KDF,
+		LegacyKDF:      legacyKDF,
+		Disclosure:     disclosure,
 	}
 	return payload.Config, payload.Secrets, preview, nil
 }

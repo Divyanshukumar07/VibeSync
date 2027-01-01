@@ -235,6 +235,7 @@ func TestSecureHTTPSGuestAccessBoundariesAndWSS(t *testing.T) {
 		{"host create blocked on TLS", "POST", "/api/create", hostPort, "https://" + hostPort},
 		{"host admin blocked on TLS", "POST", "/api/admin", hostPort, "https://" + hostPort},
 		{"secure config blocked on TLS", "GET", "/api/secure/status", hostPort, "https://" + hostPort},
+		{"secure renew blocked on TLS", "POST", "/api/secure/renew", hostPort, "https://" + hostPort},
 		{"cache blocked on TLS", "GET", "/api/cache", hostPort, "https://" + hostPort},
 		{"http downgrade origin blocked", "POST", "/api/join", hostPort, "http://" + hostPort},
 		{"foreign https origin blocked", "POST", "/api/join", hostPort, "https://attacker.example"},
@@ -314,6 +315,44 @@ func TestSecureHTTPSGuestAccessBoundariesAndWSS(t *testing.T) {
 	msRes.Body.Close()
 	if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly {
 		t.Fatalf("expected Secure HttpOnly media cookie over HTTPS, got %+v", cookies)
+	}
+
+	// Unapproved/pending guest over HTTPS must NOT obtain media cookie or playback access.
+	approve := true
+	_ = rooms.Admin(ownerCookie.Value, room.Command{Action: "policy", Approval: &approve})
+	pendReq, _ := http.NewRequest("POST", "https://"+hostPort+"/api/join", strings.NewReader(`{"code":"`+view.Code+`","name":"PendingTLS"}`))
+	pendReq.Header.Set("Origin", "https://"+hostPort)
+	pendReq.Header.Set("Content-Type", "application/json")
+	pendRes, err := tlsClient.Do(pendReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pending struct{ Token string }
+	_ = json.NewDecoder(pendRes.Body).Decode(&pending)
+	pendRes.Body.Close()
+	if pendRes.StatusCode != 201 || pending.Token == "" {
+		t.Fatalf("expected pending join 201, got %d", pendRes.StatusCode)
+	}
+	pendMediaReq, _ := http.NewRequest("POST", "https://"+hostPort+"/api/media-session", strings.NewReader(`{"token":"`+pending.Token+`"}`))
+	pendMediaReq.Header.Set("Origin", "https://"+hostPort)
+	pendMediaReq.Header.Set("Content-Type", "application/json")
+	pendMediaRes, err := tlsClient.Do(pendMediaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendMediaRes.Body.Close()
+	if pendMediaRes.StatusCode != 403 {
+		t.Fatalf("expected 403 media-session for pending HTTPS guest, got %d", pendMediaRes.StatusCode)
+	}
+	pendMovieReq, _ := http.NewRequest("GET", "https://"+hostPort+"/api/movie/"+view.Movie.ID, nil)
+	pendMovieReq.Header.Set("Authorization", "Bearer "+pending.Token)
+	pendMovieRes, err := tlsClient.Do(pendMovieReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendMovieRes.Body.Close()
+	if pendMovieRes.StatusCode != 403 {
+		t.Fatalf("expected 403 movie stream for pending HTTPS guest, got %d", pendMovieRes.StatusCode)
 	}
 
 	// Disable HTTPS as authenticated room owner and verify Offline LAN HTTP host stays completely usable!

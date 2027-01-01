@@ -108,6 +108,23 @@ func (a api) secureToggle(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, st)
 }
 
+func (a api) secureRenew(w http.ResponseWriter, r *http.Request) {
+	if !a.allowSecureWrite(r) {
+		fail(w, 403, room.ErrDenied)
+		return
+	}
+	if a.secure == nil {
+		fail(w, 501, secure.ErrNotConfigured)
+		return
+	}
+	st, err := a.secure.AttemptRenewal(r.Context())
+	if err != nil {
+		respond(w, 400, map[string]any{"error": err.Error(), "status": st})
+		return
+	}
+	respond(w, 200, st)
+}
+
 func (a api) secureTest(w http.ResponseWriter, r *http.Request) {
 	if !a.allowSecureWrite(r) {
 		fail(w, 403, room.ErrDenied)

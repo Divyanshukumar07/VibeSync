@@ -115,6 +115,7 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 	mux.HandleFunc("POST /api/secure/config", a.secureConfig)
 	mux.HandleFunc("POST /api/secure/toggle", a.secureToggle)
 	mux.HandleFunc("POST /api/secure/test", a.secureTest)
+	mux.HandleFunc("POST /api/secure/renew", a.secureRenew)
 	mux.HandleFunc("POST /api/secure/clear", a.secureClear)
 	mux.HandleFunc("POST /api/secure/export-profile", a.secureExportProfile)
 	mux.HandleFunc("POST /api/secure/import-profile", a.secureImportProfile)
