@@ -50,6 +50,10 @@ type Desktop struct {
 	slots             chan struct{}
 }
 
+// LocalHTTPPort exposes the local plain-HTTP LAN listener port to server.NewSecure
+// so HTTPS browser requests can stay same-origin HTTPS while proxying private LAN helpers.
+func (d *Desktop) LocalHTTPPort() int { return d.localPort }
+
 // SystemAConsentAllowed reports whether this Windows desktop launch has satisfied
 // the mandatory one-time System A agreement (installed registry or portable consent file).
 func (d *Desktop) SystemAConsentAllowed() bool {
@@ -809,6 +813,7 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.target, d.token = target, reply.Token
 		writeJSON(w, 201, map[string]string{"token": d.token})
 	case "leave":
+		d.stopParticipantHelper("leave")
 		if d.token != "" {
 			_, _, _ = d.remote(r.Context(), d.target, "leave", map[string]string{"token": d.token})
 		}
@@ -856,6 +861,7 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer upstream.Close()
+	defer d.stopParticipantHelper("ws-closed")
 	upstream.SetReadLimit(1024 * 1024)
 	upstream.SetPingHandler(func(data string) error {
 		upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -987,12 +993,14 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 		if kind != websocket.TextMessage || json.Unmarshal(data, &status) != nil {
 			return
 		}
+		d.onRoomSnapshotForHelper(target, token, data)
 		terminal := status.Status == "expired" || status.Status == "ended" || status.Status == "rejected" || status.Status == "kicked"
 		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if c.WriteMessage(kind, data) != nil {
 			return
 		}
 		if terminal {
+			d.stopParticipantHelper("terminal-" + status.Status)
 			d.mu.Lock()
 			if d.token == token {
 				d.token, d.target = "", ""

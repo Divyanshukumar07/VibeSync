@@ -24,7 +24,10 @@ type DesktopHelperStatus struct {
 	ParticipantCanDisable bool                     `json:"participantCanDisable"` // false after acceptance (FR-164, BR-029)
 	WorkerBinaryPresent   bool                     `json:"workerBinaryPresent"`
 	WorkerBinaryNote      string                   `json:"workerBinaryNote,omitempty"`
-	WorkersRunning        bool                     `json:"workersRunning"` // honest: false when no relay worker is spawned
+	WorkersRunning        bool                     `json:"workersRunning"`
+	WorkerPID             int                      `json:"workerPid,omitempty"`
+	WorkerInJobObject     bool                     `json:"workerInJobObject,omitempty"`
+	WorkerError           string                   `json:"workerError,omitempty"`
 	Decision              helper.SystemADecision   `json:"decision"`
 	Enforcement           helper.EnforcementReport `json:"enforcement"`
 	ExitNote              string                   `json:"exitNote"`
@@ -112,11 +115,12 @@ func (desktopMeterAdapter) Sample() (helper.ResourceSample, error) {
 }
 
 type desktopHelperRuntime struct {
-	mu        sync.Mutex
-	exiting   bool
-	coord     *helper.Coordinator
-	lifecycle *desktopLifecycleAdapter
-	limiter   interface {
+	mu          sync.Mutex
+	exiting     bool
+	coord       *helper.Coordinator
+	lifecycle   *desktopLifecycleAdapter
+	participant *participantHelper
+	limiter     interface {
 		helper.ResourceLimiterAdapter
 		Report() helper.EnforcementReport
 	}
@@ -137,9 +141,28 @@ func newDesktopHelperRuntime(d *Desktop, rooms *room.Store) *desktopHelperRuntim
 	}
 	_ = rooms
 	return &desktopHelperRuntime{
-		coord:     coord,
-		lifecycle: lifecycle,
-		limiter:   limiter,
+		coord:       coord,
+		lifecycle:   lifecycle,
+		participant: newParticipantHelper(),
+		limiter:     limiter,
+	}
+}
+
+func (d *Desktop) onRoomSnapshotForHelper(target, token string, raw []byte) {
+	if d.helperRT == nil || d.helperRT.participant == nil {
+		return
+	}
+	consentOK := d.SystemAConsentAllowed()
+	d.helperRT.mu.Lock()
+	exiting := d.helperRT.exiting
+	p := d.helperRT.participant
+	d.helperRT.mu.Unlock()
+	p.sync(consentOK, exiting, target, token, raw)
+}
+
+func (d *Desktop) stopParticipantHelper(reason string) {
+	if d.helperRT != nil && d.helperRT.participant != nil {
+		d.helperRT.participant.stop(reason)
 	}
 }
 
@@ -163,6 +186,9 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 	var dec helper.SystemADecision
 	var enf helper.EnforcementReport
 	running := false
+	workerPID := 0
+	workerInJob := false
+	workerErr := ""
 	if d.helperRT != nil {
 		d.helperRT.mu.Lock()
 		exiting := d.helperRT.exiting
@@ -186,7 +212,17 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 		dec = d.helperRT.coord.EvaluateSystemA()
 		enf = d.helperRT.limiter.Report()
 		running = d.helperRT.lifecycle.Running()
+		part := d.helperRT.participant
 		d.helperRT.mu.Unlock()
+		if part != nil {
+			pr, ppid, pinJob, perr := part.status()
+			if pr {
+				running = true
+				workerPID = ppid
+				workerInJob = pinJob
+			}
+			workerErr = perr
+		}
 	}
 	el := helper.EvaluateEligibility(helper.ClientDescriptor{
 		Platform:        platform,
@@ -205,6 +241,9 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 		WorkerBinaryPresent:   workerPresent,
 		WorkerBinaryNote:      workerNote,
 		WorkersRunning:        running,
+		WorkerPID:             workerPID,
+		WorkerInJobObject:     workerInJob,
+		WorkerError:           workerErr,
 		Decision:              dec,
 		Enforcement:           enf,
 		ExitNote:              "Closing, leaving the room, or uninstalling VibeSync stops System A eligibility immediately; no remote party can prevent exit.",
@@ -215,8 +254,12 @@ func (d *Desktop) stopHelperForExit(reason string) {
 	if d.helperRT != nil {
 		d.helperRT.mu.Lock()
 		d.helperRT.exiting = true
+		part := d.helperRT.participant
 		_ = d.helperRT.coord.LeaveOrClose(reason)
 		d.helperRT.mu.Unlock()
+		if part != nil {
+			part.stop(reason)
+		}
 	}
 }
 

@@ -2,8 +2,13 @@ package helper
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"math"
+	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"sort"
@@ -18,16 +23,19 @@ var (
 	ErrIncompatibleVersion = errors.New("Incompatible helper protocol version.")
 	ErrClientIneligible    = errors.New("Client is not eligible to run as a helper.")
 	ErrNoActiveWorker      = errors.New("No supervised helper worker attached.")
+	ErrWorkerCacheMiss     = errors.New("worker cache miss")
 )
 
 // SessionRegisterRequest describes an authenticated native helper joining the room data plane (FR-056).
+// RelayAuthToken is an ephemeral per-session secret used strictly server-to-peer and never returned or logged.
 type SessionRegisterRequest struct {
-	Client          ClientDescriptor `json:"client"`
-	Endpoint        string           `json:"endpoint,omitempty"`
-	Scopes          []ServiceScope   `json:"scopes,omitempty"`
-	MaxRAMBytes     int64            `json:"maxRamBytes,omitempty"`
-	MaxUploadMbps   int              `json:"maxUploadMbps,omitempty"`
-	MaxCPUPercent   int              `json:"maxCpuPercent,omitempty"`
+	Client         ClientDescriptor `json:"client"`
+	Endpoint       string           `json:"endpoint,omitempty"`
+	RelayAuthToken string           `json:"relayAuthToken,omitempty"`
+	Scopes         []ServiceScope   `json:"scopes,omitempty"`
+	MaxRAMBytes    int64            `json:"maxRamBytes,omitempty"`
+	MaxUploadMbps  int              `json:"maxUploadMbps,omitempty"`
+	MaxCPUPercent  int              `json:"maxCpuPercent,omitempty"`
 }
 
 // HelperSessionSnapshot is a path-free, secret-free telemetry view of one registered helper session (FR-183).
@@ -68,6 +76,7 @@ type helperSession struct {
 	runtime          RuntimeKind
 	protocolVersion  int
 	endpoint         string
+	relayAuth        string
 	scopes           []ServiceScope
 	consented        bool
 	eligible         bool
@@ -117,13 +126,41 @@ func validTelemetry(t WorkerTelemetry) bool {
 // isolated worker children, real OS telemetry, System A assignment/failover, and clean shutdown.
 // Zero OS-specific code lives here so macOS/Linux native clients share the same protocol (FR-056).
 type HelperSessionManager struct {
-	mu       sync.Mutex
-	sessions map[string]*helperSession
+	mu         sync.Mutex
+	sessions   map[string]*helperSession
+	peerClient *http.Client
 }
 
 // NewHelperSessionManager constructs an empty bounded HelperSessionManager.
 func NewHelperSessionManager() *HelperSessionManager {
-	return &HelperSessionManager{sessions: make(map[string]*helperSession)}
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	return &HelperSessionManager{
+		sessions: make(map[string]*helperSession),
+		peerClient: &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					host, _, err := net.SplitHostPort(address)
+					if err != nil {
+						return nil, err
+					}
+					addr, err := netip.ParseAddr(host)
+					if err != nil {
+						return nil, ErrSessionEndpoint
+					}
+					addr = addr.Unmap()
+					if addr.IsLinkLocalUnicast() || !(addr.IsLoopback() || (addr.Is4() && addr.IsPrivate())) {
+						return nil, ErrSessionEndpoint
+					}
+					return dialer.DialContext(ctx, network, address)
+				},
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return ErrSessionEndpoint
+			},
+		},
+	}
 }
 
 // Register validates protocol compatibility, platform eligibility, consent, and endpoint safety.
@@ -141,6 +178,10 @@ func (m *HelperSessionManager) Register(req SessionRegisterRequest, now time.Tim
 	}
 	if !IsSafeLANPeerEndpoint(req.Endpoint) {
 		return HelperSessionSnapshot{}, ErrSessionEndpoint
+	}
+	relayAuth := strings.TrimSpace(req.RelayAuthToken)
+	if relayAuth != "" && (len(relayAuth) < 32 || len(relayAuth) > 128 || strings.ContainsAny(relayAuth, " \t\r\n")) {
+		return HelperSessionSnapshot{}, ErrSessionInvalid
 	}
 	var scopes []ServiceScope
 	if len(req.Scopes) > 0 {
@@ -180,6 +221,7 @@ func (m *HelperSessionManager) Register(req SessionRegisterRequest, now time.Tim
 		runtime:         RuntimeKind(strings.ToLower(strings.TrimSpace(string(req.Client.Runtime)))),
 		protocolVersion: req.Client.ProtocolVersion,
 		endpoint:        strings.TrimRight(strings.TrimSpace(req.Endpoint), "/"),
+		relayAuth:       relayAuth,
 		scopes:          scopes,
 		consented:       req.Client.SystemAConsent,
 		eligible:        el.SystemAEligible || el.SystemBEligible,
@@ -272,6 +314,7 @@ func (m *HelperSessionManager) Disconnect(helperID string) bool {
 		return false
 	}
 	hs.healthy = false
+	hs.relayAuth = ""
 	hs.activeMovieID = ""
 	hs.assignedSegments = 0
 	hs.activeMbps = 0
@@ -360,12 +403,13 @@ func (m *HelperSessionManager) Sweep(now time.Time, timeout time.Duration) []str
 	return stale
 }
 
-// WorkersActive reports whether any healthy session currently supervises a live worker child.
+// WorkersActive reports whether any healthy session currently supervises a live worker child
+// or exposes an authenticated native peer relay transport.
 func (m *HelperSessionManager) WorkersActive() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, hs := range m.sessions {
-		if hs.healthy && hs.worker != nil {
+		if hs.healthy && (hs.worker != nil || (hs.endpoint != "" && hs.relayAuth != "")) {
 			return true
 		}
 	}
@@ -386,12 +430,12 @@ func (m *HelperSessionManager) Snapshot() []HelperSessionSnapshot {
 
 // CapacityStates merges live System A session usage with accepted System B commitments
 // from sb (zero double counting) for adaptive allocation (FR-167, FR-175).
-func (m *HelperSessionManager) CapacityStates(sb *SystemBManager, requireAttachedWorker bool) []HelperCapacityState {
+func (m *HelperSessionManager) CapacityStates(sb *SystemBManager, requireTransport bool) []HelperCapacityState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]HelperCapacityState, 0, len(m.sessions))
 	for _, hs := range m.sessions {
-		if requireAttachedWorker && hs.worker == nil {
+		if requireTransport && hs.worker == nil && (hs.endpoint == "" || hs.relayAuth == "") {
 			continue
 		}
 		var bCPU, bMbps float64
@@ -466,9 +510,10 @@ func (m *HelperSessionManager) ResolveRoute(req SegmentAllocRequest, sb *SystemB
 	return out
 }
 
-// PickAndRelaySegment executes one real FetchAndCache + UploadRateLimiter-paced RelayRead
-// on an allocated attached ManagedWorker inside its Windows Job Object. On any error/crash,
-// it marks the worker unhealthy and returns an error so the caller fails over immediately.
+// PickAndRelaySegment executes one real Stage 6 relay via either an attached local ManagedWorker
+// OR an authenticated remote native helper participant's peer relay listener (running its own
+// isolated vibesync-helper.exe inside a Windows Job Object). On any error/crash/digest mismatch,
+// it marks the helper unhealthy and retries another healthy consented helper or returns failover=true.
 func (m *HelperSessionManager) PickAndRelaySegment(
 	ctx context.Context,
 	sb *SystemBManager,
@@ -476,7 +521,7 @@ func (m *HelperSessionManager) PickAndRelaySegment(
 	sourceURL string,
 	issueToken func(helperID string) (string, error),
 	expectedSHA string,
-) (helperID string, data []byte, sha256 string, failover bool, err error) {
+) (helperID string, data []byte, shaHex string, failover bool, err error) {
 	exclude := make(map[string]bool)
 	for k, v := range req.ExcludeHelperIDs {
 		exclude[k] = v
@@ -495,11 +540,16 @@ func (m *HelperSessionManager) PickAndRelaySegment(
 		m.mu.Lock()
 		hs := m.sessions[res.HelperID]
 		var w *ManagedWorker
+		var ep, rAuth string
+		var cli *http.Client
 		if hs != nil && hs.healthy {
 			w = hs.worker
+			ep = hs.endpoint
+			rAuth = hs.relayAuth
+			cli = m.peerClient
 		}
 		m.mu.Unlock()
-		if w == nil {
+		if w == nil && (ep == "" || rAuth == "" || cli == nil) {
 			exclude[res.HelperID] = true
 			failover = true
 			continue
@@ -508,12 +558,59 @@ func (m *HelperSessionManager) PickAndRelaySegment(
 		if terr != nil {
 			return "", nil, "", failover, terr
 		}
-		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, fetchSHA, latMs, ferr := w.FetchAndCache(callCtx, sourceURL, tok, req.MovieID, req.ActiveGeneration, req.AssetName, expectedSHA)
-		if ferr == nil {
-			var rerr error
-			data, sha256, rerr = w.RelayRead(callCtx, req.MovieID, req.ActiveGeneration, req.AssetName)
-			ferr = rerr
+		start := time.Now()
+		callCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		var ferr error
+		var latMs float64
+		if w != nil {
+			var fetchSHA string
+			_, fetchSHA, latMs, ferr = w.FetchAndCache(callCtx, sourceURL, tok, req.MovieID, req.ActiveGeneration, req.AssetName, expectedSHA)
+			if ferr == nil {
+				data, shaHex, ferr = w.RelayRead(callCtx, req.MovieID, req.ActiveGeneration, req.AssetName)
+			}
+			if shaHex == "" {
+				shaHex = fetchSHA
+			}
+		} else {
+			relayURL := ep + "/relay/" + req.MovieID + "/g" + formatUint64(req.ActiveGeneration) + "/" + req.AssetName
+			hreq, rerr := http.NewRequestWithContext(callCtx, http.MethodGet, relayURL, nil)
+			if rerr != nil {
+				ferr = rerr
+			} else {
+				hreq.Header.Set("X-VibeSync-Relay-Auth", rAuth)
+				hreq.Header.Set("X-VibeSync-Source-Token", tok)
+				resp, derr := cli.Do(hreq)
+				if derr != nil {
+					ferr = derr
+				} else {
+					func() {
+						defer resp.Body.Close()
+						if resp.StatusCode != http.StatusOK {
+							ferr = errors.New("peer relay non-200")
+							return
+						}
+						b, berr := io.ReadAll(io.LimitReader(resp.Body, MaxHelperSegmentBytes+1))
+						if berr != nil || len(b) == 0 || int64(len(b)) > MaxHelperSegmentBytes {
+							ferr = errors.New("peer relay read error")
+							return
+						}
+						sum := sha256.Sum256(b)
+						actual := hex.EncodeToString(sum[:])
+						hdrSHA := strings.TrimSpace(resp.Header.Get("X-VibeSync-SHA256"))
+						if hdrSHA == "" || VerifySHA256(hdrSHA, actual) != nil {
+							ferr = errors.New("peer relay digest mismatch")
+							return
+						}
+						if strings.TrimSpace(expectedSHA) != "" && VerifySHA256(expectedSHA, actual) != nil {
+							ferr = errors.New("peer relay expected digest mismatch")
+							return
+						}
+						data = b
+						shaHex = actual
+						latMs = float64(time.Since(start).Microseconds()) / 1000.0
+					}()
+				}
+			}
 		}
 		cancel()
 		if ferr != nil {
@@ -523,34 +620,46 @@ func (m *HelperSessionManager) PickAndRelaySegment(
 			failover = true
 			continue
 		}
-		if sha256 == "" {
-			sha256 = fetchSHA
-		}
-		if stats, serr := w.Stats(ctx); serr == nil {
+		if w != nil {
+			if stats, serr := w.Stats(ctx); serr == nil {
+				m.mu.Lock()
+				if cur := m.sessions[res.HelperID]; cur != nil {
+					cur.activeMovieID = req.MovieID
+					cur.assignedSegments++
+					cur.lastHeartbeat = time.Now()
+					stats.PID = w.PID()
+					stats.InJobObject = w.InJobObject()
+					if stats.LastLatencyMs <= 0 {
+						stats.LastLatencyMs = latMs
+					}
+					cur.telemetry = stats
+				}
+				m.mu.Unlock()
+			}
+		} else {
 			m.mu.Lock()
 			if cur := m.sessions[res.HelperID]; cur != nil {
 				cur.activeMovieID = req.MovieID
 				cur.assignedSegments++
 				cur.lastHeartbeat = time.Now()
-				stats.PID = w.PID()
-				stats.InJobObject = w.InJobObject()
-				if stats.LastLatencyMs <= 0 {
-					stats.LastLatencyMs = latMs
-				}
-				cur.telemetry = stats
+				cur.telemetry.BytesRelayed += int64(len(data))
+				cur.telemetry.SegmentsRelayed++
+				cur.telemetry.LastLatencyMs = latMs
 			}
 			m.mu.Unlock()
 		}
-		return res.HelperID, data, sha256, failover || len(exclude) > 0, nil
+		return res.HelperID, data, shaHex, failover || len(exclude) > 0, nil
 	}
 	return "", nil, "", true, ErrNoActiveWorker
 }
 
 func snapshotSession(hs *helperSession) HelperSessionSnapshot {
 	tel := hs.telemetry
+	inJob := tel.InJobObject
 	if hs.worker != nil {
 		tel.PID = hs.worker.PID()
 		tel.InJobObject = hs.worker.InJobObject()
+		inJob = tel.InJobObject
 	}
 	return HelperSessionSnapshot{
 		HelperID:         hs.id,
@@ -560,8 +669,8 @@ func snapshotSession(hs *helperSession) HelperSessionSnapshot {
 		Healthy:          hs.healthy,
 		Consented:        hs.consented,
 		Eligible:         hs.eligible,
-		WorkerAttached:   hs.worker != nil,
-		InJobObject:      hs.worker != nil && hs.worker.InJobObject(),
+		WorkerAttached:   hs.worker != nil || (hs.endpoint != "" && hs.relayAuth != ""),
+		InJobObject:      inJob,
 		PID:              tel.PID,
 		AssignedSegments: hs.assignedSegments,
 		ActiveMovieID:    hs.activeMovieID,

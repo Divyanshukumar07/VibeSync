@@ -259,6 +259,9 @@ func (w *ManagedWorker) RelayRead(ctx context.Context, movieID string, gen uint6
 		return nil, "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, "", ErrWorkerCacheMiss
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("worker relay returned %d", resp.StatusCode)
 	}

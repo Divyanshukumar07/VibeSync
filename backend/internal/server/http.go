@@ -30,6 +30,7 @@ type api struct {
 	desktopVerified func(*http.Request) bool
 	desktopRead     func(*http.Request) bool
 	consentAllowed  func() bool
+	httpPort        int
 	updater         UpdaterProvider
 	secure          *secure.Manager
 }
@@ -49,6 +50,9 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		}
 		if consent, ok := desktop[0].(interface{ SystemAConsentAllowed() bool }); ok {
 			a.consentAllowed = consent.SystemAConsentAllowed
+		}
+		if hp, ok := desktop[0].(interface{ LocalHTTPPort() int }); ok {
+			a.httpPort = hp.LocalHTTPPort()
 		}
 		if up, ok := desktop[0].(UpdaterProvider); ok {
 			a.updater = up

@@ -1,6 +1,6 @@
 # VibeSync v1.3 Release Readiness Report (SRS v2.7.2 Audit)
 
-- **Branch**: `stable` | **Commit**: `7d285d322fe8478288f3ab4a44471fbff16b85dd` (+ uncommitted Phase 3 real helper integration: `FR-050`, `FR-056`, `FR-170`, `FR-176`, `FR-177`)
+- **Branch**: `stable` | **Commit**: `6cea3e5a08d32ed2e4821c271ac0fa2dc348f74f` (+ uncommitted automatic native helper activation sprint: `FR-050`, `FR-052`, `FR-056`, `FR-167`, `FR-168`)
 - **Master SRS**: `DOCUMENTATION/VibeSync_SRS_v2.7.2.docx` (`459` requirements: `FR-001..220`, `NFR-001..064`, `BR-001..047`, `AC-001..128`)
 - **Companion tracker**: `DOCUMENTATION/VibeSync_SRS_Implementation_Tracker.md`
 - **AppVersion metadata**: `0.1.0` (`Channel = "stable"`, untouched during this read-only audit)
@@ -12,18 +12,18 @@
 | Metric | Formula | Result |
 |---|---|---:|
 | **Strict Completion** | `IMPLEMENTED_AND_TESTED / 459` | **277 / 459 (60.3%)** |
-| **Code-Complete Progress** | `(IT + INT) / 459` | **385 / 459 (83.9%)** |
-| **Any Implementation Started** | `(IT + INT + PI) / 459` | **412 / 459 (89.8%)** |
+| **Code-Complete Progress** | `(IT + INT) / 459` | **387 / 459 (84.3%)** |
+| **Any Implementation Started** | `(IT + INT + PI) / 459` | **413 / 459 (90.0%)** |
 | **Core Non-Helper Strict** *(excl. 82 Systems A/B items)* | `IT_core / 377` | **274 / 377 (72.7%)** |
 | **Core Non-Helper Code-Complete** | `(IT_core + INT_core) / 377` | **361 / 377 (95.8%)** |
-| **Helper-Specific Progress** *(82 Systems A/B items)* | `(IT_h + INT_h) / 82` | **24 / 82 (29.3%)** *(3 IT + 21 INT; +16 PI = 48.8% started)* |
+| **Helper-Specific Progress** *(82 Systems A/B items)* | `(IT_h + INT_h) / 82` | **26 / 82 (31.7%)** *(3 IT + 23 INT; +15 PI = 50.0% started)* |
 
 | Status | Count | % of 459 |
 |---|---:|---:|
 | `IMPLEMENTED_AND_TESTED` | 277 | 60.3% |
-| `IMPLEMENTED_BUT_NOT_FULLY_TESTED` | 108 | 23.5% |
-| `PARTIALLY_IMPLEMENTED` | 27 | 5.9% |
-| `NOT_IMPLEMENTED` | 46 | 10.0% |
+| `IMPLEMENTED_BUT_NOT_FULLY_TESTED` | 110 | 24.0% |
+| `PARTIALLY_IMPLEMENTED` | 26 | 5.7% |
+| `NOT_IMPLEMENTED` | 45 | 9.8% |
 | `BLOCKED` | 1 | 0.2% |
 | `NOT_APPLICABLE` | 0 | 0.0% |
 
@@ -47,6 +47,7 @@
 - **System B Task Management & Resource Independence (`FR-171`, `FR-172`, `FR-173`, `FR-174`, `FR-179`, `BR-030`, `BR-032`, `AC-081`, `AC-082`, hardened `SB-1`–`SB-5` & committed at `05eaca4`)**: Adds `helper/systemb.go`, `room/systemb.go`, WS actions `systemb-{propose,respond,withdraw,cancel,distribute,adjust}`, host-only `GET /api/helper/systemb`, and `frontend/src/SystemBPanel.tsx` (explicit consent, `ErrTaskOverlap`, unified `room.Store.remove` cleanup, `systemBAck` UI error surfacing, `Equal`/`Custom` 100% normalization, camera-only narrowing, independent caps, concurrent visibility).
 - **Real Isolated Helper Worker Vertical Slice (`FR-167`, `FR-168`, `FR-175`, `FR-181`, `FR-183`, `AC-076..079`, Phase 1 hardened `W-1`–`W-7`)**: Adds `backend/cmd/vibesync-helper/main.go` (standalone RAM-only LRU worker with `0` disk writes, `stdin` secret delivery with minimal env, Job Object attachment verified before init, SSRF blocking `169.254.0.0/16` & DNS names with literal-IP pinning, strict path/asset regexes, mandatory SHA-256 digest verification, `subtle.ConstantTimeCompare`, `UploadRateLimiter` 50 Mbps pacing, real OS `GET /stats`), `helper/{allocator,process_windows,process_other}.go` (adaptive 4-helper headroom allocator, automatic reroute & direct-host failover, combined A+B oversubscription checks, Job Object child attachment), host-only `POST /api/helper/token` + authenticated LAN-only `GET /api/helper/segment/{movieId}/{gen}/{asset}` (blocked on TLS guest listener via `isGuestHTTPSPath`, `X-VibeSync-Helper-Token`, dedicated `1200/min` `helper-data` quota), and truthful `helper-telemetry-summary` in `RoomSettings.tsx`. **Verified live** by `TestRealHelperWorkerStage6RelayAndFailover` (`REAL_HELPER_RELAY_PASS pid=19516 inJob=true bytes=139044 sha=8d8eff7c1463 memAlloc=958648 latencyMs=3.96 diskWrites=0`, 3x concurrent relay reads, SSRF blocks, `403` denials, crash failover preserving Stage 6 `200`), `verify_helper_telemetry.cjs` (`3/3`), `verify_helper_policy.cjs` (`5/5`), `verify_systemb.cjs` (`5/5`), `110/110` frontend unit tests, `go vet`, and `-race`. *(kernel upload QoS, and physical two-PC LAN testing remain pending.)*
 - **Phase 3 Real Helper Integration (`FR-050`, `FR-056`, `FR-170`, `FR-176`, `FR-177`, uncommitted on `stable`)**: Packages `vibesync-helper.exe` into the single Windows build & installer (`scripts/build.ps1`, `scripts/build-installer.ps1`, `scripts/windows/VibeSync.iss`, `desktop/helper_adapter.go` sibling discovery with zero auto-spawn); adds OS-neutral `backend/internal/helper/session.go` (`HelperSessionManager`, strict private-IPv4/loopback peer endpoint guard, protocol v1 negotiation, browser rejection, combined System A+B `CapacityStates`, TLS mixed-content guard forcing same-origin HTTPS); wires `POST /api/helper/session/{register,heartbeat,unregister}`, `GET /api/movie/{id}/route/{gen}/{asset}`, and transparent worker-backed Stage 6 segment delivery with automatic failover in `GET /api/movie/{id}/compat/{gen}/{asset}` (`room/{store,helper}.go`, `server/{http,movie}.go`); extends System B (`systemb.go`, `client.ts`, `SystemBPanel.tsx`, `RoomSettings.tsx`) with `full-movie-relay`/`partial-movie-relay` scopes, `RedistributeOnDisconnect` (never recruits unconsenting PCs), and least-privilege `FR-177` `camera-forward`/`mic-forward` unavailable notices (`movieInterrupted: false`). **Verified live** by `TestIntegratedDualHelperSessionRoutingAndFailover` (`INTEGRATED_DUAL_HELPER_PASS h1=v_sNjgErvN0Pj6L7 h2=LCSuYbtGGaaXGRMu first=LCSuYbtGGaaXGRMu bytes=34761 sha=8d8eff7c1463 jobObject=true crashFailover=true`), `TestHelperSessionAndMixedContentGuard`, `TestSystemBFR170ScopesAndFR176FR177Redistribution`, and `verify_helper_integration.cjs` (`5/5`). *(Physical two-PC Wi-Fi, clean VM installer, kernel upload QoS, and live System B media/FFmpeg/chat relay workers remain pending.)*
+- **Automatic Native Helper Activation Sprint (`FR-050`, `FR-052`, `FR-056`, `FR-167`, `FR-168`, uncommitted on `stable`)**: Adds `backend/desktop/helper_participant.go` wired directly into `Desktop.live()` / `leave` / `stopHelperForExit` (`app.go`, `helper_adapter.go`) and authenticated remote peer relay transport in `helper/session.go` (`X-VibeSync-Relay-Auth` + host-IP check + `X-VibeSync-Source-Token`, zero secrets exposed to browsers/logs/CLI/env) plus same-origin HTTPS backend proxy support in `server/movie.go` (zero mixed content). When a consenting Windows app participant joins and host turns System A ON with a Stage 6 movie active, the participant **automatically spawns** sibling `vibesync-helper.exe` inside a Windows Job Object (`HideWindow: true`, `InJobObject: true`), registers with the host, pushes immediate real OS `worker.Stats()`, caches segments strictly in RAM (`diskWrites: 0`), serves hits paced via `UploadRateLimiter`, and stops cleanly on disable/movie-stop/disconnect/leave/exit with zero orphan processes. **Verified live** by `TestAutomaticNativeHelperActivationAndPlayback` (`AUTO_NATIVE_HELPER_ACTIVATION_PASS`), `verify_auto_native_helper.cjs` (`6/6`: two real `VibeSync-test.exe` apps over private IPv4 LAN + real `vibesync-helper.exe` `pid=20272` `inJobObject=true` + real Chromium `hls.js` decoding `6 segs` via `helper-peer`, `t=0.31s, w=640`, `STRAY_HELPERS=0 STRAY_APPS=0`). *(Physical two-PC Wi-Fi, clean VM installer, kernel upload QoS, and live System B media/FFmpeg/chat forwarders remain pending.)*
 
 ## 3. Partially Completed Capabilities (Code Gaps Remaining)
 

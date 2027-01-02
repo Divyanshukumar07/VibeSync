@@ -87,6 +87,11 @@ func (a api) movieRoute(w http.ResponseWriter, r *http.Request) {
 		writeCompatErr(w, err)
 		return
 	}
+	if r.TLS != nil && a.httpPort > 0 && a.rooms.SystemAEnabled() && dec.Reason == "https-same-origin-no-mixed-content" {
+		// Tell HTTPS callers honestly that the URL stays same-origin HTTPS while
+		// movieCompat may transparently proxy verified bytes from private LAN helpers.
+		dec.Reason = "https-same-origin-host-proxied"
+	}
 	respond(w, 200, dec)
 }
 
@@ -134,16 +139,21 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 		_, _ = (&movieWriter{ResponseWriter: w, request: r}).Write(body)
 		return
 	}
-	// When host System A is ON and a consented native helper worker child is attached,
-	// route HTTP LAN Stage 6 segments through the isolated worker and fall back transparently
-	// to the authoritative host file on any error/timeout/disconnect (FR-050, FR-168, AC-079).
-	// HTTPS listeners never cross to plain HTTP peer URLs (zero mixed content).
-	if r.TLS == nil && r.Method != http.MethodHead && !strings.HasSuffix(asset, ".m3u8") {
+	// When host System A is ON and a consented native helper worker child or authenticated
+	// remote native peer relay is active, route Stage 6 segments through the helper and fall
+	// back transparently to the authoritative host file on any error/timeout/disconnect
+	// (FR-050, FR-167, FR-168, AC-079). HTTPS browser viewers stay 100% same-origin HTTPS
+	// (zero mixed content, zero helper secrets exposed to browsers) via backend proxy.
+	if r.Method != http.MethodHead && !strings.HasSuffix(asset, ".m3u8") {
 		localBase := ""
-		if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
-			if _, port, err := net.SplitHostPort(local.String()); err == nil && port != "" {
-				localBase = "http://127.0.0.1:" + port
+		if r.TLS == nil {
+			if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+				if _, port, err := net.SplitHostPort(local.String()); err == nil && port != "" {
+					localBase = "http://127.0.0.1:" + port
+				}
 			}
+		} else if a.httpPort > 0 {
+			localBase = "http://127.0.0.1:" + strconv.Itoa(a.httpPort)
 		}
 		if localBase != "" {
 			hid, body, digest, fo, handled := a.rooms.ServeCompatSegmentViaHelper(r.Context(), token, r.PathValue("id"), r.PathValue("gen"), asset, localBase)
