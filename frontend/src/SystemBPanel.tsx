@@ -78,20 +78,23 @@ export function SystemBSettingsSection({
           </label>
         })}
       </div>
-      <div className="actions" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <label className="member-control">CPU %
-          <input type="number" min={1} max={100} value={cpuPct} style={{ width: 68 }}
-            onChange={e => setCpuPct(Math.max(1, Math.min(100, Number(e.target.value) || 1)))} />
-        </label>
-        <label className="member-control">RAM MiB
-          <input type="number" min={64} max={65536} value={ramMiB} style={{ width: 78 }}
-            onChange={e => setRamMiB(Math.max(64, Math.min(65536, Number(e.target.value) || 64)))} />
-        </label>
-        <label className="member-control">Upload Mbps
-          <input type="number" min={1} max={10000} value={uploadMbps} style={{ width: 76 }}
-            onChange={e => setUploadMbps(Math.max(1, Math.min(10000, Number(e.target.value) || 1)))} />
-        </label>
-      </div>
+      <details data-testid="systemb-advanced-limits" style={{ fontSize: '0.82rem' }}>
+        <summary style={{ cursor: 'pointer' }}>Advanced resource limits ({cpuPct}% CPU / {ramMiB} MiB / {uploadMbps} Mbps)</summary>
+        <div className="actions" style={{ flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+          <label className="member-control">CPU %
+            <input type="number" min={1} max={100} value={cpuPct} style={{ width: 68 }}
+              onChange={e => setCpuPct(Math.max(1, Math.min(100, Number(e.target.value) || 1)))} />
+          </label>
+          <label className="member-control">RAM MiB
+            <input type="number" min={64} max={65536} value={ramMiB} style={{ width: 78 }}
+              onChange={e => setRamMiB(Math.max(64, Math.min(65536, Number(e.target.value) || 64)))} />
+          </label>
+          <label className="member-control">Upload Mbps
+            <input type="number" min={1} max={10000} value={uploadMbps} style={{ width: 76 }}
+              onChange={e => setUploadMbps(Math.max(1, Math.min(10000, Number(e.target.value) || 1)))} />
+          </label>
+        </div>
+      </details>
       <button type="button" data-testid="systemb-propose-btn" disabled={disabled || !effectiveTarget || scopes.length === 0}
         onClick={() => onSendPlayback({
           action: 'systemb-propose',

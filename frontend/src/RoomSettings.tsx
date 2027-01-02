@@ -135,6 +135,13 @@ export function RoomSettingsPanel({
     segmentsRelayed: number
     bytesRelayed: number
     chatRelayed: number
+    cpuPct?: number
+    workingSetBytes: number
+    measuredMbps: number
+    telemetryStaleCount: number
+    peerReportedCount: number
+    overcommittedCount: number
+    lossBuffering?: boolean
     inJobCount: number
   }>()
   useEffect(() => {
@@ -150,14 +157,22 @@ export function RoomSettingsPanel({
         systemAActive?: boolean
         systemBActive?: boolean
         inJobObject?: boolean
-        telemetry?: { segmentsRelayed?: number; bytesRelayed?: number; chatMessagesRelayed?: number }
-        systemBTelemetry?: { segmentsRelayed?: number; bytesRelayed?: number; chatMessagesRelayed?: number }
+        telemetrySource?: string
+        telemetryStale?: boolean
+        combinedBudget?: { overcommitted?: boolean }
+        telemetry?: { cpuPercentMeasured?: number; workingSetBytes?: number; measuredUploadMbps?: number; segmentsRelayed?: number; bytesRelayed?: number; chatMessagesRelayed?: number }
+        systemBTelemetry?: { cpuPercentMeasured?: number; workingSetBytes?: number; measuredUploadMbps?: number; segmentsRelayed?: number; bytesRelayed?: number; chatMessagesRelayed?: number }
       }[]
+      loss?: { bufferingAdmitted?: boolean }
       authority?: { ownerAuthority?: string }
     }> : undefined)
       .then(h => {
         if (active && h) {
           const sessions = h.sessions ?? []
+          const cpuSamples = sessions.flatMap(s => [
+            s.systemAActive ? s.telemetry?.cpuPercentMeasured : undefined,
+            s.systemBActive ? s.systemBTelemetry?.cpuPercentMeasured : undefined,
+          ]).filter((v): v is number => typeof v === 'number')
           // When only System B is active, backend mirrors systemBTelemetry into telemetry;
           // gate telemetry on systemAActive so System B metrics are never double-counted.
           setHelperSummary({
@@ -168,6 +183,13 @@ export function RoomSettingsPanel({
             segmentsRelayed: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.segmentsRelayed ?? 0) : 0) + (s.systemBTelemetry?.segmentsRelayed ?? 0), 0),
             bytesRelayed: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.bytesRelayed ?? 0) : 0) + (s.systemBTelemetry?.bytesRelayed ?? 0), 0),
             chatRelayed: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.chatMessagesRelayed ?? 0) : 0) + (s.systemBTelemetry?.chatMessagesRelayed ?? 0), 0),
+            cpuPct: cpuSamples.length > 0 ? cpuSamples.reduce((a, b) => a + b, 0) : undefined,
+            workingSetBytes: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.workingSetBytes ?? 0) : 0) + (s.systemBTelemetry?.workingSetBytes ?? 0), 0),
+            measuredMbps: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.measuredUploadMbps ?? 0) : 0) + (s.systemBTelemetry?.measuredUploadMbps ?? 0), 0),
+            telemetryStaleCount: sessions.filter(s => s.telemetryStale).length,
+            peerReportedCount: sessions.filter(s => s.telemetrySource === 'peer-reported').length,
+            overcommittedCount: sessions.filter(s => s.combinedBudget?.overcommitted).length,
+            lossBuffering: h.loss?.bufferingAdmitted,
             inJobCount: sessions.filter(s => s.inJobObject).length,
           })
         }
@@ -270,8 +292,8 @@ export function RoomSettingsPanel({
         <p className="settings-note" data-testid="helper-telemetry-summary">
           {helperSummary
             ? (helperSummary.workersActive
-                ? `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: ${helperSummary.inJobCount} (Job Object) · Relayed: ${helperSummary.segmentsRelayed} seg (${formatMiB(helperSummary.bytesRelayed)})${helperSummary.chatRelayed > 0 ? ` · Chat verified: ${helperSummary.chatRelayed}` : ''}.`
-                : `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: 0 · No active worker telemetry.`)
+                ? `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: ${helperSummary.inJobCount} (Job Object) · Relayed: ${helperSummary.segmentsRelayed} seg (${formatMiB(helperSummary.bytesRelayed)})${helperSummary.chatRelayed > 0 ? ` · Chat verified: ${helperSummary.chatRelayed}` : ''}${helperSummary.cpuPct !== undefined ? ` · Observed CPU: ${helperSummary.cpuPct.toFixed(1)}%` : ''}${helperSummary.workingSetBytes > 0 ? ` · WS: ${formatMiB(helperSummary.workingSetBytes)}` : ''}${helperSummary.measuredMbps > 0 ? ` · Rate: ${helperSummary.measuredMbps.toFixed(2)} Mbps` : ''}${helperSummary.peerReportedCount > 0 ? ` · Peer-reported: ${helperSummary.peerReportedCount}` : ''}${helperSummary.telemetryStaleCount > 0 ? ` · Stale: ${helperSummary.telemetryStaleCount}` : ''}${helperSummary.overcommittedCount > 0 ? ` · Overcommitted: ${helperSummary.overcommittedCount}` : ''}.`
+                : `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: 0 · No active worker telemetry.${helperSummary.lossBuffering ? ' Direct host fallback active (buffering possible).' : ''}`)
             : 'Loading helper status…'}
         </p>
       </section>}

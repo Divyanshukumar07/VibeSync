@@ -322,6 +322,88 @@ func (r *HelperRegistry) Remove(helperID string) {
 	delete(r.records, helperID)
 }
 
+// Reactivate allows ONLY the room host (caller enforces ownership) to return an eligible,
+// protocol-compatible stopped/degraded/lost helper record back to healthy (FR-033).
+// Never overrides protocol incompatibility, blocked client eligibility, or participant consent.
+func (r *HelperRegistry) Reactivate(helperID string, now time.Time) (HelperRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec := r.records[helperID]
+	if rec == nil {
+		return HelperRecord{}, ErrHelperNotFound
+	}
+	if rec.ProtocolVersion != ProtocolVersion || rec.Health == HealthIncompatible {
+		return *rec, ErrIncompatibleVersion
+	}
+	el := EvaluateEligibility(ClientDescriptor{
+		ID:              rec.ID,
+		Platform:        rec.Platform,
+		Runtime:         rec.Runtime,
+		ProtocolVersion: rec.ProtocolVersion,
+	})
+	if el.BlockedPolicy || el.FuturePlatform {
+		return *rec, ErrClientIneligible
+	}
+	rec.Health = HealthHealthy
+	rec.GraceUntilUnix = 0
+	rec.LastHeartbeatUnix = now.Unix()
+	rec.LastEvent = "host-reactivated"
+	rec.Notice = "Reactivated by host; eligible for authorized work only."
+	return *rec, nil
+}
+
+// HelperLossSummary reports accurate helper-loss impact and honestly admits buffering
+// rather than promising uninterrupted movie playback when helper capacity is gone (FR-051).
+type HelperLossSummary struct {
+	LostHelpers         int      `json:"lostHelpers"`
+	AffectedServices    []string `json:"affectedServices,omitempty"`
+	MovieFallbackSource string   `json:"movieFallbackSource"`
+	BufferingAdmitted   bool     `json:"bufferingAdmitted"`
+	CameraMicNotice     string   `json:"cameraMicNotice,omitempty"`
+	MovieInterrupted    bool     `json:"movieInterrupted"`
+}
+
+// BuildHelperLossSummary computes a truthful continuity report from registry health,
+// live helper availability, and unavailable System B service scopes (FR-051).
+func BuildHelperLossSummary(records []HelperRecord, healthyWorkers int, unavailableScopes []ServiceScope) *HelperLossSummary {
+	lost := 0
+	for _, rec := range records {
+		if rec.Health == HealthLost || rec.Health == HealthDisconnected {
+			lost++
+		}
+	}
+	if lost == 0 && len(unavailableScopes) == 0 {
+		return nil
+	}
+	services := make([]string, 0, len(unavailableScopes))
+	hasCamMic := false
+	for _, sc := range unavailableScopes {
+		services = append(services, string(sc))
+		if sc == ScopeCameraForward || sc == ScopeMicForward {
+			hasCamMic = true
+		}
+	}
+	sort.Strings(services)
+	fallback := "direct-host"
+	buffering := true
+	if healthyWorkers > 0 {
+		fallback = "alternate-helper"
+		buffering = false
+	}
+	notice := ""
+	if hasCamMic {
+		notice = "Camera/microphone forwarding is unavailable due to helper loss; movie playback is not stopped."
+	}
+	return &HelperLossSummary{
+		LostHelpers:         lost,
+		AffectedServices:    services,
+		MovieFallbackSource: fallback,
+		BufferingAdmitted:   buffering,
+		CameraMicNotice:     notice,
+		MovieInterrupted:    false,
+	}
+}
+
 // Snapshot returns a deterministic, path-free, secret-free slice of helper states.
 func (r *HelperRegistry) Snapshot() []HelperRecord {
 	r.mu.Lock()

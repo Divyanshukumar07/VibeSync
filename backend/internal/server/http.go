@@ -205,6 +205,8 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 			status := 403
 			if errors.Is(err, helper.ErrIncompatibleVersion) || errors.Is(err, helper.ErrSessionEndpoint) || errors.Is(err, helper.ErrSessionInvalid) || errors.Is(err, helper.ErrInvalidScope) {
 				status = 400
+			} else if errors.Is(err, helper.ErrCombinedBudgetExceeded) {
+				status = 409
 			}
 			fail(w, status, err)
 			return
@@ -277,6 +279,30 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 			return
 		}
 		respond(w, 200, rep)
+	})
+	mux.HandleFunc("POST /api/helper/reactivate", func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		var body struct {
+			HelperID string `json:"helperId"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		rec, err := a.rooms.ReactivateHelper(owner(r), body.HelperID)
+		if err != nil {
+			status := 403
+			if errors.Is(err, helper.ErrHelperNotFound) {
+				status = 404
+			} else if errors.Is(err, helper.ErrIncompatibleVersion) || errors.Is(err, helper.ErrClientIneligible) {
+				status = 400
+			}
+			fail(w, status, err)
+			return
+		}
+		respond(w, 200, rec)
 	})
 	mux.HandleFunc("POST /api/cache/limit", func(w http.ResponseWriter, r *http.Request) {
 		if !a.rooms.IsOwner(owner(r)) {

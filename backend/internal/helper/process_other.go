@@ -8,21 +8,27 @@ import (
 )
 
 type WorkerTelemetry struct {
-	PID                 int     `json:"pid"`
-	InJobObject         bool    `json:"inJobObject"`
-	MemAllocBytes       uint64  `json:"memAllocBytes"`
-	MemSysBytes         uint64  `json:"memSysBytes"`
-	SegmentsCached      int     `json:"segmentsCached"`
-	CachedBytes         int64   `json:"cachedBytes"`
-	BytesFetched        int64   `json:"bytesFetched"`
-	BytesRelayed        int64   `json:"bytesRelayed"`
-	SegmentsRelayed     int64   `json:"segmentsRelayed"`
-	ChatMessagesRelayed int64   `json:"chatMessagesRelayed,omitempty"`
-	ChatBytesRelayed    int64   `json:"chatBytesRelayed,omitempty"`
-	LastLatencyMs       float64 `json:"lastLatencyMs"`
-	UploadCapMbps       int     `json:"uploadCapMbps"`
-	DiskWrites          int     `json:"diskWrites"`
-	UptimeSec           float64 `json:"uptimeSec"`
+	PID                  int      `json:"pid"`
+	InJobObject          bool     `json:"inJobObject"`
+	CPUPercentMeasured   *float64 `json:"cpuPercentMeasured,omitempty"`
+	WorkingSetBytes      uint64   `json:"workingSetBytes,omitempty"`
+	MemAllocBytes        uint64   `json:"memAllocBytes"`
+	MemSysBytes          uint64   `json:"memSysBytes"`
+	SegmentsCached       int      `json:"segmentsCached"`
+	CachedBytes          int64    `json:"cachedBytes"`
+	BytesFetched         int64    `json:"bytesFetched"`
+	BytesRelayed         int64    `json:"bytesRelayed"`
+	SegmentsRelayed      int64    `json:"segmentsRelayed"`
+	ChatMessagesRelayed  int64    `json:"chatMessagesRelayed,omitempty"`
+	ChatBytesRelayed     int64    `json:"chatBytesRelayed,omitempty"`
+	MeasuredUploadMbps   float64  `json:"measuredUploadMbps"`
+	LastSegmentLatencyMs float64  `json:"lastSegmentLatencyMs,omitempty"`
+	LastChatLatencyMs    float64  `json:"lastChatLatencyMs,omitempty"`
+	LastLatencyMs        float64  `json:"lastLatencyMs"`
+	UploadCapMbps        int      `json:"uploadCapMbps"`
+	DiskWrites           int      `json:"diskWrites"`
+	UptimeSec            float64  `json:"uptimeSec"`
+	MeasuredAtUnixMs     int64    `json:"measuredAtUnixMs,omitempty"`
 }
 
 var errWorkerUnsupported = errors.New("managed helper worker process is only supported on Windows in this build")

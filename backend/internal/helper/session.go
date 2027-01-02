@@ -28,8 +28,9 @@ var (
 	ErrSessionInvalid      = errors.New("Invalid helper session registration.")
 	ErrSessionEndpoint     = errors.New("Helper endpoint must be a literal loopback or private IPv4 HTTP(S) URL.")
 	ErrIncompatibleVersion = errors.New("Incompatible helper protocol version.")
-	ErrClientIneligible    = errors.New("Client is not eligible to run as a helper.")
-	ErrNoActiveWorker      = errors.New("No supervised helper worker attached.")
+	ErrClientIneligible       = errors.New("Client is not eligible to run as a helper.")
+	ErrCombinedBudgetExceeded = errors.New("Combined System A and System B resource commitments exceed safe device capacity.")
+	ErrNoActiveWorker         = errors.New("No supervised helper worker attached.")
 	ErrWorkerCacheMiss     = errors.New("worker cache miss")
 )
 
@@ -59,13 +60,22 @@ type SessionRegisterRequest struct {
 	MaxCPUPercent  int              `json:"maxCpuPercent,omitempty"`
 }
 
-// HelperSessionSnapshot is a path-free, secret-free telemetry view of one registered helper session (FR-183).
+// CombinedBudget reports device-level combined System A + System B reservations (FR-054).
+type CombinedBudget struct {
+	CombinedCPUPercent int   `json:"combinedCpuPercent"`
+	CombinedRAMBytes   int64 `json:"combinedRamBytes"`
+	CombinedUploadMbps int   `json:"combinedUploadMbps"`
+	Overcommitted      bool  `json:"overcommitted,omitempty"`
+}
+
+// HelperSessionSnapshot is a path-free, secret-free telemetry view of one registered helper session (FR-054, FR-055, FR-183).
 type HelperSessionSnapshot struct {
 	HelperID         string          `json:"helperId"`
 	Platform         Platform        `json:"platform"`
 	Runtime          RuntimeKind     `json:"runtime"`
 	ProtocolVersion  int             `json:"protocolVersion"`
 	Healthy          bool            `json:"healthy"`
+	Overloaded       bool            `json:"overloaded,omitempty"`
 	Consented        bool            `json:"consented"`
 	Eligible         bool            `json:"eligible"`
 	WorkerAttached   bool            `json:"workerAttached"`
@@ -76,11 +86,15 @@ type HelperSessionSnapshot struct {
 	SystemBPID       int             `json:"systemBPid,omitempty"`
 	SystemACaps      ResourceCaps    `json:"systemACaps,omitempty"`
 	SystemBCaps      ResourceCaps    `json:"systemBCaps,omitempty"`
+	CombinedBudget   CombinedBudget  `json:"combinedBudget"`
 	AssignedSegments int             `json:"assignedSegments"`
 	ActiveMovieID    string          `json:"activeMovieId,omitempty"`
 	LastHeartbeat    int64           `json:"lastHeartbeatUnix"`
-	Telemetry        WorkerTelemetry `json:"telemetry"`
-	SystemBTelemetry WorkerTelemetry `json:"systemBTelemetry,omitempty"`
+	TelemetrySource        string          `json:"telemetrySource,omitempty"`
+	SystemBTelemetrySource string          `json:"systemBTelemetrySource,omitempty"`
+	TelemetryStale         bool            `json:"telemetryStale,omitempty"`
+	Telemetry              WorkerTelemetry `json:"telemetry"`
+	SystemBTelemetry       WorkerTelemetry `json:"systemBTelemetry,omitempty"`
 }
 
 // SegmentRouteDecision is the server-authoritative route decision returned to players (FR-050, FR-168).
@@ -165,10 +179,40 @@ func IsSafeLANPeerEndpoint(raw string) bool {
 	return addr.IsLoopback() || (addr.Is4() && addr.IsPrivate())
 }
 
+func (ls *laneState) isStale(now time.Time) bool {
+	return ls.lastHeartbeat.IsZero() || now.Sub(ls.lastHeartbeat) > DefaultHeartbeatTimeout
+}
+
+func (ls *laneState) isOverloaded(now time.Time) bool {
+	if ls.isStale(now) {
+		return false
+	}
+	return ls.caps.MaxUploadMbps > 0 && ls.telemetry.MeasuredUploadMbps >= 0.90*float64(ls.caps.MaxUploadMbps)
+}
+
+func (ls *laneState) telemetrySource() string {
+	if !ls.usable() {
+		return ""
+	}
+	if ls.worker != nil {
+		return "local-worker"
+	}
+	return "peer-reported"
+}
+
 func validTelemetry(t WorkerTelemetry) bool {
+	if t.CPUPercentMeasured != nil {
+		v := *t.CPUPercentMeasured
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+			return false
+		}
+	}
 	return t.CachedBytes >= 0 && t.BytesFetched >= 0 && t.BytesRelayed >= 0 &&
 		t.SegmentsRelayed >= 0 && t.ChatMessagesRelayed >= 0 && t.ChatBytesRelayed >= 0 &&
 		t.DiskWrites >= 0 && t.SegmentsCached >= 0 &&
+		validNonNegFinite(t.MeasuredUploadMbps) &&
+		validNonNegFinite(t.LastSegmentLatencyMs) &&
+		validNonNegFinite(t.LastChatLatencyMs) &&
 		validNonNegFinite(t.LastLatencyMs) && validNonNegFinite(t.UptimeSec)
 }
 
@@ -286,6 +330,21 @@ func (m *HelperSessionManager) Register(req SessionRegisterRequest, now time.Tim
 			eligible:        el.SystemAEligible || el.SystemBEligible,
 		}
 		m.sessions[id] = hs
+	}
+	// Admission-time combined-budget enforcement (FR-054, FR-175): refuse conflicting new
+	// lane allocations that exceed device-level combined ceilings WITHOUT stopping the
+	// already-authorized independent lane.
+	other := &hs.sysB
+	if lane == LaneSystemB {
+		other = &hs.sysA
+	}
+	if other.usable() {
+		combCPU := caps.MaxCPUPercent + other.caps.MaxCPUPercent
+		combRAM := caps.MaxRAMBytes + other.caps.MaxRAMBytes
+		combMbps := caps.MaxUploadMbps + other.caps.MaxUploadMbps
+		if combCPU > 100 || combRAM > MaxSystemBRAMBytes || combMbps > MaxSystemBUploadMbps {
+			return HelperSessionSnapshot{}, ErrCombinedBudgetExceeded
+		}
 	}
 	hs.consented = req.Client.SystemAConsent || hs.consented
 	hs.eligible = el.SystemAEligible || el.SystemBEligible || hs.eligible
@@ -630,6 +689,7 @@ func (m *HelperSessionManager) Snapshot() []HelperSessionSnapshot {
 func (m *HelperSessionManager) CapacityStates(sb *SystemBManager, requireTransport bool) []HelperCapacityState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
 	out := make([]HelperCapacityState, 0, len(m.sessions))
 	for _, hs := range m.sessions {
 		if requireTransport && !hs.sysA.usable() {
@@ -640,21 +700,30 @@ func (m *HelperSessionManager) CapacityStates(sb *SystemBManager, requireTranspo
 		if sb != nil {
 			bCPU, bRAM, bMbps = sb.AcceptedHelperCommitments(hs.id)
 		}
-		safeCPU := float64(SystemAMaxCPUPercent)
+		safeCPU := 100.0
 		safeRAM := SystemAMaxRAMBytes
 		safeMbps := float64(SystemAMaxUploadMbps)
 		if hs.sysB.active && hs.sysB.caps.MaxCPUPercent > 0 {
-			safeCPU = math.Max(safeCPU, float64(hs.sysB.caps.MaxCPUPercent))
 			safeRAM = max(safeRAM, hs.sysB.caps.MaxRAMBytes)
 			safeMbps = math.Max(safeMbps, float64(hs.sysB.caps.MaxUploadMbps))
 		}
+		var aCPU float64
+		if hs.sysA.usable() && !hs.sysA.isStale(now) {
+			if hs.sysA.telemetry.CPUPercentMeasured != nil {
+				aCPU = *hs.sysA.telemetry.CPUPercentMeasured
+			} else {
+				aCPU = float64(hs.sysA.caps.MaxCPUPercent)
+			}
+		}
+		healthy := hs.sysA.healthy && !hs.sysA.isStale(now)
 		out = append(out, HelperCapacityState{
 			ID:                  hs.id,
-			Healthy:             hs.sysA.healthy,
+			Healthy:             healthy,
 			Consented:           hs.consented,
 			Eligible:            hs.eligible,
 			SystemAActiveMbps:   hs.activeMbps,
 			SystemBReservedMbps: bMbps,
+			SystemAAllocatedCPU: aCPU,
 			SystemBReservedCPU:  bCPU,
 			SystemAAllocatedRAM: hs.sysA.telemetry.CachedBytes,
 			SystemBReservedRAM:  bRAM,
@@ -1016,8 +1085,12 @@ func (m *HelperSessionManager) pickSystemBRelayLocked(sb *SystemBManager, asset 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// FR-050: Prefer already-accepting compatible helpers with fresh upload headroom (<90% cap);
+	// stale/overloaded telemetry is deprioritized behind healthy fresh peers.
+	now := time.Now()
 	bestID := ""
 	bestScore := -1.0
+	bestTier := 3 // 0=fresh+headroom, 1=stale, 2=overloaded
 	for id, hs := range m.sessions {
 		if exclude[id] || !hs.sysB.usable() {
 			continue
@@ -1025,14 +1098,21 @@ func (m *HelperSessionManager) pickSystemBRelayLocked(sb *SystemBManager, asset 
 		if !sb.HasAcceptedRelayScope(id, asset) {
 			continue
 		}
+		tier := 0
+		if hs.sysB.isOverloaded(now) {
+			tier = 2
+		} else if hs.sysB.isStale(now) {
+			tier = 1
+		}
 		share := sb.RelayShareWeight(id, asset)
 		if share <= 0 {
 			share = 1.0
 		}
 		score := share / float64(1+max(0, hs.assignedSegments))
-		if score > bestScore || (score == bestScore && (bestID == "" || id < bestID)) {
-			bestScore = score
+		if bestID == "" || tier < bestTier || (tier == bestTier && (score > bestScore || (score == bestScore && id < bestID))) {
 			bestID = id
+			bestScore = score
+			bestTier = tier
 		}
 	}
 	return bestID
@@ -1052,27 +1132,51 @@ func snapshotSession(hs *helperSession) HelperSessionSnapshot {
 		primaryTel = telB
 		inJob = telB.InJobObject
 	}
+	budget := CombinedBudget{}
+	if hs.sysA.usable() {
+		budget.CombinedCPUPercent += hs.sysA.caps.MaxCPUPercent
+		budget.CombinedRAMBytes += hs.sysA.caps.MaxRAMBytes
+		budget.CombinedUploadMbps += hs.sysA.caps.MaxUploadMbps
+	}
+	if hs.sysB.usable() {
+		budget.CombinedCPUPercent += hs.sysB.caps.MaxCPUPercent
+		budget.CombinedRAMBytes += hs.sysB.caps.MaxRAMBytes
+		budget.CombinedUploadMbps += hs.sysB.caps.MaxUploadMbps
+	}
+	now := time.Now()
+	staleA := hs.sysA.usable() && hs.sysA.isStale(now)
+	staleB := hs.sysB.usable() && hs.sysB.isStale(now)
+	budget.Overcommitted = budget.CombinedCPUPercent > 100 || budget.CombinedRAMBytes > MaxSystemBRAMBytes || budget.CombinedUploadMbps > MaxSystemBUploadMbps
+	telSrc := hs.sysA.telemetrySource()
+	if !hs.sysA.usable() && hs.sysB.usable() {
+		telSrc = hs.sysB.telemetrySource()
+	}
 	return HelperSessionSnapshot{
-		HelperID:         hs.id,
-		Platform:         hs.platform,
-		Runtime:          hs.runtime,
-		ProtocolVersion:  hs.protocolVersion,
-		Healthy:          hs.sysA.healthy || hs.sysB.healthy,
-		Consented:        hs.consented,
-		Eligible:         hs.eligible,
-		WorkerAttached:   hs.sysA.usable() || hs.sysB.usable(),
-		SystemAActive:    hs.sysA.usable(),
-		SystemBActive:    hs.sysB.usable(),
-		InJobObject:      inJob,
-		PID:              telA.PID,
-		SystemBPID:       telB.PID,
-		SystemACaps:      hs.sysA.caps,
-		SystemBCaps:      hs.sysB.caps,
-		AssignedSegments: hs.assignedSegments,
-		ActiveMovieID:    hs.activeMovieID,
-		LastHeartbeat:    hs.lastHeartbeat.Unix(),
-		Telemetry:        primaryTel,
-		SystemBTelemetry: telB,
+		HelperID:               hs.id,
+		Platform:               hs.platform,
+		Runtime:                hs.runtime,
+		ProtocolVersion:        hs.protocolVersion,
+		Healthy:                hs.sysA.healthy || hs.sysB.healthy,
+		Overloaded:             (hs.sysA.usable() && hs.sysA.isOverloaded(now)) || (hs.sysB.usable() && hs.sysB.isOverloaded(now)),
+		Consented:              hs.consented,
+		Eligible:               hs.eligible,
+		WorkerAttached:         hs.sysA.usable() || hs.sysB.usable(),
+		SystemAActive:          hs.sysA.usable(),
+		SystemBActive:          hs.sysB.usable(),
+		InJobObject:            inJob,
+		PID:                    telA.PID,
+		SystemBPID:             telB.PID,
+		SystemACaps:            hs.sysA.caps,
+		SystemBCaps:            hs.sysB.caps,
+		CombinedBudget:         budget,
+		AssignedSegments:       hs.assignedSegments,
+		ActiveMovieID:          hs.activeMovieID,
+		LastHeartbeat:          hs.lastHeartbeat.Unix(),
+		TelemetrySource:        telSrc,
+		SystemBTelemetrySource: hs.sysB.telemetrySource(),
+		TelemetryStale:         staleA || staleB,
+		Telemetry:              primaryTel,
+		SystemBTelemetry:       telB,
 	}
 }
 

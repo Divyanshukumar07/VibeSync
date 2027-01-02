@@ -33,10 +33,11 @@ type HelperStatusView struct {
 	Helpers         []helper.HelperRecord          `json:"helpers,omitempty"`
 	Sessions        []helper.HelperSessionSnapshot `json:"sessions,omitempty"`
 	Capacity        helper.SystemBCapacityReport   `json:"capacity"`
+	Loss            *helper.HelperLossSummary      `json:"loss,omitempty"`
 	EnforcementNote string                         `json:"enforcementNote"`
 }
 
-// HelperStatus returns the host-only helper authority, lifecycle, live worker telemetry, and capacity summary.
+// HelperStatus returns the host-only helper authority, lifecycle, live worker telemetry, loss continuity, and capacity summary.
 func (s *Store) HelperStatus(ownerToken string) (HelperStatusView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -50,6 +51,23 @@ func (s *Store) HelperStatus(ownerToken string) (HelperStatusView, error) {
 	if workersActive {
 		note = "Live helper worker process(es) active inside Windows Job Object containment (upload pacing in-process)."
 	}
+	records := reg.Snapshot()
+	snaps := sessions.Snapshot()
+	healthyWorkers := 0
+	for _, sn := range snaps {
+		if sn.Healthy && sn.WorkerAttached && !sn.Overloaded {
+			healthyWorkers++
+		}
+	}
+	var unavail []helper.ServiceScope
+	if s.systemB != nil {
+		sbSnap := s.systemB.Snapshot(s.systemAEnabled, "")
+		for _, svc := range sbSnap.Services {
+			if svc.State == "unavailable" || svc.State == "degraded" {
+				unavail = append(unavail, svc.Scope)
+			}
+		}
+	}
 	capRep := helper.EvaluateSystemBCapacity(helper.SystemBCapacityInput{
 		DemandMbps:           0,
 		SystemBAcceptedMbps:  0,
@@ -60,11 +78,58 @@ func (s *Store) HelperStatus(ownerToken string) (HelperStatusView, error) {
 		SystemAEnabled:  s.systemAEnabled,
 		WorkersActive:   workersActive,
 		Authority:       helper.HostAuthoritySummary(),
-		Helpers:         reg.Snapshot(),
-		Sessions:        sessions.Snapshot(),
+		Helpers:         records,
+		Sessions:        snaps,
 		Capacity:        capRep,
+		Loss:            helper.BuildHelperLossSummary(records, healthyWorkers, unavail),
 		EnforcementNote: note,
 	}, nil
+}
+
+// ReactivateHelper allows ONLY the authenticated room host to reactivate a currently
+// admitted, connected, non-expired, consented, protocol-compatible helper record (FR-033).
+// Never reactivates kicked, disconnected, expired, or unconsented participants, and never
+// bypasses System B acceptance or turns System A ON.
+func (s *Store) ReactivateHelper(ownerToken, helperID string) (helper.HelperRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isOwner(ownerToken) {
+		return helper.HelperRecord{}, ErrDenied
+	}
+	id := strings.TrimSpace(helperID)
+	var member *participant
+	for _, p := range s.people {
+		if p.ID == id {
+			member = p
+			break
+		}
+	}
+	if member == nil || member.Host {
+		return helper.HelperRecord{}, helper.ErrHelperNotFound
+	}
+	now := time.Now()
+	if member.status != "admitted" || member.connections <= 0 || (!member.expiresAt.IsZero() && now.After(member.expiresAt)) {
+		return helper.HelperRecord{}, ErrDenied
+	}
+	// Require verified prior consent in active helper sessions before reactivating.
+	consented := false
+	if s.helperSessions != nil {
+		for _, sn := range s.helperSessions.Snapshot() {
+			if sn.HelperID == id && sn.Consented {
+				consented = true
+				break
+			}
+		}
+	}
+	if !consented {
+		return helper.HelperRecord{}, ErrDenied
+	}
+	rec, err := s.ensureHelperRegistryLocked().Reactivate(id, now)
+	if err != nil {
+		return rec, err
+	}
+	s.notify()
+	return rec, nil
 }
 
 // EvaluateCapacityForHost evaluates System B shortfall vs remaining System A headroom

@@ -53,10 +53,16 @@ type workerState struct {
 	segmentsRelayed     int64
 	chatSeen            map[string]string
 	chatOrder           []string
-	chatMessagesRelayed int64
-	chatBytesRelayed    int64
-	lastLatencyMs       float64
-	startedAt           time.Time
+	chatMessagesRelayed  int64
+	chatBytesRelayed     int64
+	lastSegmentLatencyMs float64
+	lastChatLatencyMs    float64
+	lastLatencyMs        float64
+	lastRateAt           time.Time
+	lastRateBytes        int64
+	measuredUploadMbps   float64
+	sampler              *osMetricsSampler
+	startedAt            time.Time
 	limiter             *helper.UploadRateLimiter
 	client              *http.Client
 	shutdownFn          func()
@@ -158,6 +164,8 @@ func main() {
 		maxRAMBytes: int64(*maxRAMMiB) * 1024 * 1024,
 		items:       make(map[string]cachedSeg),
 		chatSeen:    make(map[string]string),
+		lastRateAt:  time.Now(),
+		sampler:     newOSMetricsSampler(),
 		startedAt:   time.Now(),
 		limiter:     helper.NewUploadRateLimiter(*maxUploadMbps),
 		client: &http.Client{
@@ -291,6 +299,7 @@ func main() {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-VibeSync-SHA256", seg.sha256)
 		// Pace outbound relay bytes through UploadRateLimiter (50 Mbps ceiling).
+		relayStart := time.Now()
 		rdr := bytes.NewReader(seg.data)
 		buf := make([]byte, 32*1024)
 		var sent int64
@@ -312,9 +321,12 @@ func main() {
 				return
 			}
 		}
+		segLat := float64(time.Since(relayStart).Microseconds()) / 1000.0
 		ws.mu.Lock()
 		ws.bytesRelayed += sent
 		ws.segmentsRelayed++
+		ws.lastSegmentLatencyMs = segLat
+		ws.lastLatencyMs = segLat
 		ws.mu.Unlock()
 	})
 
@@ -371,6 +383,7 @@ func main() {
 			ws.chatBytesRelayed += int64(len(canonical))
 		}
 		lat := float64(time.Since(start).Microseconds()) / 1000.0
+		ws.lastChatLatencyMs = lat
 		ws.lastLatencyMs = lat
 		ws.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -388,24 +401,43 @@ func main() {
 			http.Error(w, "unauthorized", http.StatusForbidden)
 			return
 		}
+		now := time.Now()
+		cpuPct, wsBytes := ws.sampler.sample(now)
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		ws.mu.Lock()
+		totalOut := ws.bytesRelayed + ws.chatBytesRelayed
+		elapsed := now.Sub(ws.lastRateAt).Seconds()
+		if elapsed >= 0.05 {
+			delta := totalOut - ws.lastRateBytes
+			if delta < 0 {
+				delta = 0
+			}
+			ws.measuredUploadMbps = (float64(delta) * 8.0) / (elapsed * 1_000_000.0)
+			ws.lastRateAt = now
+			ws.lastRateBytes = totalOut
+		}
 		rep := helper.WorkerTelemetry{
-			PID:                 os.Getpid(),
-			MemAllocBytes:       ms.Alloc,
-			MemSysBytes:         ms.Sys,
-			SegmentsCached:      len(ws.items),
-			CachedBytes:         ws.cachedBytes,
-			BytesFetched:        ws.bytesFetched,
-			BytesRelayed:        ws.bytesRelayed,
-			SegmentsRelayed:     ws.segmentsRelayed,
-			ChatMessagesRelayed: ws.chatMessagesRelayed,
-			ChatBytesRelayed:    ws.chatBytesRelayed,
-			LastLatencyMs:       ws.lastLatencyMs,
-			UploadCapMbps:       *maxUploadMbps,
-			DiskWrites:          0,
-			UptimeSec:           time.Since(ws.startedAt).Seconds(),
+			PID:                  os.Getpid(),
+			CPUPercentMeasured:   cpuPct,
+			WorkingSetBytes:      wsBytes,
+			MemAllocBytes:        ms.Alloc,
+			MemSysBytes:          ms.Sys,
+			SegmentsCached:       len(ws.items),
+			CachedBytes:          ws.cachedBytes,
+			BytesFetched:         ws.bytesFetched,
+			BytesRelayed:         ws.bytesRelayed,
+			SegmentsRelayed:      ws.segmentsRelayed,
+			ChatMessagesRelayed:  ws.chatMessagesRelayed,
+			ChatBytesRelayed:     ws.chatBytesRelayed,
+			MeasuredUploadMbps:   ws.measuredUploadMbps,
+			LastSegmentLatencyMs: ws.lastSegmentLatencyMs,
+			LastChatLatencyMs:    ws.lastChatLatencyMs,
+			LastLatencyMs:        ws.lastLatencyMs,
+			UploadCapMbps:        *maxUploadMbps,
+			DiskWrites:           0,
+			UptimeSec:            now.Sub(ws.startedAt).Seconds(),
+			MeasuredAtUnixMs:     now.UnixMilli(),
 		}
 		ws.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
