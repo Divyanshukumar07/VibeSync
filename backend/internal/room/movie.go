@@ -140,6 +140,7 @@ func (s *Store) SelectMovie(owner, path string) error {
 		s.movie.file.Close()
 	}
 	s.movie = &movieFile{Movie: m, duration: duration, file: f, path: absPath, compat: compatSession, subs: subCache}
+	s.ensureHelperRegistryLocked().HandleMovieTransition("change-movie", s.movie.ID)
 	s.playback = Playback{MovieID: s.movie.ID, UpdatedAt: time.Now().UnixMilli(), Revision: s.playback.Revision + 1}
 	s.notify()
 	return nil

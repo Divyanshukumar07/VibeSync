@@ -44,6 +44,8 @@ type Desktop struct {
 	localPort         int
 	updater           *updater.Service
 	consent           *ConsentStore
+	helperRT          *desktopHelperRuntime
+	rooms             *room.Store
 	requestQuit       func()
 	slots             chan struct{}
 }
@@ -369,10 +371,14 @@ func (d *Desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.movie(w, r)
 		return
 	}
-	if (r.URL.Path == "/api/desktop/update/status" || r.URL.Path == "/api/desktop/update/pair/pending" || r.URL.Path == "/api/desktop/consent/status") && r.Method == "GET" {
+	if (r.URL.Path == "/api/desktop/update/status" || r.URL.Path == "/api/desktop/update/pair/pending" || r.URL.Path == "/api/desktop/consent/status" || r.URL.Path == "/api/desktop/helper/status") && r.Method == "GET" {
 		c, e := r.Cookie("vs_desktop")
 		if !loopback(r) || !sameOriginRead(r) || e != nil || !room.EqualSecret(c.Value, d.secret) {
 			problem(w, 403, "Desktop session unavailable.")
+			return
+		}
+		if r.URL.Path == "/api/desktop/helper/status" {
+			d.writeDesktopHelperStatus(w)
 			return
 		}
 		if r.URL.Path == "/api/desktop/consent/status" {

@@ -221,6 +221,9 @@ export function RoomSettingsPanel({
             checked={!!view.systemAEnabled} disabled={disabled}
             onChange={e => onSendPlayback({ action: 'system-a', enabled: e.target.checked })} />
         </label>
+        <p className="settings-note" data-testid="helper-authority-note">
+          Host authority: Go room owner. No active System A/B relay workers run in this build; Windows System A eligibility cannot be switched off individually while participating (leave or close to stop).
+        </p>
       </section>}
 
       <section className="settings-section" aria-label="Media Permissions">

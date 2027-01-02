@@ -110,6 +110,7 @@ type Store struct {
 	systemAEnabled  bool
 	helperEpoch     uint64
 	helperSigner    *helper.TokenSigner
+	helperRegistry  *helper.HelperRegistry
 	subs            []*Subscription
 	playback        Playback
 	controlEveryone bool
@@ -194,6 +195,7 @@ func (s *Store) Create(name string, approval bool) (string, error) {
 	s.code, s.approval, s.mediaMode, s.systemAEnabled, s.people = newCode(), approval, MediaSubtitlesOnly, false, []*participant{p}
 	s.helperEpoch++
 	s.helperSigner = signer
+	s.helperRegistry = helper.NewHelperRegistry()
 	s.Record(logs.RoomCreated)
 	s.notify()
 	return p.token, nil
@@ -293,6 +295,7 @@ func (s *Store) Admin(token string, c Command) error {
 		old := s.movie
 		s.movie = nil
 		s.playback = Playback{Revision: s.playback.Revision + 1}
+		s.ensureHelperRegistryLocked().HandleMovieTransition("stop-movie", "")
 		s.notify()
 		// Close FFmpeg & caches outside s.mu so chat/voice/snapshots never stall.
 		s.mu.Unlock()
@@ -318,6 +321,9 @@ func (s *Store) Admin(token string, c Command) error {
 		s.systemAEnabled = false
 		s.helperSigner = nil
 		s.helperEpoch++
+		if s.helperRegistry != nil {
+			s.helperRegistry.HandleMovieTransition("room-shutdown", "")
+		}
 		s.subs = nil
 		s.playback = Playback{}
 		s.controlEveryone = false
@@ -363,6 +369,7 @@ func (s *Store) Admin(token string, c Command) error {
 			if p.ID == c.ID && !p.Host && p.status == "admitted" {
 				p.micActive = false
 				p.camActive = false
+				s.ensureHelperRegistryLocked().Remove(p.ID)
 				s.remove(p, "kicked")
 				return nil
 			}
@@ -418,6 +425,9 @@ func (s *Store) CloseForShutdown() {
 	s.systemAEnabled = false
 	s.helperSigner = nil
 	s.helperEpoch++
+	if s.helperRegistry != nil {
+		s.helperRegistry.HandleMovieTransition("room-shutdown", "")
+	}
 	s.subs = nil
 	s.playback = Playback{}
 	s.controlEveryone = false

@@ -54,12 +54,25 @@ async function main() {
     assert.match(statusText, /OFF by default/i)
     const hostCat = await hostPage.evaluate(async () => {
       const r = await fetch('/api/helper/catalog')
-      return { status: r.status, body: await r.json() }
+      const st = await fetch('/api/helper/status')
+      const cap = await fetch('/api/helper/capacity-check', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Origin: window.location.origin },
+        body: JSON.stringify({ demandMbps: 60, systemBAcceptedMbps: 20, systemARemainingMbps: 50 }),
+      })
+      return { status: r.status, body: await r.json(), stStatus: st.status, stBody: await st.json(), capStatus: cap.status, capBody: await cap.json() }
     })
     assert.equal(hostCat.status, 200)
     assert.equal(hostCat.body.systemAEnabled, false)
     assert.equal(hostCat.body.activeMovie, false)
-    pass('System A defaults OFF and host GET /api/helper/catalog returns 200 path-free JSON')
+    assert.equal(hostCat.stStatus, 200)
+    assert.equal(hostCat.stBody.authority.ownerAuthority, 'go-room-owner')
+    assert.equal(hostCat.stBody.workersActive, false)
+    assert.equal(hostCat.capStatus, 200)
+    assert.equal(hostCat.capBody.suggestSystemA, true)
+    assert.equal(hostCat.capBody.systemAAutoEnabled, false)
+    assert.equal(await toggle.isChecked(), false, 'capacity warning must never auto-enable System A')
+    assert.match(await hostPage.getByTestId('helper-authority-note').innerText(), /Go room owner/i)
+    pass('System A defaults OFF, /api/helper/{catalog,status,capacity-check} return 200 with zero auto-enable')
 
     // 2. Guest joins via same host origin: sees read-only OFF note, no switch, 403 on admin/catalog.
     guestBrowser = await chromium.launch()
@@ -80,11 +93,18 @@ async function main() {
         body: JSON.stringify({ action: 'system-a', enabled: true }),
       })
       const c = await fetch('/api/helper/catalog')
-      return { admin: a.status, catalog: c.status }
+      const s = await fetch('/api/helper/status')
+      const cap = await fetch('/api/helper/capacity-check', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Origin: window.location.origin },
+        body: JSON.stringify({ demandMbps: 60, systemBAcceptedMbps: 20, systemARemainingMbps: 50 }),
+      })
+      return { admin: a.status, catalog: c.status, status: s.status, cap: cap.status }
     })
     assert.equal(guestDeny.admin, 403)
     assert.equal(guestDeny.catalog, 403)
-    pass('Guest sees read-only OFF status and receives 403 on /api/admin and /api/helper/catalog')
+    assert.equal(guestDeny.status, 403)
+    assert.equal(guestDeny.cap, 403)
+    pass('Guest sees read-only OFF status and receives 403 on /api/admin and /api/helper/{catalog,status,capacity-check}')
 
     // 3. Host toggles System A ON -> guest read-only status updates live -> catalog reflects ON.
     await toggle.click()

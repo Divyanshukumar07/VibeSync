@@ -1,0 +1,200 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"runtime"
+	"sync"
+
+	"vibesync/internal/helper"
+	"vibesync/internal/room"
+	"vibesync/internal/server"
+)
+
+// DesktopHelperStatus reports the truthful System A eligibility, consent, idle,
+// and resource-enforcement status for this native Windows app launch (FR-164, FR-166).
+type DesktopHelperStatus struct {
+	Platform              helper.Platform          `json:"platform"`
+	Runtime               helper.RuntimeKind       `json:"runtime"`
+	ConsentAccepted       bool                     `json:"consentAccepted"`
+	ConsentSource         string                   `json:"consentSource,omitempty"`
+	Eligible              bool                     `json:"eligible"`
+	ParticipantCanDisable bool                     `json:"participantCanDisable"` // false after acceptance (FR-164, BR-029)
+	WorkersRunning        bool                     `json:"workersRunning"`        // honest: false when no relay worker is spawned
+	Decision              helper.SystemADecision   `json:"decision"`
+	Enforcement           helper.EnforcementReport `json:"enforcement"`
+	ExitNote              string                   `json:"exitNote"`
+}
+
+type desktopConsentAdapter struct{ consent *ConsentStore }
+
+func (a desktopConsentAdapter) Status() (helper.ConsentState, error) {
+	if a.consent == nil {
+		return helper.ConsentState{}, nil
+	}
+	st := a.consent.Status()
+	return helper.ConsentState{
+		Accepted: st.Accepted,
+		Version:  st.Version,
+		Source:   st.Source,
+	}, nil
+}
+
+// desktopLifecycleAdapter tracks idle/stopped state honestly without spawning fake relay workers.
+type desktopLifecycleAdapter struct {
+	mu      sync.Mutex
+	running bool
+}
+
+func (a *desktopLifecycleAdapter) StartSystemA(_ context.Context, _ helper.TaskAssignment) error {
+	// No multi-PC relay worker runtime exists yet; never fabricate running work.
+	a.mu.Lock()
+	a.running = false
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *desktopLifecycleAdapter) StopSystemA(_ string) error {
+	a.mu.Lock()
+	a.running = false
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *desktopLifecycleAdapter) Running() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.running
+}
+
+type desktopNetworkAdapter struct{ portFn func() int }
+
+func (a desktopNetworkAdapter) LocalInterfaces() ([]helper.NetInterface, error) {
+	port := 0
+	if a.portFn != nil {
+		port = a.portFn()
+	}
+	addrs := server.Addresses(port)
+	out := make([]helper.NetInterface, 0, len(addrs))
+	for _, addr := range addrs {
+		out = append(out, helper.NetInterface{Name: "lan", IPv4: addr, Private: true, Up: true})
+	}
+	return out, nil
+}
+
+type desktopMeterAdapter struct{}
+
+func (desktopMeterAdapter) Sample() (helper.ResourceSample, error) {
+	// Zero active helper worker load — never fabricate CPU/RAM/upload telemetry.
+	return helper.ResourceSample{}, nil
+}
+
+type desktopHelperRuntime struct {
+	mu        sync.Mutex
+	exiting   bool
+	coord     *helper.Coordinator
+	lifecycle *desktopLifecycleAdapter
+	limiter   interface {
+		helper.ResourceLimiterAdapter
+		Report() helper.EnforcementReport
+	}
+}
+
+func newDesktopHelperRuntime(d *Desktop, rooms *room.Store) *desktopHelperRuntime {
+	lifecycle := &desktopLifecycleAdapter{}
+	limiter := helper.NewPlatformLimiter()
+	coord, err := helper.NewCoordinator(helper.PlatformAdapters{
+		Consent:   desktopConsentAdapter{consent: d.consent},
+		Lifecycle: lifecycle,
+		Network:   desktopNetworkAdapter{portFn: func() int { return d.localPort }},
+		Meter:     desktopMeterAdapter{},
+		Limiter:   limiter,
+	}, helper.NewResourceManager())
+	if err != nil {
+		return nil
+	}
+	_ = rooms
+	return &desktopHelperRuntime{
+		coord:     coord,
+		lifecycle: lifecycle,
+		limiter:   limiter,
+	}
+}
+
+func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
+	platform := helper.Platform(runtime.GOOS)
+	consentSt := SystemAConsentStatus{}
+	if d.consent != nil {
+		consentSt = d.consent.Status()
+	}
+	activeRoom, activeMovie := false, false
+	hostOn := false
+	if rooms != nil {
+		activeRoom, activeMovie = rooms.ActiveState()
+		hostOn = rooms.SystemAEnabled()
+	}
+	d.mu.Lock()
+	joinedRemote := d.token != ""
+	d.mu.Unlock()
+	inRoom := activeRoom || joinedRemote
+
+	var dec helper.SystemADecision
+	var enf helper.EnforcementReport
+	running := false
+	if d.helperRT != nil {
+		d.helperRT.mu.Lock()
+		exiting := d.helperRT.exiting
+		d.helperRT.coord.SetRoomState(helper.RoomPolicyState{
+			ActiveRoom:         inRoom && !exiting,
+			HostSystemAEnabled: hostOn,
+			ActiveMovie:        activeMovie && !exiting,
+		})
+		d.helperRT.coord.SetLocalState(helper.LocalRuntimeState{
+			Client: helper.ClientDescriptor{
+				ID:                  "desktop-local",
+				Platform:            platform,
+				Runtime:             helper.RuntimeNative,
+				ProtocolVersion:     helper.ProtocolVersion,
+				SystemAConsent:      consentSt.Accepted,
+				ActiveRoom:          inRoom && !exiting,
+				JoinedAsParticipant: inRoom && !exiting,
+			},
+			Exiting: exiting,
+		})
+		dec = d.helperRT.coord.EvaluateSystemA()
+		enf = d.helperRT.limiter.Report()
+		running = d.helperRT.lifecycle.Running()
+		d.helperRT.mu.Unlock()
+	}
+	el := helper.EvaluateEligibility(helper.ClientDescriptor{
+		Platform:        platform,
+		Runtime:         helper.RuntimeNative,
+		ProtocolVersion: helper.ProtocolVersion,
+		SystemAConsent:  consentSt.Accepted,
+	})
+	return DesktopHelperStatus{
+		Platform:              platform,
+		Runtime:               helper.RuntimeNative,
+		ConsentAccepted:       consentSt.Accepted,
+		ConsentSource:         consentSt.Source,
+		Eligible:              el.SystemAEligible,
+		ParticipantCanDisable: false,
+		WorkersRunning:        running,
+		Decision:              dec,
+		Enforcement:           enf,
+		ExitNote:              "Closing, leaving the room, or uninstalling VibeSync stops System A eligibility immediately; no remote party can prevent exit.",
+	}
+}
+
+func (d *Desktop) stopHelperForExit(reason string) {
+	if d.helperRT != nil {
+		d.helperRT.mu.Lock()
+		d.helperRT.exiting = true
+		_ = d.helperRT.coord.LeaveOrClose(reason)
+		d.helperRT.mu.Unlock()
+	}
+}
+
+func (d *Desktop) writeDesktopHelperStatus(w http.ResponseWriter) {
+	writeJSON(w, http.StatusOK, d.helperStatus(d.rooms))
+}

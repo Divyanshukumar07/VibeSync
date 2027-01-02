@@ -13,6 +13,7 @@ import (
 
 	"time"
 
+	"vibesync/internal/helper"
 	"vibesync/internal/room"
 	"vibesync/internal/secure"
 	"vibesync/internal/updater"
@@ -84,6 +85,34 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 			return
 		}
 		respond(w, 200, cat)
+	})
+	mux.HandleFunc("GET /api/helper/status", func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		st, err := a.rooms.HelperStatus(owner(r))
+		if err != nil {
+			fail(w, 403, err)
+			return
+		}
+		respond(w, 200, st)
+	})
+	mux.HandleFunc("POST /api/helper/capacity-check", func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		var in helper.SystemBCapacityInput
+		if !decode(w, r, &in) {
+			return
+		}
+		rep, err := a.rooms.EvaluateCapacityForHost(owner(r), in)
+		if err != nil {
+			fail(w, 403, err)
+			return
+		}
+		respond(w, 200, rep)
 	})
 	mux.HandleFunc("POST /api/cache/limit", func(w http.ResponseWriter, r *http.Request) {
 		if !a.rooms.IsOwner(owner(r)) {

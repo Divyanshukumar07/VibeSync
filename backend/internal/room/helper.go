@@ -10,11 +10,67 @@ import (
 	"vibesync/internal/logs"
 )
 
+func (s *Store) ensureHelperRegistryLocked() *helper.HelperRegistry {
+	if s.helperRegistry == nil {
+		s.helperRegistry = helper.NewHelperRegistry()
+	}
+	return s.helperRegistry
+}
+
+// HelperStatusView returns truthful, path-free, secret-free host helper status (FR-165, FR-178, FR-180, FR-187, BR-031).
+type HelperStatusView struct {
+	SystemAEnabled  bool                        `json:"systemAEnabled"`
+	WorkersActive   bool                        `json:"workersActive"` // honest: no relay workers run yet
+	Authority       helper.AuthoritySummary     `json:"authority"`
+	Helpers         []helper.HelperRecord       `json:"helpers,omitempty"`
+	Capacity        helper.SystemBCapacityReport `json:"capacity"`
+	EnforcementNote string                      `json:"enforcementNote"`
+}
+
+// HelperStatus returns the host-only helper authority, lifecycle, and capacity summary.
+func (s *Store) HelperStatus(ownerToken string) (HelperStatusView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isOwner(ownerToken) {
+		return HelperStatusView{}, ErrDenied
+	}
+	reg := s.ensureHelperRegistryLocked()
+	capRep := helper.EvaluateSystemBCapacity(helper.SystemBCapacityInput{
+		DemandMbps:           0,
+		SystemBAcceptedMbps:  0,
+		SystemARemainingMbps: 0,
+		HostSystemAEnabled:   s.systemAEnabled,
+	})
+	return HelperStatusView{
+		SystemAEnabled:  s.systemAEnabled,
+		WorkersActive:   false,
+		Authority:       helper.HostAuthoritySummary(),
+		Helpers:         reg.Snapshot(),
+		Capacity:        capRep,
+		EnforcementNote: "No multi-PC relay workers run in this build; System A stays OFF until host enables it.",
+	}, nil
+}
+
+// EvaluateCapacityForHost evaluates System B shortfall vs remaining System A headroom
+// using the room's authoritative System A flag — NEVER silently enabling System A (FR-178, BR-031, AC-080).
+func (s *Store) EvaluateCapacityForHost(ownerToken string, in helper.SystemBCapacityInput) (helper.SystemBCapacityReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isOwner(ownerToken) {
+		return helper.SystemBCapacityReport{}, ErrDenied
+	}
+	in.HostSystemAEnabled = s.systemAEnabled
+	return helper.EvaluateSystemBCapacity(in), nil
+}
+
 func (s *Store) setSystemAEnabledLocked(enabled bool) {
 	if s.systemAEnabled == enabled {
 		return
 	}
 	s.systemAEnabled = enabled
+	if !enabled {
+		s.ensureHelperRegistryLocked().HandleMovieTransition("host-disable-system-a", "")
+	}
 	s.event(logs.PermissionChanged, "System A automatic helpers", "")
 	s.notify()
 }

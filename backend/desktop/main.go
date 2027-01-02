@@ -100,6 +100,7 @@ func main() {
 	desktop := newDesktop()
 	desktop.updater = updaterSvc
 	desktop.localPort = actual
+	desktop.rooms = rooms
 	enforceConsent := testMode != "true" || *requireConsent
 	consentDir := DefaultConsentDir()
 	registryCheck := readInstallerSystemAConsent
@@ -108,6 +109,7 @@ func main() {
 		registryCheck = nil
 	}
 	desktop.consent = NewConsentStore(consentDir, enforceConsent, registryCheck)
+	desktop.helperRT = newDesktopHelperRuntime(desktop, rooms)
 	secureMgr := secure.Open(secure.Options{
 		Logger:          logger,
 		ConflictProbeFn: discovery.FindHostnameConflicts,
@@ -137,6 +139,7 @@ func main() {
 				window.ExecJS("window.dispatchEvent(new Event('vibesync-closing'))")
 			}
 			closeDiscovery()
+			desktop.stopHelperForExit("app-shutdown")
 			secureMgr.Close()
 			rooms.CloseForShutdown()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

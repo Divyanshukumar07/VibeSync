@@ -158,6 +158,30 @@ func TestHelperPolicyAndCatalogAuthorization(t *testing.T) {
 		t.Fatalf("unexpected host catalog response: %d %s", code, body)
 	}
 
+	// FR-180 / FR-178 / BR-031: /api/helper/status & /api/helper/capacity-check authorization and no-auto-enable.
+	if stCode, _, _ := doReq("GET", "/api/helper/status", "", nil, nil); stCode != 403 {
+		t.Fatalf("unauth GET /api/helper/status expected 403, got %d", stCode)
+	}
+	if stCode, _, _ := doReq("POST", "/api/helper/capacity-check", `{"demandMbps":60,"systemBAcceptedMbps":20,"systemARemainingMbps":50}`, nil, nil); stCode != 403 {
+		t.Fatalf("guest POST /api/helper/capacity-check expected 403, got %d", stCode)
+	}
+	stCode, stBody, _ := doReq("GET", "/api/helper/status", "", hostCookie, map[string]string{"Sec-Fetch-Site": "same-origin"})
+	if stCode != 200 || !strings.Contains(stBody, `"ownerAuthority":"go-room-owner"`) || !strings.Contains(stBody, `"workersActive":false`) {
+		t.Fatalf("unexpected host helper status: %d %s", stCode, stBody)
+	}
+
+	// Turn System A OFF, submit shortfall capacity check -> suggests System A, NEVER auto-enables it.
+	if code, _, _ := doReq("POST", "/api/admin", `{"action":"system-a","enabled":false}`, hostCookie, nil); code != 204 {
+		t.Fatalf("disable system-a expected 204, got %d", code)
+	}
+	capCode, capBody, _ := doReq("POST", "/api/helper/capacity-check", `{"demandMbps":60,"systemBAcceptedMbps":20,"systemARemainingMbps":50}`, hostCookie, map[string]string{"Sec-Fetch-Site": "same-origin"})
+	if capCode != 200 || !strings.Contains(capBody, `"suggestSystemA":true`) || !strings.Contains(capBody, `"systemAAutoEnabled":false`) {
+		t.Fatalf("unexpected capacity-check response: %d %s", capCode, capBody)
+	}
+	if store.SystemAEnabled() {
+		t.Fatal("capacity shortfall must NEVER auto-enable System A (BR-031)")
+	}
+
 	// Ending room resets System A to false.
 	if code, _, _ := doReq("POST", "/api/admin", `{"action":"end","id":""}`, hostCookie, nil); code != 204 {
 		t.Fatalf("end room expected 204, got %d", code)
