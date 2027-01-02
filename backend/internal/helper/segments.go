@@ -73,6 +73,7 @@ type SegmentCatalog struct {
 type SourceTokenClaims struct {
 	RoomEpoch  uint64 `json:"roomEpoch"`
 	HelperID   string `json:"helperId"`
+	Lane       string `json:"lane,omitempty"` // "system-a" | "system-b" (prevents cross-lane token reuse)
 	MovieID    string `json:"movieId"`
 	Generation uint64 `json:"generation"`
 	AssetName  string `json:"assetName"`

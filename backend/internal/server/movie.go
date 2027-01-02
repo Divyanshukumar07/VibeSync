@@ -156,11 +156,14 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 			localBase = "http://127.0.0.1:" + strconv.Itoa(a.httpPort)
 		}
 		if localBase != "" {
-			hid, body, digest, fo, handled := a.rooms.ServeCompatSegmentViaHelper(r.Context(), token, r.PathValue("id"), r.PathValue("gen"), asset, localBase)
+			hid, srcMode, body, digest, fo, handled := a.rooms.ServeCompatSegmentViaHelper(r.Context(), token, r.PathValue("id"), r.PathValue("gen"), asset, localBase)
 			if handled {
+				if srcMode == "" {
+					srcMode = "helper-peer"
+				}
 				w.Header().Set("Content-Type", "video/mp4")
 				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("X-VibeSync-Source", "helper-peer")
+				w.Header().Set("X-VibeSync-Source", srcMode)
 				w.Header().Set("X-VibeSync-Helper", hid)
 				if digest != "" {
 					w.Header().Set("X-VibeSync-SHA256", digest)

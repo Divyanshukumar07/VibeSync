@@ -143,7 +143,7 @@ func TestAutomaticNativeHelperActivationAndPlayback(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.helperRT = newDesktopHelperRuntime(d, nil)
-		d.helperRT.participant.workerBinOverride = binPath
+		d.helperRT.participant.setWorkerBinOverride(binPath)
 
 		// Join room using real /api/join, then connect real Desktop.live() WebSocket proxy.
 		jCode, jBody, _, _ := doHost("POST", "/api/join", `{"code":"`+hv.Code+`","name":"`+name+`"}`, nil)
@@ -206,7 +206,7 @@ func TestAutomaticNativeHelperActivationAndPlayback(t *testing.T) {
 
 	// Baseline: System A is OFF (default) -> zero workers spawned & direct-host delivery.
 	time.Sleep(150 * time.Millisecond)
-	if st1, _, _, _ := d1.helperRT.participant.status(); st1 {
+	if st1, _, _, _, _, _ := d1.helperRT.participant.status(); st1 {
 		t.Fatal("NativePC1 worker must NOT spawn while System A is OFF")
 	}
 	baseCode, baseBytes, baseHdr, _ := doHost("GET", "/api/movie/"+movieID+"/compat/g1/"+asset, "", hostCookie)
@@ -229,8 +229,8 @@ func TestAutomaticNativeHelperActivationAndPlayback(t *testing.T) {
 		if c == 200 {
 			_ = json.Unmarshal(b, &hsView)
 			if hsView.WorkersActive && len(hsView.Sessions) >= 2 {
-				r1, _, inj1, _ := d1.helperRT.participant.status()
-				r2, _, inj2, _ := d2.helperRT.participant.status()
+				r1, _, inj1, _, _, _ := d1.helperRT.participant.status()
+				r2, _, inj2, _, _, _ := d2.helperRT.participant.status()
 				if r1 && inj1 && r2 && inj2 {
 					ready = true
 					break
@@ -252,10 +252,10 @@ func TestAutomaticNativeHelperActivationAndPlayback(t *testing.T) {
 	}
 
 	// Direct unauthenticated, query-string, and wrong-movie requests to NativePC1's peer relay MUST fail!
-	d1.helperRT.participant.mu.Lock()
-	r1URL := d1.helperRT.participant.relayURL
-	r1Auth := d1.helperRT.participant.relayAuth
-	d1.helperRT.participant.mu.Unlock()
+	d1.helperRT.participant.laneA.mu.Lock()
+	r1URL := d1.helperRT.participant.laneA.relayURL
+	r1Auth := d1.helperRT.participant.laneA.relayAuth
+	d1.helperRT.participant.laneA.mu.Unlock()
 	unauthRes, err := http.Get(r1URL + "/relay/" + movieID + "/g1/" + asset)
 	if err != nil {
 		t.Fatal(err)
@@ -327,7 +327,7 @@ func TestAutomaticNativeHelperActivationAndPlayback(t *testing.T) {
 	// Disconnect Helper 1 WS -> worker stops automatically & playback migrates to Helper 2!
 	_ = ws1.Close()
 	time.Sleep(350 * time.Millisecond)
-	if r1, _, _, _ := d1.helperRT.participant.status(); r1 {
+	if r1, _, _, _, _, _ := d1.helperRT.participant.status(); r1 {
 		t.Fatal("Helper 1 worker must stop after WS disconnect")
 	}
 	migCode, migBytes, migHdr, _ := doHost("GET", "/api/movie/"+movieID+"/compat/g1/"+asset, "", hostCookie)
@@ -337,7 +337,7 @@ func TestAutomaticNativeHelperActivationAndPlayback(t *testing.T) {
 	}
 
 	// Crash Helper 2's OS worker child -> next segment fails over transparently to direct host!
-	_, pid2, _, _ := d2.helperRT.participant.status()
+	_, pid2, _, _, _, _ := d2.helperRT.participant.status()
 	if proc, perr := os.FindProcess(pid2); perr == nil {
 		_ = proc.Kill()
 	}
@@ -354,7 +354,7 @@ func TestAutomaticNativeHelperActivationAndPlayback(t *testing.T) {
 	}
 	_ = ws2.Close()
 	time.Sleep(250 * time.Millisecond)
-	if r2, _, _, _ := d2.helperRT.participant.status(); r2 {
+	if r2, _, _, _, _, _ := d2.helperRT.participant.status(); r2 {
 		t.Fatal("Helper 2 worker must stop after disconnect/disable")
 	}
 	if err := store.Admin(hostCookie.Value, room.Command{Action: "end"}); err != nil {
@@ -372,7 +372,7 @@ func TestParticipantHelperCancelDuringStartZeroOrphan(t *testing.T) {
 		t.Fatalf("build vibesync-helper.exe failed: %v %s", err, out)
 	}
 	p := newParticipantHelper()
-	p.workerBinOverride = workerBin
+	p.setWorkerBinOverride(workerBin)
 	onSnap := []byte(`{"status":"admitted","systemAEnabled":true,"movie":{"id":"m1","compat":{"generation":1}}}`)
 	offSnap := []byte(`{"status":"admitted","systemAEnabled":false,"movie":{"id":"m1","compat":{"generation":1}}}`)
 	for i := 0; i < 5; i++ {
@@ -381,7 +381,7 @@ func TestParticipantHelperCancelDuringStartZeroOrphan(t *testing.T) {
 		p.sync(true, false, "127.0.0.1:9", "tok", offSnap)
 	}
 	time.Sleep(400 * time.Millisecond)
-	if running, pid, _, _ := p.status(); running || pid != 0 {
+	if running, pid, _, _, _, _ := p.status(); running || pid != 0 {
 		t.Fatalf("expected zero running worker after cancel-during-start race, got running=%v pid=%d", running, pid)
 	}
 }

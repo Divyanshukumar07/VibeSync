@@ -27,6 +27,8 @@ type DesktopHelperStatus struct {
 	WorkersRunning        bool                     `json:"workersRunning"`
 	WorkerPID             int                      `json:"workerPid,omitempty"`
 	WorkerInJobObject     bool                     `json:"workerInJobObject,omitempty"`
+	WorkerSystemBMode     bool                     `json:"workerSystemBMode,omitempty"`
+	WorkerAppliedCaps     helper.ResourceCaps      `json:"workerAppliedCaps,omitempty"`
 	WorkerError           string                   `json:"workerError,omitempty"`
 	Decision              helper.SystemADecision   `json:"decision"`
 	Enforcement           helper.EnforcementReport `json:"enforcement"`
@@ -188,6 +190,8 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 	running := false
 	workerPID := 0
 	workerInJob := false
+	workerSystemB := false
+	var workerCaps helper.ResourceCaps
 	workerErr := ""
 	if d.helperRT != nil {
 		d.helperRT.mu.Lock()
@@ -215,11 +219,13 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 		part := d.helperRT.participant
 		d.helperRT.mu.Unlock()
 		if part != nil {
-			pr, ppid, pinJob, perr := part.status()
+			pr, ppid, pinJob, psysB, pcaps, perr := part.status()
 			if pr {
 				running = true
 				workerPID = ppid
 				workerInJob = pinJob
+				workerSystemB = psysB
+				workerCaps = pcaps
 			}
 			workerErr = perr
 		}
@@ -243,6 +249,8 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 		WorkersRunning:        running,
 		WorkerPID:             workerPID,
 		WorkerInJobObject:     workerInJob,
+		WorkerSystemBMode:     workerSystemB,
+		WorkerAppliedCaps:     workerCaps,
 		WorkerError:           workerErr,
 		Decision:              dec,
 		Enforcement:           enf,

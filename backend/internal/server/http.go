@@ -225,7 +225,11 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		if !decode(w, r, &tel) {
 			return
 		}
-		snap, sysA, err := a.rooms.HeartbeatHelperSession(tok, tel)
+		lane := strings.TrimSpace(r.Header.Get("X-VibeSync-Helper-Lane"))
+		if lane == "" {
+			lane = strings.TrimSpace(r.URL.Query().Get("lane"))
+		}
+		snap, sysA, err := a.rooms.HeartbeatHelperSession(tok, lane, tel)
 		if err != nil {
 			status := 403
 			if errors.Is(err, helper.ErrSessionInvalid) {
@@ -236,7 +240,7 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 			fail(w, status, err)
 			return
 		}
-		respond(w, 200, map[string]any{"session": snap, "systemAEnabled": sysA})
+		respond(w, 200, map[string]any{"session": snap, "systemAEnabled": a.rooms.SystemAEnabled(), "relayAuthorized": sysA})
 	})
 	mux.HandleFunc("POST /api/helper/session/unregister", func(w http.ResponseWriter, r *http.Request) {
 		if !localPrivateLAN(r) {
@@ -248,7 +252,11 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 			fail(w, 403, room.ErrDenied)
 			return
 		}
-		if err := a.rooms.UnregisterHelperSession(tok); err != nil {
+		lane := strings.TrimSpace(r.Header.Get("X-VibeSync-Helper-Lane"))
+		if lane == "" {
+			lane = strings.TrimSpace(r.URL.Query().Get("lane"))
+		}
+		if err := a.rooms.UnregisterHelperSession(tok, lane); err != nil {
 			fail(w, 403, err)
 			return
 		}

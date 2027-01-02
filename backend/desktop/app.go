@@ -894,6 +894,8 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 				To        string          `json:"to,omitempty"`
 				Kind      string          `json:"kind,omitempty"`
 				Role      string          `json:"role,omitempty"`
+				TaskID    string          `json:"taskId,omitempty"`
+				Accept    *bool           `json:"accept,omitempty"`
 				Data      json.RawMessage `json:"data,omitempty"`
 			}
 			dec := json.NewDecoder(bytes.NewReader(raw))
@@ -960,6 +962,35 @@ func (d *Desktop) live(w http.ResponseWriter, r *http.Request) {
 					Active    *bool  `json:"active"`
 					RequestID string `json:"requestId,omitempty"`
 				}{Action: "camera-state", Active: command.Active, RequestID: command.RequestID}
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(fwd) != nil {
+					return
+				}
+			case "systemb-respond":
+				// Native Windows participants explicitly Accept/Reject their own System B tasks (FR-048, FR-053).
+				// Never forward host-only systemb-propose/cancel/distribute/adjust or client-supplied helperId.
+				if command.TaskID == "" || command.Accept == nil {
+					continue
+				}
+				fwd := struct {
+					Action    string `json:"action"`
+					TaskID    string `json:"taskId"`
+					Accept    *bool  `json:"accept"`
+					RequestID string `json:"requestId,omitempty"`
+				}{Action: "systemb-respond", TaskID: command.TaskID, Accept: command.Accept, RequestID: command.RequestID}
+				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if upstream.WriteJSON(fwd) != nil {
+					return
+				}
+			case "systemb-withdraw":
+				if command.TaskID == "" {
+					continue
+				}
+				fwd := struct {
+					Action    string `json:"action"`
+					TaskID    string `json:"taskId"`
+					RequestID string `json:"requestId,omitempty"`
+				}{Action: "systemb-withdraw", TaskID: command.TaskID, RequestID: command.RequestID}
 				upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				if upstream.WriteJSON(fwd) != nil {
 					return

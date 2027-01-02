@@ -267,7 +267,8 @@ func TestIntegratedDualHelperSessionRoutingAndFailover(t *testing.T) {
 	}
 
 	// 8. System B explicit consent on Helper1 + Helper2 (Viewer3 remains unconsenting!).
-	commit := helper.SystemBCommitment{MaxCPUPercent: 40, MaxRAMBytes: 2 << 30, MaxUploadMbps: 50}
+	// Reserve 15% CPU / 512 MiB / 30 Mbps so 20 Mbps combined headroom remains within strict 50 Mbps System A ceiling.
+	commit := helper.SystemBCommitment{MaxCPUPercent: 15, MaxRAMBytes: 512 << 20, MaxUploadMbps: 30}
 	tk1, err := hostSub.ProposeSystemB(id1, []helper.ServiceScope{helper.ScopeCameraForward, helper.ScopeFullMovieRelay}, commit)
 	if err != nil {
 		t.Fatal(err)

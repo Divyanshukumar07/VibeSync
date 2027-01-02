@@ -109,6 +109,39 @@ func (s *Store) RegisterHelperSession(memberToken string, req helper.SessionRegi
 		s.mu.Unlock()
 		return helper.HelperSessionSnapshot{}, ErrDenied
 	}
+	// Validate lane authorization strictly: System B requires an explicitly accepted relay task;
+	// System A is structurally locked to SystemACaps (20%/1,024 MiB/50 Mbps) and never borrows System B limits.
+	lane, lerr := helper.NormalizeLane(req.Lane)
+	if lerr != nil {
+		s.mu.Unlock()
+		return helper.HelperSessionSnapshot{}, lerr
+	}
+	req.Lane = lane
+	if lane == helper.LaneSystemB {
+		if s.systemB == nil {
+			s.mu.Unlock()
+			return helper.HelperSessionSnapshot{}, ErrDenied
+		}
+		sbCom, ok := s.systemB.AcceptedRelayCommitment(member.ID)
+		if !ok {
+			s.mu.Unlock()
+			return helper.HelperSessionSnapshot{}, ErrDenied
+		}
+		if req.MaxCPUPercent <= 0 || req.MaxCPUPercent > sbCom.MaxCPUPercent {
+			req.MaxCPUPercent = sbCom.MaxCPUPercent
+		}
+		if req.MaxRAMBytes <= 0 || req.MaxRAMBytes > sbCom.MaxRAMBytes {
+			req.MaxRAMBytes = sbCom.MaxRAMBytes
+		}
+		if req.MaxUploadMbps <= 0 || req.MaxUploadMbps > sbCom.MaxUploadMbps {
+			req.MaxUploadMbps = sbCom.MaxUploadMbps
+		}
+	} else {
+		ac := helper.SystemACaps()
+		req.MaxCPUPercent = ac.MaxCPUPercent
+		req.MaxRAMBytes = ac.MaxRAMBytes
+		req.MaxUploadMbps = ac.MaxUploadMbps
+	}
 	req.Client.ID = member.ID
 	req.Client.ActiveRoom = true
 	req.Client.JoinedAsParticipant = true
@@ -140,8 +173,8 @@ func (s *Store) AttachHelperWorker(ownerToken, helperID string, w *helper.Manage
 	return sessions.AttachWorker(helperID, w)
 }
 
-// HeartbeatHelperSession updates live OS telemetry for memberToken's registered helper session.
-func (s *Store) HeartbeatHelperSession(memberToken string, tel helper.WorkerTelemetry) (helper.HelperSessionSnapshot, bool, error) {
+// HeartbeatHelperSession updates live OS telemetry for memberToken's specific helper lane.
+func (s *Store) HeartbeatHelperSession(memberToken, rawLane string, tel helper.WorkerTelemetry) (helper.HelperSessionSnapshot, bool, error) {
 	s.mu.Lock()
 	var memberID string
 	for _, p := range s.people {
@@ -151,6 +184,7 @@ func (s *Store) HeartbeatHelperSession(memberToken string, tel helper.WorkerTele
 		}
 	}
 	sysA := s.systemAEnabled
+	sysBRelay := memberID != "" && s.systemB != nil && s.systemB.HasAcceptedRelayScope(memberID, "seg-00001.m4s")
 	reg := s.ensureHelperRegistryLocked()
 	sessions := s.ensureHelperSessionsLocked()
 	s.mu.Unlock()
@@ -159,16 +193,16 @@ func (s *Store) HeartbeatHelperSession(memberToken string, tel helper.WorkerTele
 	}
 	now := time.Now()
 	_ = reg.Heartbeat(memberID, now)
-	snap, err := sessions.Heartbeat(memberID, tel, now)
+	snap, err := sessions.HeartbeatLane(memberID, rawLane, tel, now)
 	if err != nil {
-		return helper.HelperSessionSnapshot{}, sysA, err
+		return helper.HelperSessionSnapshot{}, sysA || sysBRelay, err
 	}
-	return snap, sysA, nil
+	return snap, sysA || sysBRelay, nil
 }
 
-// UnregisterHelperSession cleanly removes a member's helper session, migrating System A work
-// and redistributing System B work across already-accepting helpers only (FR-050, FR-176, FR-177).
-func (s *Store) UnregisterHelperSession(memberToken string) error {
+// UnregisterHelperSession cleanly removes memberToken's requested lane ("system-a", "system-b",
+// or both when empty). Accepted System B tasks redistribute ONLY when system-b or full session unregisters.
+func (s *Store) UnregisterHelperSession(memberToken, rawLane string) error {
 	s.mu.Lock()
 	var memberID string
 	for _, p := range s.people {
@@ -181,17 +215,18 @@ func (s *Store) UnregisterHelperSession(memberToken string) error {
 		s.mu.Unlock()
 		return ErrDenied
 	}
+	lane := strings.ToLower(strings.TrimSpace(rawLane))
 	sessions := s.helperSessions
-	if s.helperRegistry != nil {
+	if lane == "" && s.helperRegistry != nil {
 		_, _ = s.helperRegistry.HandleDisconnect(memberID, time.Now(), helper.DefaultDisconnectGrace)
 	}
-	if s.systemB != nil {
+	if (lane == "" || lane == helper.LaneSystemB) && s.systemB != nil && s.systemB.HasAcceptedRelayScope(memberID, "seg-00001.m4s") {
 		s.systemB.RedistributeOnDisconnect(memberID, s.onlineAdmittedIDsLocked(memberID), nil, "Helper unregistered; attempted redistribution across already-accepting helpers.", time.Now())
 		s.notify()
 	}
 	s.mu.Unlock()
 	if sessions != nil {
-		sessions.Remove(memberID)
+		sessions.RemoveLane(memberID, lane)
 	}
 	return nil
 }
@@ -240,26 +275,28 @@ func (s *Store) RouteMovieSegment(viewerToken, movieID, genToken, asset string, 
 }
 
 // ServeCompatSegmentViaHelper routes a Stage 6 segment request through a healthy consented
-// attached ManagedWorker when host System A is ON, returning (helperID, data, sha256, failover, true)
-// on success or failover=true, handled=false when the caller must fall back to direct host.
-func (s *Store) ServeCompatSegmentViaHelper(ctx context.Context, viewerToken, movieID, genToken, asset, localBaseURL string) (helperID string, data []byte, sha string, failover, handled bool) {
+// helper worker when host System A is ON OR when a participant explicitly accepted a System B
+// executable relay task (independent of System A, FR-171, FR-174, FR-179).
+func (s *Store) ServeCompatSegmentViaHelper(ctx context.Context, viewerToken, movieID, genToken, asset, localBaseURL string) (helperID, sourceMode string, data []byte, sha string, failover, handled bool) {
 	if localBaseURL == "" || !s.MediaAllowed(viewerToken) {
-		return "", nil, "", false, false
+		return "", "", nil, "", false, false
 	}
 	gm := compat.GenPattern.FindStringSubmatch(genToken)
 	if gm == nil || !compat.AssetPattern.MatchString(asset) || strings.HasSuffix(asset, ".m3u8") {
-		return "", nil, "", false, false
+		return "", "", nil, "", false, false
 	}
 	genID, _ := strconv.ParseUint(gm[1], 10, 64)
 
 	s.mu.Lock()
-	if !s.systemAEnabled || s.helperSessions == nil || !s.helperSessions.WorkersActive() || s.helperSigner == nil || s.movie == nil || s.movie.ID != movieID || s.movie.compat == nil {
+	hasB := s.systemB != nil && s.systemB.HasAnyAcceptedRelay()
+	sysA := s.systemAEnabled
+	if (!sysA && !hasB) || s.helperSessions == nil || !s.helperSessions.WorkersActive() || s.helperSigner == nil || s.movie == nil || s.movie.ID != movieID || s.movie.compat == nil {
 		s.mu.Unlock()
-		return "", nil, "", false, false
+		return "", "", nil, "", false, false
 	}
 	if k, isAudio := compat.ParseAudioTrackAsset(asset); isAudio && !s.audioPolicyLocked().Allows(k) {
 		s.mu.Unlock()
-		return "", nil, "", false, false
+		return "", "", nil, "", false, false
 	}
 	signer := s.helperSigner
 	epoch := s.helperEpoch
@@ -270,14 +307,14 @@ func (s *Store) ServeCompatSegmentViaHelper(ctx context.Context, viewerToken, mo
 
 	activeGen, _ := sess.ActiveStatus()
 	if activeGen == 0 || genID != activeGen {
-		return "", nil, "", true, false
+		return "", "", nil, "", true, false
 	}
 	srcURL := fmt.Sprintf("%s/api/helper/segment/%s/g%d/%s", strings.TrimRight(localBaseURL, "/"), movieID, genID, asset)
-	hid, body, digest, fo, err := sessions.PickAndRelaySegment(
+	hid, mode, body, digest, fo, err := sessions.PickAndRelaySegment(
 		ctx,
 		sb,
 		helper.SegmentAllocRequest{
-			HostSystemAEnabled: true,
+			HostSystemAEnabled: sysA,
 			MovieID:            movieID,
 			ActiveGeneration:   activeGen,
 			AssetGeneration:    genID,
@@ -286,9 +323,15 @@ func (s *Store) ServeCompatSegmentViaHelper(ctx context.Context, viewerToken, mo
 			CacheCovered:       true,
 		},
 		srcURL,
-		func(targetHelperID string) (string, error) {
+		func(targetHelperID, lane string) (string, error) {
 			s.mu.Lock()
-			ok := s.systemAEnabled && s.helperEpoch == epoch && s.movie != nil && s.movie.ID == movieID && s.helperMemberAdmittedLocked(targetHelperID)
+			var authorized bool
+			if lane == helper.LaneSystemB {
+				authorized = s.systemB != nil && s.systemB.HasAcceptedRelayScope(targetHelperID, asset)
+			} else {
+				authorized = s.systemAEnabled
+			}
+			ok := authorized && s.helperEpoch == epoch && s.movie != nil && s.movie.ID == movieID && s.helperMemberAdmittedLocked(targetHelperID)
 			s.mu.Unlock()
 			if !ok {
 				return "", ErrDenied
@@ -296,6 +339,7 @@ func (s *Store) ServeCompatSegmentViaHelper(ctx context.Context, viewerToken, mo
 			return signer.Sign(helper.SourceTokenClaims{
 				RoomEpoch:  epoch,
 				HelperID:   targetHelperID,
+				Lane:       lane,
 				MovieID:    movieID,
 				Generation: genID,
 				AssetName:  asset,
@@ -305,9 +349,9 @@ func (s *Store) ServeCompatSegmentViaHelper(ctx context.Context, viewerToken, mo
 		"",
 	)
 	if err != nil {
-		return "", nil, "", true, false
+		return "", "", nil, "", true, false
 	}
-	return hid, body, digest, fo, true
+	return hid, mode, body, digest, fo, true
 }
 
 // SystemAEnabled returns the current host-controlled System A policy (defaults false).
@@ -420,7 +464,7 @@ func (s *Store) IssueHelperSegmentToken(ownerToken, helperID, asset string, ttl 
 		s.mu.Unlock()
 		return "", helper.SourceTokenClaims{}, ErrDenied
 	}
-	if !s.systemAEnabled {
+	if !s.systemAEnabled && (s.systemB == nil || !s.systemB.HasAcceptedRelayScope(helperID, asset)) {
 		s.mu.Unlock()
 		return "", helper.SourceTokenClaims{}, helper.ErrSystemADisabled
 	}
@@ -472,7 +516,7 @@ func (s *Store) OpenHelperSegment(token, movieID, genToken, asset string) (*comp
 	genID, _ := strconv.ParseUint(gm[1], 10, 64)
 
 	s.mu.Lock()
-	if !s.systemAEnabled {
+	if !s.systemAEnabled && (s.systemB == nil || !s.systemB.HasAnyAcceptedRelay()) {
 		s.mu.Unlock()
 		return nil, helper.SegmentDescriptor{}, helper.ErrSystemADisabled
 	}
@@ -495,7 +539,16 @@ func (s *Store) OpenHelperSegment(token, movieID, genToken, asset string) (*comp
 		return nil, helper.SegmentDescriptor{}, fmt.Errorf("%w: %w", ErrDenied, helper.ErrTokenScope)
 	}
 	s.mu.Lock()
-	memberOK := s.systemAEnabled && s.helperEpoch == epoch && s.movie != nil && s.movie.compat == sess && s.helperMemberAdmittedLocked(claims.HelperID)
+	laneAuthorized := func(lane string) bool {
+		if lane == helper.LaneSystemB {
+			return s.systemB != nil && s.systemB.HasAcceptedRelayScope(claims.HelperID, asset)
+		}
+		if lane == helper.LaneSystemA {
+			return s.systemAEnabled
+		}
+		return s.systemAEnabled || (s.systemB != nil && s.systemB.HasAcceptedRelayScope(claims.HelperID, asset))
+	}
+	memberOK := laneAuthorized(claims.Lane) && s.helperEpoch == epoch && s.movie != nil && s.movie.compat == sess && s.helperMemberAdmittedLocked(claims.HelperID)
 	s.mu.Unlock()
 	if !memberOK {
 		return nil, helper.SegmentDescriptor{}, ErrDenied
@@ -507,7 +560,7 @@ func (s *Store) OpenHelperSegment(token, movieID, genToken, asset string) (*comp
 
 	activeGenAfter, _ := sess.ActiveStatus()
 	s.mu.Lock()
-	stillValid := activeGenAfter == genID && s.systemAEnabled && s.helperEpoch == epoch && s.movie != nil && s.movie.compat == sess && s.helperMemberAdmittedLocked(claims.HelperID)
+	stillValid := activeGenAfter == genID && laneAuthorized(claims.Lane) && s.helperEpoch == epoch && s.movie != nil && s.movie.compat == sess && s.helperMemberAdmittedLocked(claims.HelperID)
 	if k, isAudio := compat.ParseAudioTrackAsset(asset); stillValid && isAudio {
 		stillValid = s.audioPolicyLocked().Allows(k)
 	}

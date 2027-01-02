@@ -17,6 +17,11 @@ import (
 	"time"
 )
 
+const (
+	LaneSystemA = "system-a"
+	LaneSystemB = "system-b"
+)
+
 var (
 	ErrSessionInvalid      = errors.New("Invalid helper session registration.")
 	ErrSessionEndpoint     = errors.New("Helper endpoint must be a literal loopback or private IPv4 HTTP(S) URL.")
@@ -26,10 +31,24 @@ var (
 	ErrWorkerCacheMiss     = errors.New("worker cache miss")
 )
 
-// SessionRegisterRequest describes an authenticated native helper joining the room data plane (FR-056).
-// RelayAuthToken is an ephemeral per-session secret used strictly server-to-peer and never returned or logged.
+// NormalizeLane returns LaneSystemA or LaneSystemB (defaulting empty to LaneSystemA).
+func NormalizeLane(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", LaneSystemA:
+		return LaneSystemA, nil
+	case LaneSystemB:
+		return LaneSystemB, nil
+	default:
+		return "", ErrSessionInvalid
+	}
+}
+
+// SessionRegisterRequest describes an authenticated native helper joining one isolated lane
+// (System A fixed 20%/1,024 MiB/50 Mbps OR System B independently accepted commitment).
+// RelayAuthToken is ephemeral, held strictly in memory, and never logged or returned.
 type SessionRegisterRequest struct {
 	Client         ClientDescriptor `json:"client"`
+	Lane           string           `json:"lane,omitempty"`
 	Endpoint       string           `json:"endpoint,omitempty"`
 	RelayAuthToken string           `json:"relayAuthToken,omitempty"`
 	Scopes         []ServiceScope   `json:"scopes,omitempty"`
@@ -48,16 +67,22 @@ type HelperSessionSnapshot struct {
 	Consented        bool            `json:"consented"`
 	Eligible         bool            `json:"eligible"`
 	WorkerAttached   bool            `json:"workerAttached"`
+	SystemAActive    bool            `json:"systemAActive,omitempty"`
+	SystemBActive    bool            `json:"systemBActive,omitempty"`
 	InJobObject      bool            `json:"inJobObject"`
 	PID              int             `json:"pid,omitempty"`
+	SystemBPID       int             `json:"systemBPid,omitempty"`
+	SystemACaps      ResourceCaps    `json:"systemACaps,omitempty"`
+	SystemBCaps      ResourceCaps    `json:"systemBCaps,omitempty"`
 	AssignedSegments int             `json:"assignedSegments"`
 	ActiveMovieID    string          `json:"activeMovieId,omitempty"`
 	LastHeartbeat    int64           `json:"lastHeartbeatUnix"`
 	Telemetry        WorkerTelemetry `json:"telemetry"`
+	SystemBTelemetry WorkerTelemetry `json:"systemBTelemetry,omitempty"`
 }
 
 // SegmentRouteDecision is the server-authoritative route decision returned to players (FR-050, FR-168).
-// Mixed-content safety: HTTPS guests NEVER receive a plain http:// helper relay URL.
+// Mixed-content safety: HTTPS guests NEVER receive a plain http:// peer URL.
 type SegmentRouteDecision struct {
 	Source      SourceKind `json:"source"`
 	HelperID    string     `json:"helperId,omitempty"`
@@ -70,33 +95,55 @@ type SegmentRouteDecision struct {
 	Reason      string     `json:"reason"`
 }
 
+// laneState holds one completely isolated worker transport & telemetry lane (System A or System B).
+type laneState struct {
+	active        bool
+	healthy       bool
+	endpoint      string
+	relayAuth     string
+	caps          ResourceCaps
+	lastHeartbeat time.Time
+	telemetry     WorkerTelemetry
+	worker        *ManagedWorker
+}
+
 type helperSession struct {
 	id               string
 	platform         Platform
 	runtime          RuntimeKind
 	protocolVersion  int
-	endpoint         string
-	relayAuth        string
 	scopes           []ServiceScope
 	consented        bool
 	eligible         bool
-	healthy          bool
-	maxCPU           float64
-	maxRAM           int64
-	maxMbps          float64
-	lastHeartbeat    time.Time
 	activeMovieID    string
 	assignedSegments int
 	activeMbps       float64
-	telemetry        WorkerTelemetry
-	worker           *ManagedWorker
+	lastHeartbeat    time.Time
+	sysA             laneState
+	sysB             laneState
+}
+
+func (ls *laneState) usable() bool {
+	return ls.active && ls.healthy && (ls.worker != nil || (ls.endpoint != "" && ls.relayAuth != ""))
+}
+
+func (ls *laneState) clear() *ManagedWorker {
+	ls.active = false
+	ls.healthy = false
+	ls.endpoint = ""
+	ls.relayAuth = ""
+	ls.caps = ResourceCaps{}
+	ls.telemetry = WorkerTelemetry{}
+	w := ls.worker
+	ls.worker = nil
+	return w
 }
 
 // IsSafeLANPeerEndpoint strictly permits http/https URLs with literal loopback or
 // private RFC1918 IPv4 hosts (no DNS rebinding, no 169.254.0.0/16 metadata, no userinfo).
 func IsSafeLANPeerEndpoint(raw string) bool {
 	if strings.TrimSpace(raw) == "" {
-		return true // local/host-supervised worker needs no advertised remote URL
+		return true
 	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
@@ -122,9 +169,9 @@ func validTelemetry(t WorkerTelemetry) bool {
 		validNonNegFinite(t.LastLatencyMs) && validNonNegFinite(t.UptimeSec)
 }
 
-// HelperSessionManager tracks authenticated native helper sessions, optional host-supervised
-// isolated worker children, real OS telemetry, System A assignment/failover, and clean shutdown.
-// Zero OS-specific code lives here so macOS/Linux native clients share the same protocol (FR-056).
+// HelperSessionManager tracks authenticated native helper sessions with strictly isolated
+// System A and System B worker lanes so System A can never borrow System B's higher limits
+// and stopping one lane never interrupts the other (FR-166, FR-174, FR-179).
 type HelperSessionManager struct {
 	mu         sync.Mutex
 	sessions   map[string]*helperSession
@@ -163,11 +210,16 @@ func NewHelperSessionManager() *HelperSessionManager {
 	}
 }
 
-// Register validates protocol compatibility, platform eligibility, consent, and endpoint safety.
+// Register validates protocol compatibility, platform eligibility, consent, endpoint safety,
+// and strict lane ceilings (System A strictly <= 20% CPU / 1,024 MiB RAM / 50 Mbps).
 func (m *HelperSessionManager) Register(req SessionRegisterRequest, now time.Time) (HelperSessionSnapshot, error) {
 	id := strings.TrimSpace(req.Client.ID)
 	if !validIdentifier(id, MaxClientIDLen) {
 		return HelperSessionSnapshot{}, ErrSessionInvalid
+	}
+	lane, err := NormalizeLane(req.Lane)
+	if err != nil {
+		return HelperSessionSnapshot{}, err
 	}
 	if req.Client.ProtocolVersion != ProtocolVersion {
 		return HelperSessionSnapshot{}, ErrIncompatibleVersion
@@ -192,52 +244,67 @@ func (m *HelperSessionManager) Register(req SessionRegisterRequest, now time.Tim
 		scopes = clean
 	}
 	caps := SystemACaps()
-	maxCPU := float64(caps.MaxCPUPercent)
-	maxRAM := caps.MaxRAMBytes
-	maxMbps := float64(caps.MaxUploadMbps)
-	if req.MaxCPUPercent > 0 && req.MaxCPUPercent <= 100 {
-		maxCPU = float64(req.MaxCPUPercent)
-	}
-	if req.MaxRAMBytes > 0 && req.MaxRAMBytes <= MaxSystemBRAMBytes {
-		maxRAM = req.MaxRAMBytes
-	}
-	if req.MaxUploadMbps > 0 && req.MaxUploadMbps <= MaxSystemBUploadMbps {
-		maxMbps = float64(req.MaxUploadMbps)
+	if lane == LaneSystemA {
+		// System A is structurally locked to its fixed ceilings — never borrows System B limits!
+		if req.MaxCPUPercent > 0 && req.MaxCPUPercent <= SystemAMaxCPUPercent {
+			caps.MaxCPUPercent = req.MaxCPUPercent
+		}
+		if req.MaxRAMBytes > 0 && req.MaxRAMBytes <= SystemAMaxRAMBytes {
+			caps.MaxRAMBytes = req.MaxRAMBytes
+		}
+		if req.MaxUploadMbps > 0 && req.MaxUploadMbps <= SystemAMaxUploadMbps {
+			caps.MaxUploadMbps = req.MaxUploadMbps
+		}
+	} else {
+		if req.MaxCPUPercent > 0 && req.MaxCPUPercent <= 100 {
+			caps.MaxCPUPercent = req.MaxCPUPercent
+		}
+		if req.MaxRAMBytes > 0 && req.MaxRAMBytes <= MaxSystemBRAMBytes {
+			caps.MaxRAMBytes = req.MaxRAMBytes
+		}
+		if req.MaxUploadMbps > 0 && req.MaxUploadMbps <= MaxSystemBUploadMbps {
+			caps.MaxUploadMbps = req.MaxUploadMbps
+		}
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.sessions[id]; !exists && len(m.sessions) >= MaxHelpers {
-		return HelperSessionSnapshot{}, ErrHelperLimitReached
+	hs := m.sessions[id]
+	if hs == nil {
+		if len(m.sessions) >= MaxHelpers {
+			return HelperSessionSnapshot{}, ErrHelperLimitReached
+		}
+		hs = &helperSession{
+			id:              id,
+			platform:        Platform(strings.ToLower(strings.TrimSpace(string(req.Client.Platform)))),
+			runtime:         RuntimeKind(strings.ToLower(strings.TrimSpace(string(req.Client.Runtime)))),
+			protocolVersion: req.Client.ProtocolVersion,
+			consented:       req.Client.SystemAConsent,
+			eligible:        el.SystemAEligible || el.SystemBEligible,
+		}
+		m.sessions[id] = hs
 	}
-	prev := m.sessions[id]
-	var prevWorker *ManagedWorker
-	if prev != nil {
-		prevWorker = prev.worker
+	hs.consented = req.Client.SystemAConsent || hs.consented
+	hs.eligible = el.SystemAEligible || el.SystemBEligible || hs.eligible
+	hs.lastHeartbeat = now
+	if len(scopes) > 0 {
+		hs.scopes = scopes
 	}
-	hs := &helperSession{
-		id:              id,
-		platform:        Platform(strings.ToLower(strings.TrimSpace(string(req.Client.Platform)))),
-		runtime:         RuntimeKind(strings.ToLower(strings.TrimSpace(string(req.Client.Runtime)))),
-		protocolVersion: req.Client.ProtocolVersion,
-		endpoint:        strings.TrimRight(strings.TrimSpace(req.Endpoint), "/"),
-		relayAuth:       relayAuth,
-		scopes:          scopes,
-		consented:       req.Client.SystemAConsent,
-		eligible:        el.SystemAEligible || el.SystemBEligible,
-		healthy:         true,
-		maxCPU:          maxCPU,
-		maxRAM:          maxRAM,
-		maxMbps:         maxMbps,
-		lastHeartbeat:   now,
-		worker:          prevWorker,
+	ep := strings.TrimRight(strings.TrimSpace(req.Endpoint), "/")
+	target := &hs.sysA
+	if lane == LaneSystemB {
+		target = &hs.sysB
 	}
-	m.sessions[id] = hs
+	target.active = true
+	target.healthy = true
+	target.endpoint = ep
+	target.relayAuth = relayAuth
+	target.caps = caps
+	target.lastHeartbeat = now
 	return snapshotSession(hs), nil
 }
 
-// AttachWorker binds a supervised ManagedWorker process to an already-registered helper session.
-// Replacing an existing worker closes the previous child process cleanly.
+// AttachWorker binds a supervised ManagedWorker process to helperID's System A lane.
 func (m *HelperSessionManager) AttachWorker(helperID string, w *ManagedWorker) error {
 	if w == nil {
 		return ErrSessionInvalid
@@ -248,11 +315,13 @@ func (m *HelperSessionManager) AttachWorker(helperID string, w *ManagedWorker) e
 		m.mu.Unlock()
 		return ErrHelperNotFound
 	}
-	old := hs.worker
-	hs.worker = w
-	hs.healthy = true
-	hs.telemetry.PID = w.PID()
-	hs.telemetry.InJobObject = w.InJobObject()
+	old := hs.sysA.worker
+	hs.sysA.worker = w
+	hs.sysA.active = true
+	hs.sysA.healthy = true
+	hs.sysA.caps = SystemACaps()
+	hs.sysA.telemetry.PID = w.PID()
+	hs.sysA.telemetry.InJobObject = w.InJobObject()
 	m.mu.Unlock()
 	if old != nil && old != w {
 		_ = old.Close()
@@ -260,10 +329,18 @@ func (m *HelperSessionManager) AttachWorker(helperID string, w *ManagedWorker) e
 	return nil
 }
 
-// Heartbeat refreshes liveness and real OS-measured worker metrics for helperID.
+// Heartbeat refreshes liveness and real OS-measured worker metrics for helperID's specific lane.
 func (m *HelperSessionManager) Heartbeat(helperID string, t WorkerTelemetry, now time.Time) (HelperSessionSnapshot, error) {
+	return m.HeartbeatLane(helperID, LaneSystemA, t, now)
+}
+
+func (m *HelperSessionManager) HeartbeatLane(helperID, rawLane string, t WorkerTelemetry, now time.Time) (HelperSessionSnapshot, error) {
 	if !validTelemetry(t) {
 		return HelperSessionSnapshot{}, ErrSessionInvalid
+	}
+	lane, err := NormalizeLane(rawLane)
+	if err != nil {
+		return HelperSessionSnapshot{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -272,54 +349,69 @@ func (m *HelperSessionManager) Heartbeat(helperID string, t WorkerTelemetry, now
 		return HelperSessionSnapshot{}, ErrHelperNotFound
 	}
 	hs.lastHeartbeat = now
-	hs.healthy = true
-	if hs.worker != nil {
-		t.PID = hs.worker.PID()
-		t.InJobObject = hs.worker.InJobObject()
+	target := &hs.sysA
+	if lane == LaneSystemB {
+		target = &hs.sysB
 	}
-	hs.telemetry = t
+	if !target.active {
+		return HelperSessionSnapshot{}, ErrHelperNotFound
+	}
+	target.lastHeartbeat = now
+	target.healthy = true
+	if target.worker != nil {
+		t.PID = target.worker.PID()
+		t.InJobObject = target.worker.InJobObject()
+	}
+	target.telemetry = t
 	return snapshotSession(hs), nil
 }
 
-// DisableSystemA clears all active System A movie assignments without stopping accepted System B work.
+// DisableSystemA clears and shuts down ONLY System A lanes, leaving accepted System B lanes untouched.
 func (m *HelperSessionManager) DisableSystemA() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var workers []*ManagedWorker
 	for _, hs := range m.sessions {
+		if w := hs.sysA.clear(); w != nil {
+			workers = append(workers, w)
+		}
 		hs.activeMovieID = ""
 		hs.assignedSegments = 0
 		hs.activeMbps = 0
 	}
-}
-
-// OnlineMap returns currently healthy helper session IDs.
-func (m *HelperSessionManager) OnlineMap() map[string]bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make(map[string]bool, len(m.sessions))
-	for id, hs := range m.sessions {
-		if hs.healthy {
-			out[id] = true
-		}
+	m.mu.Unlock()
+	for _, w := range workers {
+		_ = w.Close()
 	}
-	return out
 }
 
-// Disconnect marks helperID unhealthy, clears its System A load, and closes any attached worker outside lock.
-func (m *HelperSessionManager) Disconnect(helperID string) bool {
+// RemoveLane stops ONLY the requested lane ("system-a" or "system-b") for helperID,
+// preserving the other lane completely undisturbed.
+func (m *HelperSessionManager) RemoveLane(helperID, rawLane string) bool {
+	if strings.TrimSpace(rawLane) == "" {
+		return m.Remove(helperID)
+	}
+	lane, err := NormalizeLane(rawLane)
+	if err != nil {
+		return false
+	}
 	m.mu.Lock()
 	hs := m.sessions[helperID]
 	if hs == nil {
 		m.mu.Unlock()
 		return false
 	}
-	hs.healthy = false
-	hs.relayAuth = ""
-	hs.activeMovieID = ""
-	hs.assignedSegments = 0
-	hs.activeMbps = 0
-	w := hs.worker
-	hs.worker = nil
+	var w *ManagedWorker
+	if lane == LaneSystemB {
+		w = hs.sysB.clear()
+	} else {
+		w = hs.sysA.clear()
+		hs.activeMovieID = ""
+		hs.assignedSegments = 0
+		hs.activeMbps = 0
+	}
+	if !hs.sysA.active && !hs.sysB.active {
+		delete(m.sessions, helperID)
+	}
 	m.mu.Unlock()
 	if w != nil {
 		_ = w.Close()
@@ -327,8 +419,80 @@ func (m *HelperSessionManager) Disconnect(helperID string) bool {
 	return true
 }
 
-// Detach synchronously removes helperID from the session table and returns any
-// attached ManagedWorker so the caller can close the child process outside its own lock.
+// LiveWorkerMap returns helper IDs with an active healthy System A or System B worker/relay.
+func (m *HelperSessionManager) LiveWorkerMap() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool, len(m.sessions))
+	for id, hs := range m.sessions {
+		if hs.sysA.usable() || hs.sysB.usable() {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// LiveSystemBWorkerMap returns helper IDs with an active healthy System B worker lane ONLY.
+func (m *HelperSessionManager) LiveSystemBWorkerMap() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool, len(m.sessions))
+	for id, hs := range m.sessions {
+		if hs.sysB.usable() {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// OnlineMap returns helper IDs with at least one healthy lane.
+func (m *HelperSessionManager) OnlineMap() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool, len(m.sessions))
+	for id, hs := range m.sessions {
+		if hs.sysA.healthy || hs.sysB.healthy {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// Disconnect marks both lanes unhealthy, clears secrets, and closes attached workers outside lock.
+func (m *HelperSessionManager) Disconnect(helperID string) bool {
+	return m.DisconnectLane(helperID, "")
+}
+
+// DisconnectLane marks one lane (or both if empty) unhealthy and closes its worker outside lock.
+func (m *HelperSessionManager) DisconnectLane(helperID, rawLane string) bool {
+	m.mu.Lock()
+	hs := m.sessions[helperID]
+	if hs == nil {
+		m.mu.Unlock()
+		return false
+	}
+	var workers []*ManagedWorker
+	if rawLane == "" || rawLane == LaneSystemA {
+		if w := hs.sysA.clear(); w != nil {
+			workers = append(workers, w)
+		}
+		hs.activeMovieID = ""
+		hs.assignedSegments = 0
+		hs.activeMbps = 0
+	}
+	if rawLane == "" || rawLane == LaneSystemB {
+		if w := hs.sysB.clear(); w != nil {
+			workers = append(workers, w)
+		}
+	}
+	m.mu.Unlock()
+	for _, w := range workers {
+		_ = w.Close()
+	}
+	return true
+}
+
+// Detach synchronously removes helperID from the session table and returns any attached workers.
 func (m *HelperSessionManager) Detach(helperID string) *ManagedWorker {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -336,12 +500,16 @@ func (m *HelperSessionManager) Detach(helperID string) *ManagedWorker {
 	if hs == nil {
 		return nil
 	}
-	w := hs.worker
+	w := hs.sysA.worker
+	if hs.sysB.worker != nil && hs.sysB.worker != w {
+		w2 := hs.sysB.worker
+		go func() { _ = w2.Close() }()
+	}
 	delete(m.sessions, helperID)
 	return w
 }
 
-// Remove deletes helperID and shuts down any attached worker process outside lock.
+// Remove deletes helperID and shuts down all attached worker processes outside lock.
 func (m *HelperSessionManager) Remove(helperID string) bool {
 	m.mu.Lock()
 	hs := m.sessions[helperID]
@@ -349,11 +517,15 @@ func (m *HelperSessionManager) Remove(helperID string) bool {
 		m.mu.Unlock()
 		return false
 	}
-	w := hs.worker
+	w1 := hs.sysA.clear()
+	w2 := hs.sysB.clear()
 	delete(m.sessions, helperID)
 	m.mu.Unlock()
-	if w != nil {
-		_ = w.Close()
+	if w1 != nil {
+		_ = w1.Close()
+	}
+	if w2 != nil && w2 != w1 {
+		_ = w2.Close()
 	}
 	return true
 }
@@ -363,8 +535,11 @@ func (m *HelperSessionManager) Clear() {
 	m.mu.Lock()
 	var workers []*ManagedWorker
 	for _, hs := range m.sessions {
-		if hs.worker != nil {
-			workers = append(workers, hs.worker)
+		if w := hs.sysA.clear(); w != nil {
+			workers = append(workers, w)
+		}
+		if w := hs.sysB.clear(); w != nil {
+			workers = append(workers, w)
 		}
 	}
 	m.sessions = make(map[string]*helperSession)
@@ -374,42 +549,61 @@ func (m *HelperSessionManager) Clear() {
 	}
 }
 
-// Sweep marks sessions stale when their heartbeat exceeds timeout and closes crashed/stale workers.
+// Sweep marks stale lanes unhealthy when their heartbeat exceeds timeout.
 func (m *HelperSessionManager) Sweep(now time.Time, timeout time.Duration) []string {
 	if timeout <= 0 {
 		timeout = DefaultHeartbeatTimeout
 	}
 	m.mu.Lock()
-	var stale []string
+	staleSet := make(map[string]bool)
 	var workers []*ManagedWorker
 	for id, hs := range m.sessions {
-		if hs.healthy && now.Sub(hs.lastHeartbeat) >= timeout {
-			hs.healthy = false
+		if hs.sysA.active && hs.sysA.healthy && now.Sub(hs.sysA.lastHeartbeat) >= timeout {
+			if w := hs.sysA.clear(); w != nil {
+				workers = append(workers, w)
+			}
 			hs.activeMovieID = ""
 			hs.assignedSegments = 0
 			hs.activeMbps = 0
-			if hs.worker != nil {
-				workers = append(workers, hs.worker)
-				hs.worker = nil
+			staleSet[id] = true
+		}
+		if hs.sysB.active && hs.sysB.healthy && now.Sub(hs.sysB.lastHeartbeat) >= timeout {
+			if w := hs.sysB.clear(); w != nil {
+				workers = append(workers, w)
 			}
-			stale = append(stale, id)
+			staleSet[id] = true
 		}
 	}
 	m.mu.Unlock()
 	for _, w := range workers {
 		_ = w.Close()
 	}
+	stale := make([]string, 0, len(staleSet))
+	for id := range staleSet {
+		stale = append(stale, id)
+	}
 	sort.Strings(stale)
 	return stale
 }
 
-// WorkersActive reports whether any healthy session currently supervises a live worker child
-// or exposes an authenticated native peer relay transport.
+// WorkersActive reports whether any healthy System A OR System B worker lane is live.
 func (m *HelperSessionManager) WorkersActive() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, hs := range m.sessions {
-		if hs.healthy && (hs.worker != nil || (hs.endpoint != "" && hs.relayAuth != "")) {
+		if hs.sysA.usable() || hs.sysB.usable() {
+			return true
+		}
+	}
+	return false
+}
+
+// SystemAWorkersActive reports whether any healthy System A lane is live.
+func (m *HelperSessionManager) SystemAWorkersActive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, hs := range m.sessions {
+		if hs.sysA.usable() {
 			return true
 		}
 	}
@@ -428,14 +622,14 @@ func (m *HelperSessionManager) Snapshot() []HelperSessionSnapshot {
 	return out
 }
 
-// CapacityStates merges live System A session usage with accepted System B commitments
-// from sb (zero double counting) for adaptive allocation (FR-167, FR-175).
+// CapacityStates merges System A lane usage with accepted System B commitments
+// from sb (zero double counting) for adaptive System A allocation (FR-167, FR-175).
 func (m *HelperSessionManager) CapacityStates(sb *SystemBManager, requireTransport bool) []HelperCapacityState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]HelperCapacityState, 0, len(m.sessions))
 	for _, hs := range m.sessions {
-		if requireTransport && hs.worker == nil && (hs.endpoint == "" || hs.relayAuth == "") {
+		if requireTransport && !hs.sysA.usable() {
 			continue
 		}
 		var bCPU, bMbps float64
@@ -443,20 +637,28 @@ func (m *HelperSessionManager) CapacityStates(sb *SystemBManager, requireTranspo
 		if sb != nil {
 			bCPU, bRAM, bMbps = sb.AcceptedHelperCommitments(hs.id)
 		}
+		safeCPU := float64(SystemAMaxCPUPercent)
+		safeRAM := SystemAMaxRAMBytes
+		safeMbps := float64(SystemAMaxUploadMbps)
+		if hs.sysB.active && hs.sysB.caps.MaxCPUPercent > 0 {
+			safeCPU = math.Max(safeCPU, float64(hs.sysB.caps.MaxCPUPercent))
+			safeRAM = max(safeRAM, hs.sysB.caps.MaxRAMBytes)
+			safeMbps = math.Max(safeMbps, float64(hs.sysB.caps.MaxUploadMbps))
+		}
 		out = append(out, HelperCapacityState{
 			ID:                  hs.id,
-			Healthy:             hs.healthy,
+			Healthy:             hs.sysA.healthy,
 			Consented:           hs.consented,
 			Eligible:            hs.eligible,
 			SystemAActiveMbps:   hs.activeMbps,
 			SystemBReservedMbps: bMbps,
 			SystemBReservedCPU:  bCPU,
-			SystemAAllocatedRAM: hs.telemetry.CachedBytes,
+			SystemAAllocatedRAM: hs.sysA.telemetry.CachedBytes,
 			SystemBReservedRAM:  bRAM,
-			SafeTotalCPU:        math.Max(hs.maxCPU, float64(SystemAMaxCPUPercent)),
-			SafeTotalRAM:        max(hs.maxRAM, SystemAMaxRAMBytes),
-			SafeTotalUploadMbps: math.Max(hs.maxMbps, float64(SystemAMaxUploadMbps)),
-			LatencyMs:           hs.telemetry.LastLatencyMs,
+			SafeTotalCPU:        safeCPU,
+			SafeTotalRAM:        safeRAM,
+			SafeTotalUploadMbps: safeMbps,
+			LatencyMs:           hs.sysA.telemetry.LastLatencyMs,
 			AssignedSegments:    hs.assignedSegments,
 		})
 	}
@@ -490,14 +692,13 @@ func (m *HelperSessionManager) ResolveRoute(req SegmentAllocRequest, sb *SystemB
 		endpoint := ""
 		hasWorker := false
 		if hs != nil {
-			endpoint = hs.endpoint
-			hasWorker = hs.worker != nil
+			endpoint = hs.sysA.endpoint
+			hasWorker = hs.sysA.worker != nil
 		}
 		m.mu.Unlock()
 		if endpoint != "" {
 			out.URL = endpoint + "/segment/" + req.MovieID + "/g" + formatUint64(req.ActiveGeneration) + "/" + req.AssetName
 		} else if hasWorker {
-			// Host-supervised worker relays via same-origin Stage 6 URL without exposing worker secrets.
 			out.URL = fallbackURL
 			out.Reason = "adaptive-host-supervised-worker"
 		} else {
@@ -510,53 +711,77 @@ func (m *HelperSessionManager) ResolveRoute(req SegmentAllocRequest, sb *SystemB
 	return out
 }
 
-// PickAndRelaySegment executes one real Stage 6 relay via either an attached local ManagedWorker
-// OR an authenticated remote native helper participant's peer relay listener (running its own
-// isolated vibesync-helper.exe inside a Windows Job Object). On any error/crash/digest mismatch,
-// it marks the helper unhealthy and retries another healthy consented helper or returns failover=true.
+// PickAndRelaySegment executes one real Stage 6 relay strictly on the authorized lane:
+//   - System A ("helper-peer") uses ONLY hs.sysA (20%/1,024 MiB/50 Mbps Job Object).
+//   - System B ("system-b-helper") uses ONLY hs.sysB (independent accepted Job Object).
+// Stopping or crashing one lane never borrows or corrupts the other lane.
 func (m *HelperSessionManager) PickAndRelaySegment(
 	ctx context.Context,
 	sb *SystemBManager,
 	req SegmentAllocRequest,
 	sourceURL string,
-	issueToken func(helperID string) (string, error),
+	issueToken func(helperID, lane string) (string, error),
 	expectedSHA string,
-) (helperID string, data []byte, shaHex string, failover bool, err error) {
+) (helperID string, sourceMode string, data []byte, shaHex string, failover bool, err error) {
 	exclude := make(map[string]bool)
 	for k, v := range req.ExcludeHelperIDs {
 		exclude[k] = v
 	}
-	for attempt := 0; attempt < 3; attempt++ {
-		states := m.CapacityStates(sb, true)
-		if len(states) == 0 {
-			return "", nil, "", failover || len(exclude) > 0, ErrNoActiveWorker
+	for attempt := 0; attempt < 4; attempt++ {
+		pickedID := ""
+		lane := LaneSystemA
+		sourceMode = "helper-peer"
+		if req.HostSystemAEnabled {
+			states := m.CapacityStates(sb, true)
+			if len(states) > 0 {
+				tryReq := req
+				tryReq.ExcludeHelperIDs = exclude
+				res := AllocateSegment(tryReq, states)
+				if res.Source == SourceHelperPeer && res.HelperID != "" {
+					pickedID = res.HelperID
+				}
+			}
+			if pickedID == "" {
+				pickedID = m.pickSystemBRelayLocked(sb, req.AssetName, exclude)
+				lane = LaneSystemB
+				sourceMode = "system-b-helper"
+			}
+		} else {
+			pickedID = m.pickSystemBRelayLocked(sb, req.AssetName, exclude)
+			lane = LaneSystemB
+			sourceMode = "system-b-helper"
 		}
-		tryReq := req
-		tryReq.ExcludeHelperIDs = exclude
-		res := AllocateSegment(tryReq, states)
-		if res.Source != SourceHelperPeer || res.HelperID == "" {
-			return "", nil, "", failover || res.Failover, ErrNoActiveWorker
+		if pickedID == "" {
+			return "", "", nil, "", failover || len(exclude) > 0, ErrNoActiveWorker
 		}
 		m.mu.Lock()
-		hs := m.sessions[res.HelperID]
+		hs := m.sessions[pickedID]
 		var w *ManagedWorker
 		var ep, rAuth string
 		var cli *http.Client
-		if hs != nil && hs.healthy {
-			w = hs.worker
-			ep = hs.endpoint
-			rAuth = hs.relayAuth
-			cli = m.peerClient
+		if hs != nil {
+			ls := &hs.sysA
+			if lane == LaneSystemB {
+				ls = &hs.sysB
+			}
+			if ls.usable() {
+				w = ls.worker
+				ep = ls.endpoint
+				rAuth = ls.relayAuth
+				cli = m.peerClient
+			}
 		}
 		m.mu.Unlock()
 		if w == nil && (ep == "" || rAuth == "" || cli == nil) {
-			exclude[res.HelperID] = true
+			exclude[pickedID] = true
 			failover = true
 			continue
 		}
-		tok, terr := issueToken(res.HelperID)
+		tok, terr := issueToken(pickedID, lane)
 		if terr != nil {
-			return "", nil, "", failover, terr
+			exclude[pickedID] = true
+			failover = true
+			continue
 		}
 		start := time.Now()
 		callCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
@@ -614,16 +839,16 @@ func (m *HelperSessionManager) PickAndRelaySegment(
 		}
 		cancel()
 		if ferr != nil {
-			// Mark crashed/unreachable helper unhealthy and retry another consented healthy helper.
-			m.Disconnect(res.HelperID)
-			exclude[res.HelperID] = true
+			// Disconnect ONLY the failing lane — never kill the healthy sibling lane!
+			m.DisconnectLane(pickedID, lane)
+			exclude[pickedID] = true
 			failover = true
 			continue
 		}
 		if w != nil {
 			if stats, serr := w.Stats(ctx); serr == nil {
 				m.mu.Lock()
-				if cur := m.sessions[res.HelperID]; cur != nil {
+				if cur := m.sessions[pickedID]; cur != nil {
 					cur.activeMovieID = req.MovieID
 					cur.assignedSegments++
 					cur.lastHeartbeat = time.Now()
@@ -632,50 +857,94 @@ func (m *HelperSessionManager) PickAndRelaySegment(
 					if stats.LastLatencyMs <= 0 {
 						stats.LastLatencyMs = latMs
 					}
-					cur.telemetry = stats
+					cur.sysA.telemetry = stats
 				}
 				m.mu.Unlock()
 			}
 		} else {
 			m.mu.Lock()
-			if cur := m.sessions[res.HelperID]; cur != nil {
+			if cur := m.sessions[pickedID]; cur != nil {
 				cur.activeMovieID = req.MovieID
 				cur.assignedSegments++
 				cur.lastHeartbeat = time.Now()
-				cur.telemetry.BytesRelayed += int64(len(data))
-				cur.telemetry.SegmentsRelayed++
-				cur.telemetry.LastLatencyMs = latMs
+				target := &cur.sysA
+				if lane == LaneSystemB {
+					target = &cur.sysB
+				}
+				target.telemetry.BytesRelayed += int64(len(data))
+				target.telemetry.SegmentsRelayed++
+				target.telemetry.LastLatencyMs = latMs
 			}
 			m.mu.Unlock()
 		}
-		return res.HelperID, data, shaHex, failover || len(exclude) > 0, nil
+		return pickedID, sourceMode, data, shaHex, failover || len(exclude) > 0, nil
 	}
-	return "", nil, "", true, ErrNoActiveWorker
+	return "", "", nil, "", true, ErrNoActiveWorker
+}
+
+func (m *HelperSessionManager) pickSystemBRelayLocked(sb *SystemBManager, asset string, exclude map[string]bool) string {
+	if sb == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bestID := ""
+	bestScore := -1.0
+	for id, hs := range m.sessions {
+		if exclude[id] || !hs.sysB.usable() {
+			continue
+		}
+		if !sb.HasAcceptedRelayScope(id, asset) {
+			continue
+		}
+		share := sb.RelayShareWeight(id, asset)
+		if share <= 0 {
+			share = 1.0
+		}
+		score := share / float64(1+max(0, hs.assignedSegments))
+		if score > bestScore || (score == bestScore && (bestID == "" || id < bestID)) {
+			bestScore = score
+			bestID = id
+		}
+	}
+	return bestID
 }
 
 func snapshotSession(hs *helperSession) HelperSessionSnapshot {
-	tel := hs.telemetry
-	inJob := tel.InJobObject
-	if hs.worker != nil {
-		tel.PID = hs.worker.PID()
-		tel.InJobObject = hs.worker.InJobObject()
-		inJob = tel.InJobObject
+	telA := hs.sysA.telemetry
+	if hs.sysA.worker != nil {
+		telA.PID = hs.sysA.worker.PID()
+		telA.InJobObject = hs.sysA.worker.InJobObject()
+	}
+	telB := hs.sysB.telemetry
+	// Combine only primary display fields safely without hiding per-lane truth.
+	primaryTel := telA
+	inJob := telA.InJobObject
+	if !hs.sysA.usable() && hs.sysB.usable() {
+		primaryTel = telB
+		inJob = telB.InJobObject
 	}
 	return HelperSessionSnapshot{
 		HelperID:         hs.id,
 		Platform:         hs.platform,
 		Runtime:          hs.runtime,
 		ProtocolVersion:  hs.protocolVersion,
-		Healthy:          hs.healthy,
+		Healthy:          hs.sysA.healthy || hs.sysB.healthy,
 		Consented:        hs.consented,
 		Eligible:         hs.eligible,
-		WorkerAttached:   hs.worker != nil || (hs.endpoint != "" && hs.relayAuth != ""),
+		WorkerAttached:   hs.sysA.usable() || hs.sysB.usable(),
+		SystemAActive:    hs.sysA.usable(),
+		SystemBActive:    hs.sysB.usable(),
 		InJobObject:      inJob,
-		PID:              tel.PID,
+		PID:              telA.PID,
+		SystemBPID:       telB.PID,
+		SystemACaps:      hs.sysA.caps,
+		SystemBCaps:      hs.sysB.caps,
 		AssignedSegments: hs.assignedSegments,
 		ActiveMovieID:    hs.activeMovieID,
 		LastHeartbeat:    hs.lastHeartbeat.Unix(),
-		Telemetry:        tel,
+		Telemetry:        primaryTel,
+		SystemBTelemetry: telB,
 	}
 }
 

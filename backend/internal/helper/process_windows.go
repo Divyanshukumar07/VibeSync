@@ -64,10 +64,16 @@ func minimalWorkerEnv() []string {
 	return env
 }
 
-// SpawnManagedWorker launches binPath, attaches ONLY the child process to limiter's
-// dedicated Windows Job Object, verifies kernel containment, and ONLY THEN delivers
-// the ephemeral worker secret over stdin (zero env/CLI secret exposure, zero work before limits).
+// SpawnManagedWorker launches binPath under strict fixed System A caps (20% / 1,024 MB / 50 Mbps).
 func SpawnManagedWorker(ctx context.Context, binPath string, caps ResourceCaps, cacheMiB int) (*ManagedWorker, error) {
+	return SpawnManagedWorkerWithMode(ctx, binPath, caps, cacheMiB, false)
+}
+
+// SpawnManagedWorkerWithMode launches binPath, attaches ONLY the child process to limiter's
+// dedicated Windows Job Object (System A fixed caps when systemB==false, or independent accepted
+// System B commitment when systemB==true per FR-174), verifies kernel containment, and ONLY THEN
+// delivers the ephemeral worker secret over stdin.
+func SpawnManagedWorkerWithMode(ctx context.Context, binPath string, caps ResourceCaps, cacheMiB int, systemB bool) (*ManagedWorker, error) {
 	if binPath == "" {
 		return nil, errors.New("helper worker binary path required")
 	}
@@ -84,8 +90,14 @@ func SpawnManagedWorker(ctx context.Context, binPath string, caps ResourceCaps, 
 	secret := base64.RawURLEncoding.EncodeToString(secBytes[:])
 
 	limiter := NewPlatformLimiter()
-	if err := limiter.ApplySystemACaps(caps); err != nil {
-		return nil, err
+	var capErr error
+	if systemB {
+		capErr = limiter.ApplySystemBCaps(caps)
+	} else {
+		capErr = limiter.ApplySystemACaps(caps)
+	}
+	if capErr != nil {
+		return nil, capErr
 	}
 
 	cmd := exec.Command(binPath,

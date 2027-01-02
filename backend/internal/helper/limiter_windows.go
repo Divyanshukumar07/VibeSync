@@ -48,13 +48,29 @@ func NewPlatformLimiter() *WindowsLimiter {
 	}
 }
 
-// ApplySystemACaps creates (if needed) and configures the dedicated helper-only Job Object.
+// ApplySystemACaps creates (if needed) and configures the dedicated helper-only Job Object
+// strictly within the fixed System A ceilings (20% CPU / 1,024 MB RAM / 50 Mbps).
 func (wl *WindowsLimiter) ApplySystemACaps(caps ResourceCaps) error {
 	if caps.MaxCPUPercent <= 0 || caps.MaxCPUPercent > SystemAMaxCPUPercent ||
 		caps.MaxRAMBytes <= 0 || caps.MaxRAMBytes > SystemAMaxRAMBytes ||
 		caps.MaxUploadMbps <= 0 || caps.MaxUploadMbps > SystemAMaxUploadMbps {
 		return ErrCapExceeded
 	}
+	return wl.applyJobCaps(caps)
+}
+
+// ApplySystemBCaps configures the dedicated helper-only Job Object using an explicitly
+// accepted System B commitment independent of System A ceilings (FR-174).
+func (wl *WindowsLimiter) ApplySystemBCaps(caps ResourceCaps) error {
+	if caps.MaxCPUPercent <= 0 || caps.MaxCPUPercent > 100 ||
+		caps.MaxRAMBytes <= 0 || caps.MaxRAMBytes > MaxSystemBRAMBytes ||
+		caps.MaxUploadMbps <= 0 || caps.MaxUploadMbps > MaxSystemBUploadMbps {
+		return ErrCapExceeded
+	}
+	return wl.applyJobCaps(caps)
+}
+
+func (wl *WindowsLimiter) applyJobCaps(caps ResourceCaps) error {
 	wl.mu.Lock()
 	defer wl.mu.Unlock()
 	if wl.job == 0 {

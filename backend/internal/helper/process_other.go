@@ -31,6 +31,10 @@ func SpawnManagedWorker(_ context.Context, _ string, _ ResourceCaps, _ int) (*Ma
 	return nil, errWorkerUnsupported
 }
 
+func SpawnManagedWorkerWithMode(_ context.Context, _ string, _ ResourceCaps, _ int, _ bool) (*ManagedWorker, error) {
+	return nil, errWorkerUnsupported
+}
+
 func (*ManagedWorker) PID() int                           { return 0 }
 func (*ManagedWorker) InJobObject() bool                  { return false }
 func (*ManagedWorker) Addr() string                       { return "" }

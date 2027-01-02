@@ -642,8 +642,13 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 		if p.Host {
 			forMember = ""
 		}
-		workersActive := s.helperSessions != nil && s.helperSessions.WorkersActive()
-		sb := s.systemB.SnapshotWithRuntime(s.systemAEnabled, s.systemAEnabled && workersActive, false, forMember)
+		var workersActive bool
+		var liveMap map[string]bool
+		if s.helperSessions != nil {
+			workersActive = s.helperSessions.SystemAWorkersActive()
+			liveMap = s.helperSessions.LiveSystemBWorkerMap()
+		}
+		sb := s.systemB.SnapshotWithRuntime(s.systemAEnabled, s.systemAEnabled && workersActive, liveMap, forMember)
 		if len(sb.SystemBTasks) > 0 || len(sb.Services) > 0 {
 			v.SystemB = &sb
 		}
