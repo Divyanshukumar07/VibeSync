@@ -1,10 +1,10 @@
 # VibeSync SRS v2.7.2 Implementation Tracker
 
 - **Branch**: `stable`
-- **Audited commit**: `09aec9c0a1654c940dc3fb902ad906f4876c90d8` (+ uncommitted Windows beta release-hardening sprint: packaging, FFmpeg inventory, updater & endurance audit)
+- **Audited commit**: `4ee3ab65c36a61904f57562b48262eec311c1faf` (`build: harden Windows installer and release packaging`, pushed to `origin/stable`) + uncommitted Phase 2–4 FFmpeg runtime packaging sprint (minimal LGPLv3 spec, `compat.ValidateRuntime`, opt-in `-FFmpegRuntimeDir`, clean-env simulation)
 - **Master specification**: `DOCUMENTATION/VibeSync_SRS_v2.7.2.docx` (`sha256: 227804cd72e9be77…`, byte-identical to untracked `DOCUMENTATION/VibeSync_SRS_v2.7.2 Master.docx`)
 - **Scope**: All **459** requirements — `FR-001..220` (`220`), `NFR-001..064` (`64`), `BR-001..047` (`47`), `AC-001..128` (`128`)
-- **Audit type**: Baseline audit on `e1b16e3`, updated through `09aec9c` and uncommitted release-hardening sprint (no FR status inflation)
+- **Audit type**: Baseline audit on `e1b16e3`, updated through `4ee3ab6` and uncommitted Phase 2–4 FFmpeg runtime packaging sprint (zero status inflation)
 
 ## Summary Counts & Completion Percentages
 
@@ -15,7 +15,7 @@
 | `PARTIALLY_IMPLEMENTED` | 28 | 6.1% | 10 | 5 | 2 | 11 |
 | `NOT_IMPLEMENTED` | 32 | 7.0% | 1 | 12 | 4 | 15 |
 | `BLOCKED` | 1 | 0.2% | 0 | 0 | 0 | 1 |
-| `NOT_APPLICABLE` | 0 | 0.0% | 0 | 0 | 0 | 0 | 0.0% | 0 | 0 | 0 | 0 | 0.0% | 0 | 0 | 0 | 0 | 0.0% | 0 | 0 | 0 | 0 | 0.0% | 0 | 0 | 0 | 0 | 0.0% | 0 | 0 | 0 | 0 |
+| `NOT_APPLICABLE` | 0 | 0.0% | 0 | 0 | 0 | 0 |
 
 - **Strict Completion (`IMPLEMENTED_AND_TESTED / 459`)**: **278 / 459 = 60.6%**
 - **Implementation Progress — Code Complete (`(IMPLEMENTED_AND_TESTED + IMPLEMENTED_BUT_NOT_FULLY_TESTED) / 459`)**: **398 / 459 = 86.7%** *(incl. `[Proposed]` `FR-055` & `FR-073` — engineering progress, not formal Confirmed approval)*
@@ -27,6 +27,7 @@
 
 ## Test Evidence Legend
 
+- **Executed on `4ee3ab6` + uncommitted Phase 2–4 FFmpeg runtime packaging sprint** (`compat.ValidateRuntime` fail-closed startup check, `scripts/build-ffmpeg-lgpl.sh`, `DOCUMENTATION/FFMPEG_PACKAGING.md`, opt-in `-FFmpegRuntimeDir` in `build-installer.ps1` / `VibeSync.iss`, `verify_clean_runtime.cjs`; **zero SRS status changes**): `npm.cmd --prefix frontend test` (`110/110`, `903.2617ms`), `tsc --noEmit && vite build` (`414ms`), `scripts\build.ps1 -TestDesktop` (`0`, `-trimpath` verified), `go -C backend vet ./...` (`0`), Go `-race` (`compat` `18.170s`, `room` `3.805s`, `server` `28.428s`, `helper` `2.727s`, `updater` `20.911s`, `version` `1.683s`, `desktop` `29.360s`, `secure` `26.694s` rerun clean after transient parallel-load deadline flake on `TestCloudflarePresentCleanUpConcurrentDuplicatesAndSafety` which passed `0.27s` standalone), `verify_clean_runtime.cjs` (`11/11` PASS, simulated clean-env outside repo with Windows-only `PATH` & `VIBESYNC_FFMPEG_DIR` unset — **not** a clean Windows VM), `ISCC.exe 6.7.3` unsigned dev installers in scratch (unbundled default `22,825,461` B, `SHA256: e4112aa37ab9039d4c721d9c9ee0797c3f16fdc348e1a4286dc108a6f9e4c1d4`; opt-in dev FFmpeg staging `74,510,310` B, `SHA256: b2cfb75848bec4963f426b629060994511d0512512c5fef513cbbd83440e8bef`, `NOT CLEARED FOR PUBLIC REDISTRIBUTION`), all **15/15** E2E suites PASS (`FFMPEG_SPRINT_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`).
 - **Executed on `09aec9c` + uncommitted release-hardening sprint (packaging `-version`, fail-closed staging check, `CloseApplicationsFilter=*.exe`, `-trimpath`)**: `npm.cmd --prefix frontend test` (`110/110`, `1148.24ms`), `go -C backend vet ./...` (`0`), Go `-race` (`GO_RACE_RC=0`: `desktop` `17.669s`, `version` `1.419s`, `helper`/`room`/`server`/`updater`/`secure` cached pass; `updater` explicit `-race` `8.958s`, 16/16), `scripts\build.ps1 -TestDesktop` (`486ms`, 4 binaries, `HELPER_VERSION=0.1.0`), real Inno Setup 6.7.3 unsigned dev installer (`VibeSync-Setup-0.1.0-windows-amd64.exe`, `22824430` B, `SHA256: 2917f808c636f8dfc3b0d834e950b060d8218358f89588312c527b4c39215a75`, `9.578s`), all **15/15** E2E suites PASS (`REL_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`).
 - **Executed on `9cc276d` + uncommitted Phase 3 hardening (`[Open] FR-057`, `FR-175`, `FR-180`, `FR-187`, `FR-205`, `CHUNK-HIGH-1` lane-bound token fix)**: `npm.cmd --prefix frontend test` (`110/110`, `1007.68ms`), `scripts\build.ps1 -TestDesktop` (`tsc --noEmit && vite build` `384ms`, 4 binaries), `go -C backend vet ./...` (`0`), Go `-race` (`room` `2.923s`, `server` `15.319s`, `desktop` all existing + `TestPhase3ChunkIsolationMultiAudioAuthorityAndCleanup` PASS `3.325s` emitting `PHASE3_HARDENING_PASS multiAudio=true mediaPerm403=true laneBound403=true hostOnly403=true crashFallback200=true roomEndClean=true`), all **15/15** E2E suites PASS (`P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`).
 - **Executed on `5eb9d5b` + uncommitted Phase 3 (`FR-064`, `FR-068`, `FR-069`, `FR-070`, `[Proposed] FR-073`)**: `npm.cmd --prefix frontend test` (`110/110`, `2759.24ms`), `scripts\build.ps1 -TestDesktop` (`tsc --noEmit && vite build` `801ms`, 4 binaries), `go -C backend vet ./...` (`0`), Go `-race` (`helper` `4.001s`, `room` `5.711s`, `server` `23.743s` incl. `HTTPS_HELPER_PROXY_PASS`, `INTEGRATED_DUAL_HELPER_PASS`, `REAL_HELPER_RELAY_PASS`, `desktop` all passing + `TestPhase3NativeEligibilityPriorTaskAndStayInRoom` PASS `5.223s` emitting `PHASE3_FR064_FR068_FR069_FR070_FR073_PASS bytes=34761 sha=8d8eff7c1463 priorTaskIsolated=true browserForge403=true guestHidden=true rejectSafe=true discCleared=true stayedInRoom=true`), all **15/15** E2E suites PASS (`P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`).

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -105,24 +106,149 @@ func regularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular() && !isReparsePoint(path)
 }
 
-// Open locates a verified absolute FFmpeg/FFprobe pair without searching PATH.
+const (
+	minAVFormatMajor     = 60 // FFmpeg 6.1+ (libavformat >= 60.16) provides -readrate_initial_burst
+	minAVFormatMinorAt60 = 16
+	versionProbeTimeout  = 2 * time.Second
+	versionProbeMaxBytes = 8 * 1024
+)
+
+// RuntimeInfo describes a validated FFmpeg/FFprobe binary pair.
+type RuntimeInfo struct {
+	FFmpegVersion  string
+	FFprobeVersion string
+	AVFormatMajor  int
+	AVFormatMinor  int
+}
+
+var avformatVersionRe = regexp.MustCompile(`(?m)^libavformat\s+(\d+)\.\s*(\d+)\.\d+`)
+
+func parseToolVersion(tool, raw string) (version string, avfMajor, avfMinor int, err error) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	if len(lines) == 0 {
+		return "", 0, 0, fmt.Errorf("%s returned empty version output", tool)
+	}
+	prefix := tool + " version "
+	first := strings.TrimSpace(lines[0])
+	if !strings.HasPrefix(first, prefix) {
+		return "", 0, 0, fmt.Errorf("%s version header invalid", tool)
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(first, prefix))
+	if fields := strings.Fields(rest); len(fields) > 0 {
+		version = fields[0]
+	}
+	m := avformatVersionRe.FindStringSubmatch(raw)
+	if m == nil {
+		return "", 0, 0, fmt.Errorf("%s version output missing libavformat version", tool)
+	}
+	avfMajor, err = strconv.Atoi(m[1])
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("%s invalid libavformat major version", tool)
+	}
+	avfMinor, err = strconv.Atoi(m[2])
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("%s invalid libavformat minor version", tool)
+	}
+	return version, avfMajor, avfMinor, nil
+}
+
+func probeToolVersion(path, tool string) (version string, avfMajor, avfMinor int, err error) {
+	if !regularFile(path) {
+		return "", 0, 0, fmt.Errorf("%s missing or not a regular file", tool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "-hide_banner", "-version")
+	hideWindow(cmd)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return "", 0, 0, fmt.Errorf("%s failed to launch: %w", tool, err)
+	}
+	if err := cmd.Wait(); err != nil {
+		return "", 0, 0, fmt.Errorf("%s exited with error: %w", tool, err)
+	}
+	data := out.Bytes()
+	if len(data) > versionProbeMaxBytes {
+		data = data[:versionProbeMaxBytes]
+	}
+	return parseToolVersion(tool, string(data))
+}
+
+// ValidateRuntime verifies that both ffmpeg and ffprobe exist as regular non-reparse
+// files, execute cleanly, report compatible libavformat versions (>= 60.16, FFmpeg 6.1+),
+// and share the same libavformat major version.
+func ValidateRuntime(ffmpeg, ffprobe string) (RuntimeInfo, error) {
+	ffVer, ffMaj, ffMin, err := probeToolVersion(ffmpeg, "ffmpeg")
+	if err != nil {
+		return RuntimeInfo{}, err
+	}
+	if ffMaj < minAVFormatMajor || (ffMaj == minAVFormatMajor && ffMin < minAVFormatMinorAt60) {
+		return RuntimeInfo{}, fmt.Errorf("ffmpeg version %s (libavformat %d.%d) is older than required FFmpeg 6.1 (libavformat >= 60.16)", ffVer, ffMaj, ffMin)
+	}
+	fpVer, fpMaj, _, err := probeToolVersion(ffprobe, "ffprobe")
+	if err != nil {
+		return RuntimeInfo{}, err
+	}
+	if fpMaj != ffMaj {
+		return RuntimeInfo{}, fmt.Errorf("ffmpeg/ffprobe libavformat major mismatch: %d vs %d", ffMaj, fpMaj)
+	}
+	return RuntimeInfo{
+		FFmpegVersion:  ffVer,
+		FFprobeVersion: fpVer,
+		AVFormatMajor:  ffMaj,
+		AVFormatMinor:  ffMin,
+	}, nil
+}
+
+// Open locates and validates an absolute FFmpeg/FFprobe pair without searching PATH.
 // In dev/test builds, VIBESYNC_FFMPEG_DIR may point to the directory containing
 // ffmpeg.exe and ffprobe.exe (or its bin/ subdirectory). In packaged builds,
 // <exeDir>/runtime/ffmpeg is checked.
 func Open() *Engine {
-	var candidates []string
-	if env := strings.TrimSpace(os.Getenv("VIBESYNC_FFMPEG_DIR")); env != "" && filepath.IsAbs(env) {
-		candidates = append(candidates, env, filepath.Join(env, "bin"))
-	}
-	if exe, err := os.Executable(); err == nil {
-		base := filepath.Dir(exe)
-		candidates = append(candidates, filepath.Join(base, "runtime", "ffmpeg"), filepath.Join(base, "runtime", "ffmpeg", "bin"))
-	}
-	for _, dir := range candidates {
+	openCandidate := func(dir string) (found bool, eng *Engine) {
 		ff := filepath.Join(dir, exeName("ffmpeg"))
 		fp := filepath.Join(dir, exeName("ffprobe"))
-		if regularFile(ff) && regularFile(fp) {
-			return openPaths(ff, fp)
+		hasFF := regularFile(ff)
+		hasFP := regularFile(fp)
+		if !hasFF && !hasFP {
+			return false, nil
+		}
+		if !hasFF || !hasFP {
+			log.Printf("compat: incomplete FFmpeg runtime in %s (need both %s and %s)", dir, exeName("ffmpeg"), exeName("ffprobe"))
+			return true, nil
+		}
+		if _, err := ValidateRuntime(ff, fp); err != nil {
+			log.Printf("compat: rejected FFmpeg runtime in %s: %v", dir, err)
+			return true, nil
+		}
+		return true, openPaths(ff, fp)
+	}
+
+	if env := strings.TrimSpace(os.Getenv("VIBESYNC_FFMPEG_DIR")); env != "" {
+		if !filepath.IsAbs(env) {
+			log.Printf("compat: ignoring non-absolute VIBESYNC_FFMPEG_DIR")
+			return nil
+		}
+		for _, dir := range []string{env, filepath.Join(env, "bin")} {
+			if found, eng := openCandidate(dir); found {
+				return eng
+			}
+		}
+		log.Printf("compat: no FFmpeg runtime found in VIBESYNC_FFMPEG_DIR=%s", env)
+		return nil
+	}
+
+	if exe, err := os.Executable(); err == nil {
+		base := filepath.Dir(exe)
+		for _, dir := range []string{
+			filepath.Join(base, "runtime", "ffmpeg"),
+			filepath.Join(base, "runtime", "ffmpeg", "bin"),
+		} {
+			if found, eng := openCandidate(dir); found {
+				return eng
+			}
 		}
 	}
 	return nil

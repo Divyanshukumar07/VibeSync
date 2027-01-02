@@ -4,6 +4,7 @@ param(
     [string]$Channel = 'stable',
     [string]$PublicKeysFile = '',
     [string]$OutputDir = '',
+    [string]$FFmpegRuntimeDir = '',
     [switch]$Sign,
     [string]$SignCertPath = '',
     [string]$SignTimestampUrl = 'http://timestamp.digicert.com',
@@ -67,14 +68,134 @@ Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-ldflags', "-H
 # supervisor sets HideWindow: true so no console window flashes on Windows.
 Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-ldflags', $LdFlagsBase, '-o', $WorkerExe, './cmd/vibesync-helper')
 
+$IncludeFFmpeg = $false
+$FFmpegDevWarning = ''
+$FFmpegSummary = 'not bundled'
+
+function Test-ReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return $false }
+    return [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-FFmpegAVFormatVersion([string]$ExePath, [string]$ToolName) {
+    $out = (& $ExePath -hide_banner -version 2>&1) | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "FFmpeg runtime validation failed: $ToolName exited with code $LASTEXITCODE ($ExePath)"
+    }
+    $first = (($out -split "\r?\n") | Select-Object -First 1).Trim()
+    if ($first -notlike "$ToolName version *") {
+        throw "FFmpeg runtime validation failed: unexpected $ToolName version header '$first'"
+    }
+    if ($out -notmatch '(?m)^libavformat\s+(\d+)\.\s*(\d+)\.\d+') {
+        throw "FFmpeg runtime validation failed: $ToolName output missing libavformat version"
+    }
+    $maj = [int]$Matches[1]
+    $min = [int]$Matches[2]
+    $ver = ($first.Substring(("$ToolName version ").Length).Trim() -split '\s+')[0]
+    return [pscustomobject]@{ Version = $ver; Major = $maj; Minor = $min }
+}
+
+if ($FFmpegRuntimeDir) {
+    if (-not (Test-Path -LiteralPath $FFmpegRuntimeDir)) {
+        throw "FFmpegRuntimeDir does not exist: $FFmpegRuntimeDir"
+    }
+    $ResolvedFFRoot = (Resolve-Path -LiteralPath $FFmpegRuntimeDir).Path
+    if (Test-ReparsePoint $ResolvedFFRoot) {
+        throw "Refusing reparse point FFmpegRuntimeDir: $ResolvedFFRoot"
+    }
+    $FFBinDir = $ResolvedFFRoot
+    if (-not (Test-Path -LiteralPath (Join-Path $FFBinDir 'ffmpeg.exe')) -and (Test-Path -LiteralPath (Join-Path $ResolvedFFRoot 'bin\ffmpeg.exe'))) {
+        $FFBinDir = Join-Path $ResolvedFFRoot 'bin'
+    }
+    if (Test-ReparsePoint $FFBinDir) {
+        throw "Refusing reparse point FFmpeg bin dir: $FFBinDir"
+    }
+    $SrcFFmpeg = Join-Path $FFBinDir 'ffmpeg.exe'
+    $SrcFFprobe = Join-Path $FFBinDir 'ffprobe.exe'
+    foreach ($ReqExe in @($SrcFFmpeg, $SrcFFprobe)) {
+        if (-not (Test-Path -LiteralPath $ReqExe) -or (Test-ReparsePoint $ReqExe) -or (Get-Item -LiteralPath $ReqExe).Length -le 0) {
+            throw "Required FFmpeg runtime executable missing, empty, or reparse point: $ReqExe"
+        }
+    }
+    $FFInfo = Get-FFmpegAVFormatVersion $SrcFFmpeg 'ffmpeg'
+    $FPInfo = Get-FFmpegAVFormatVersion $SrcFFprobe 'ffprobe'
+    if ($FFInfo.Major -lt 60 -or ($FFInfo.Major -eq 60 -and $FFInfo.Minor -lt 16)) {
+        throw "FFmpeg runtime $($FFInfo.Version) (libavformat $($FFInfo.Major).$($FFInfo.Minor)) is older than required FFmpeg 6.1 (libavformat >= 60.16)."
+    }
+    if ($FFInfo.Major -ne $FPInfo.Major) {
+        throw "FFmpeg/FFprobe libavformat major mismatch: $($FFInfo.Major) vs $($FPInfo.Major)"
+    }
+
+    # Require at least one LICENSE* or COPYING* file in runtime dir or parent.
+    $LicenseCandidates = @()
+    foreach ($SearchDir in @($FFBinDir, $ResolvedFFRoot)) {
+        $LicenseCandidates += Get-ChildItem -LiteralPath $SearchDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|BUILD_CONFIG|SHA256SUMS)' }
+    }
+    $LicenseFiles = $LicenseCandidates | Sort-Object FullName -Unique
+    if (-not ($LicenseFiles | Where-Object { $_.Name -match '^(LICENSE|COPYING)' })) {
+        throw "Refusing to bundle FFmpeg runtime without LICENSE* or COPYING* notice file in $ResolvedFFRoot"
+    }
+
+    $DestFFDir = Join-Path $StageDir 'runtime\ffmpeg'
+    New-Item -ItemType Directory -Force -Path $DestFFDir | Out-Null
+    Copy-Item -LiteralPath $SrcFFmpeg -Destination (Join-Path $DestFFDir 'ffmpeg.exe') -Force
+    Copy-Item -LiteralPath $SrcFFprobe -Destination (Join-Path $DestFFDir 'ffprobe.exe') -Force
+    Get-ChildItem -LiteralPath $FFBinDir -Filter '*.dll' -File | ForEach-Object {
+        if (Test-ReparsePoint $_.FullName) { throw "Refusing reparse point DLL: $($_.FullName)" }
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DestFFDir $_.Name) -Force
+    }
+    foreach ($Lic in $LicenseFiles) {
+        if (Test-ReparsePoint $Lic.FullName) { throw "Refusing reparse point notice: $($_.FullName)" }
+        Copy-Item -LiteralPath $Lic.FullName -Destination (Join-Path $DestFFDir $Lic.Name) -Force
+    }
+    if (Test-Path -LiteralPath (Join-Path $DestFFDir 'ffplay.exe')) {
+        throw 'ffplay.exe must not be staged in runtime\ffmpeg.'
+    }
+
+    # Re-run staged executables with Windows-only PATH to prove zero missing DLLs or PATH leaks.
+    $OrigPath = $env:PATH
+    try {
+        $env:PATH = 'C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem'
+        $null = Get-FFmpegAVFormatVersion (Join-Path $DestFFDir 'ffmpeg.exe') 'ffmpeg'
+        $null = Get-FFmpegAVFormatVersion (Join-Path $DestFFDir 'ffprobe.exe') 'ffprobe'
+    } finally {
+        $env:PATH = $OrigPath
+    }
+
+    # Distinguish the minimal build spec from an unreviewed dev bundle; neither skips legal/patent review.
+    $BuildCfgPath = Join-Path $DestFFDir 'BUILD_CONFIG.txt'
+    $IsMinimalBuild = $false
+    if (Test-Path -LiteralPath $BuildCfgPath) {
+        $CfgRaw = Get-Content -LiteralPath $BuildCfgPath -Raw
+        if ($CfgRaw -match 'vibesync-lgpl') { $IsMinimalBuild = $true }
+    }
+    if (-not $IsMinimalBuild) {
+        $FFmpegDevWarning = "WARNING: Bundled FFmpeg runtime ($($FFInfo.Version)) is an UNREVIEWED DEV/TEST STAGING runtime — NOT cleared for public redistribution! Complete minimal LGPLv3 build, source offer, and patent review first."
+        Write-Host $FFmpegDevWarning
+        $FFmpegSummary = "DEV/TEST STAGING ONLY ($($FFInfo.Version), libavformat $($FFInfo.Major).$($FFInfo.Minor)) — NOT CLEARED FOR PUBLIC REDISTRIBUTION"
+    } else {
+        $FFmpegSummary = "minimal LGPLv3 build ($($FFInfo.Version), libavformat $($FFInfo.Major).$($FFInfo.Minor)) — legal/source-offer/patent review still required before public release"
+    }
+
+    $RuntimeHashes = Get-ChildItem -LiteralPath $DestFFDir -File | Sort-Object Name | ForEach-Object {
+        $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$h  $($_.Name)"
+    }
+    $RuntimeHashes | Set-Content -LiteralPath (Join-Path $DestFFDir 'RUNTIME_SHA256SUMS.txt') -Encoding ASCII
+    $IncludeFFmpeg = $true
+    Write-Host "Validated & staged FFmpeg runtime: $FFmpegSummary ($((Get-ChildItem -LiteralPath $DestFFDir -File).Count) files)"
+}
+
 $NoticeText = @"
 VibeSync $Version (Windows amd64)
 
-FFmpeg notice:
-This installer does NOT bundle FFmpeg binaries. Development audio-compatibility
-testing uses an external checksum-verified LGPLv3 FFmpeg build kept outside the
-repository. See DOCUMENTATION/MILESTONE_3D_2B.md for the minimal LGPLv3
-redistribution plan and open codec/patent obligations before bundling FFmpeg.
+FFmpeg runtime status: $FFmpegSummary
+$FFmpegDevWarning
+For exact FFmpeg runtime requirements, minimal LGPLv3 reproducible build script
+(scripts/build-ffmpeg-lgpl.sh), licensing obligations, and open codec/patent
+review items, see DOCUMENTATION/FFMPEG_PACKAGING.md.
 "@
 Set-Content -LiteralPath (Join-Path $StageDir 'NOTICE.txt') -Value $NoticeText -Encoding UTF8
 
@@ -131,7 +252,12 @@ if (-not $Iscc) {
 }
 
 $InstallerBase = "VibeSync-Setup-$Version-windows-amd64"
-Invoke-VibeBuildStep $Iscc @("/DAppVersion=$Version", "/DSourceDir=$StageDir", "/DOutputDir=$OutputDir", "/DOutputBaseFilename=$InstallerBase", (Join-Path $PSScriptRoot 'windows\VibeSync.iss'))
+$IsccArgs = @("/DAppVersion=$Version", "/DSourceDir=$StageDir", "/DOutputDir=$OutputDir", "/DOutputBaseFilename=$InstallerBase")
+if ($IncludeFFmpeg) {
+    $IsccArgs += '/DIncludeFFmpeg=1'
+}
+$IsccArgs += (Join-Path $PSScriptRoot 'windows\VibeSync.iss')
+Invoke-VibeBuildStep $Iscc $IsccArgs
 $InstallerPath = Join-Path $OutputDir "$InstallerBase.exe"
 if ($Sign) {
     Invoke-AuthenticodeSign $InstallerPath
@@ -143,3 +269,9 @@ Write-Host "Built installer: $InstallerPath"
 Write-Host "SizeBytes: $Size"
 Write-Host "SHA256: $Hash"
 "$Hash  $InstallerBase.exe" | Set-Content -LiteralPath (Join-Path $OutputDir 'SHA256SUMS.txt') -Encoding ASCII
+$Inventory = Get-ChildItem -LiteralPath $StageDir -File -Recurse | Sort-Object FullName | ForEach-Object {
+    $rel = $_.FullName.Substring($StageDir.Length).TrimStart('\', '/')
+    $fh = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$fh  $($_.Length)  $rel"
+}
+$Inventory | Set-Content -LiteralPath (Join-Path $OutputDir 'ARTIFACT_INVENTORY.txt') -Encoding ASCII

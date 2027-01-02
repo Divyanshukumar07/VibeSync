@@ -57,6 +57,9 @@ Source: "{#SourceDir}\VibeSync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\vibesync-updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\vibesync-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+#ifdef IncludeFFmpeg
+Source: "{#SourceDir}\runtime\ffmpeg\*"; DestDir: "{app}\runtime\ffmpeg"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 
 [Icons]
 Name: "{autoprograms}\VibeSync"; Filename: "{app}\VibeSync.exe"
