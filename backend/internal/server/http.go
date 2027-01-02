@@ -73,6 +73,18 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		}
 		respond(w, 200, a.rooms.Compat.Stats())
 	})
+	mux.HandleFunc("GET /api/helper/catalog", func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		cat, err := a.rooms.SnapshotSegmentCatalog(owner(r))
+		if err != nil {
+			fail(w, 403, err)
+			return
+		}
+		respond(w, 200, cat)
+	})
 	mux.HandleFunc("POST /api/cache/limit", func(w http.ResponseWriter, r *http.Request) {
 		if !a.rooms.IsOwner(owner(r)) {
 			fail(w, 403, room.ErrDenied)
@@ -151,7 +163,7 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		if !a.localRequest(r) || (r.TLS != nil && !isGuestHTTPSPath(r.URL.Path)) ||
 			(r.Method == "POST" && !sameOrigin(r)) ||
 			((r.URL.Path == "/api/live" || r.URL.Path == "/api/probe") && (!sameOrigin(r) || !sameOriginRead(r))) ||
-			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/secure/") || strings.HasPrefix(r.URL.Path, "/api/update/") || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
+			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/helper/") || strings.HasPrefix(r.URL.Path, "/api/secure/") || strings.HasPrefix(r.URL.Path, "/api/update/") || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
 			fail(w, 403, room.ErrDenied)
 			return
 		}
@@ -161,6 +173,8 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 				category = "host-admin"
 			} else if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
 				category, maximum = "entry", 20
+			} else if strings.HasPrefix(r.URL.Path, "/api/helper/") {
+				category, maximum = "helper-catalog", 60
 			} else if strings.HasPrefix(r.URL.Path, "/api/update/pair/request") {
 				category, maximum = "pair", 10
 			} else if strings.HasPrefix(r.URL.Path, "/api/update/peer/") {

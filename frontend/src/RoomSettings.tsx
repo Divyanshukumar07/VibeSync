@@ -208,6 +208,19 @@ export function RoomSettingsPanel({
           <input type="checkbox" checked={view.chat?.enabled !== false} disabled={disabled}
             onChange={e => onSendPlayback({ action: 'chat-all', allowed: e.target.checked })} />
         </label>
+        <label className="approval">
+          <span>
+            System A Automatic Movie Helpers
+            <small data-testid="system-a-status">
+              {view.systemAEnabled
+                ? 'Host policy ON — multi-PC relay workers are not active in this build (policy & idle gate only).'
+                : 'OFF by default — participation alone never starts movie-relay jobs.'}
+            </small>
+          </span>
+          <input type="checkbox" role="switch" aria-label="System A Automatic Movie Helpers" data-testid="system-a-toggle"
+            checked={!!view.systemAEnabled} disabled={disabled}
+            onChange={e => onSendPlayback({ action: 'system-a', enabled: e.target.checked })} />
+        </label>
       </section>}
 
       <section className="settings-section" aria-label="Media Permissions">
@@ -249,6 +262,9 @@ export function RoomSettingsPanel({
             ? 'Room policy only (not DRM). Available audio and subtitle options depend on tracks inside the movie.'
             : `Active policy: ${mediaPermissionLabel(view.mediaPermissions)} (managed by the host).`}
         </p>
+        {!session.host && <p className="settings-note" data-testid="system-a-guest-status">
+          Automatic Movie Helpers (System A): {view.systemAEnabled ? 'Host policy ON (no relay workers active in this build)' : 'OFF (default, host-only)'}.
+        </p>}
       </section>
 
       <section className="settings-section" aria-label="Members">

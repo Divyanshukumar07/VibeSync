@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 	"vibesync/internal/compat"
+	"vibesync/internal/helper"
 	"vibesync/internal/logs"
 )
 
@@ -46,6 +47,7 @@ type View struct {
 	Voice            *VoiceState      `json:"voice,omitempty"`
 	Camera           *CameraState     `json:"camera,omitempty"`
 	MediaPermissions MediaPermissions `json:"mediaPermissions,omitempty"`
+	SystemAEnabled   bool             `json:"systemAEnabled,omitempty"`
 	Movie            *Movie           `json:"movie,omitempty"`
 	Status           string           `json:"status"`
 	Self             string           `json:"self,omitempty"`
@@ -63,6 +65,7 @@ type Command struct {
 	ID       string           `json:"id"`
 	Approval *bool            `json:"approval"`
 	Locked   *bool            `json:"locked,omitempty"`
+	Enabled  *bool            `json:"enabled,omitempty"`
 	Mode     MediaPermissions `json:"mode,omitempty"`
 }
 
@@ -104,6 +107,9 @@ type Store struct {
 	micDisabled     bool
 	camDisabled     bool
 	mediaMode       MediaPermissions
+	systemAEnabled  bool
+	helperEpoch     uint64
+	helperSigner    *helper.TokenSigner
 	subs            []*Subscription
 	playback        Playback
 	controlEveryone bool
@@ -181,7 +187,13 @@ func (s *Store) Create(name string, approval bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.code, s.approval, s.mediaMode, s.people = newCode(), approval, MediaSubtitlesOnly, []*participant{p}
+	signer, err := helper.NewTokenSigner()
+	if err != nil {
+		return "", err
+	}
+	s.code, s.approval, s.mediaMode, s.systemAEnabled, s.people = newCode(), approval, MediaSubtitlesOnly, false, []*participant{p}
+	s.helperEpoch++
+	s.helperSigner = signer
 	s.Record(logs.RoomCreated)
 	s.notify()
 	return p.token, nil
@@ -303,6 +315,9 @@ func (s *Store) Admin(token string, c Command) error {
 		s.micDisabled = false
 		s.camDisabled = false
 		s.mediaMode = MediaSubtitlesOnly
+		s.systemAEnabled = false
+		s.helperSigner = nil
+		s.helperEpoch++
 		s.subs = nil
 		s.playback = Playback{}
 		s.controlEveryone = false
@@ -355,6 +370,12 @@ func (s *Store) Admin(token string, c Command) error {
 		return ErrRequest
 	case "media-mode":
 		return s.setMediaModeLocked(c.Mode)
+	case "system-a":
+		if c.Enabled == nil {
+			return ErrAction
+		}
+		s.setSystemAEnabledLocked(*c.Enabled)
+		return nil
 	case "default-audio":
 		return s.setDefaultAudioLocked(c.MovieID, c.ID)
 	case "accept", "reject":
@@ -394,6 +415,9 @@ func (s *Store) CloseForShutdown() {
 	s.chatDisabled = false
 	s.micDisabled = false
 	s.camDisabled = false
+	s.systemAEnabled = false
+	s.helperSigner = nil
+	s.helperEpoch++
 	s.subs = nil
 	s.playback = Playback{}
 	s.controlEveryone = false
@@ -538,6 +562,7 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 	v.Voice = &VoiceState{Enabled: !s.micDisabled, CanSend: s.canMicSend(p), CanReceive: s.canMicReceive(p)}
 	v.Camera = &CameraState{Enabled: !s.camDisabled, CanSend: s.canCamSend(p), CanReceive: s.canCamReceive(p)}
 	v.MediaPermissions = s.effectiveMediaMode()
+	v.SystemAEnabled = s.systemAEnabled
 	for _, other := range s.people {
 		if other.status == "admitted" && other.Online && other.micActive && s.canMicSend(other) {
 			v.Voice.Active = append(v.Voice.Active, other.ID)

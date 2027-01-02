@@ -89,6 +89,7 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		Position  *float64        `json:"position,omitempty"`
 		ID        string          `json:"id,omitempty"`
 		Allowed   *bool           `json:"allowed,omitempty"`
+		Enabled   *bool           `json:"enabled,omitempty"`
 		Text      string          `json:"text,omitempty"`
 		Active    *bool           `json:"active,omitempty"`
 		To        string          `json:"to,omitempty"`
@@ -179,6 +180,11 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				_ = a.limits.allow(ip, "media-perm", 120, time.Now()) && sub.ApplyMediaPermissions(room.MediaPermissions(cmd.Mode)) == nil
+			case "system-a":
+				if !sub.IsHost() {
+					continue
+				}
+				_ = a.limits.allow(ip, "system-a-perm", 120, time.Now()) && sub.ApplySystemA(cmd.Enabled) == nil
 			case "voice-state":
 				ack := voiceAcknowledgment{ID: cmd.RequestID}
 				if cmd.Active == nil {

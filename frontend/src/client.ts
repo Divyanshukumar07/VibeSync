@@ -83,6 +83,7 @@ export type View = {
   voice?: VoiceState
   camera?: CameraState
   mediaPermissions?: MediaPermissions
+  systemAEnabled?: boolean
   movie?: { id: string; name: string; size: number; type: string; tracks?: string[]; compat?: MovieCompat; subtitles?: SubtitleTrack[] }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected' | 'kicked'
   self?: string
@@ -96,6 +97,7 @@ export type View = {
 export type PlaybackCommand =
   | { action: 'play' | 'pause' | 'toggle' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
   | { action: 'control-all' | 'chat-all' | 'voice-all' | 'camera-all'; allowed: boolean }
+  | { action: 'system-a'; enabled: boolean }
   | { action: 'media-mode'; mode: MediaPermissions }
   | { action: 'default-audio'; movieId: string; id: string }
   | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive' | 'camera-member' | 'camera-receive'; id: string; allowed: boolean | null }
