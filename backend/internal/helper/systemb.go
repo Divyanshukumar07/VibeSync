@@ -325,15 +325,15 @@ func (m *SystemBManager) RespondTask(actorID, taskID string, accept bool, now ti
 		t.AcceptedCommitment = t.Commitment
 		hasExec := false
 		for _, sc := range t.Scopes {
-			if isRelayScope(sc) {
+			if isExecutableSystemBScope(sc) {
 				hasExec = true
 				break
 			}
 		}
 		if hasExec {
-			t.Notice = "Accepted; eligible for native helper movie/audio relay execution."
+			t.Notice = "Accepted; eligible for native helper movie/audio relay and chat digest verification (direct host delivers chat to recipients)."
 		} else {
-			t.Notice = "Accepted; control-plane only (camera/mic/FFmpeg/chat forwarder workers not yet implemented)."
+			t.Notice = "Accepted; control-plane only (camera/mic/FFmpeg forwarder workers not yet implemented)."
 		}
 		for _, sc := range t.Scopes {
 			delete(m.services, sc)
@@ -559,10 +559,72 @@ func (m *SystemBManager) OnMemberRemoved(helperID, reason string, now time.Time)
 	}
 }
 
-// isRelayScope reports whether scope can genuinely be executed by vibesync-helper.exe today.
-// camera-forward, mic-forward, ffmpeg-compat, and chat-delivery remain control-plane/notice only.
+// isExecutableSystemBScope reports whether scope runs inside vibesync-helper.exe today
+// (movie/audio relay and digest-sealed chat delivery). camera-forward, mic-forward, and
+// ffmpeg-compat remain explicit control-plane/notice-only scopes until safe media workers exist.
 func isRelayScope(sc ServiceScope) bool {
 	return sc == ScopeMovieRelay || sc == ScopeFullMovieRelay || sc == ScopePartialMovieRelay || sc == ScopeAudioRelay
+}
+
+func isExecutableSystemBScope(sc ServiceScope) bool {
+	return isRelayScope(sc) || sc == ScopeChatDelivery
+}
+
+// HasAcceptedChatScope reports whether helperID has an explicitly accepted chat-delivery task.
+func (m *SystemBManager) HasAcceptedChatScope(helperID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.HelperID == helperID && t.Status == StatusAccepted && hasScope(t.Scopes, ScopeChatDelivery) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAnyAcceptedChat reports whether any participant has an accepted chat-delivery task.
+func (m *SystemBManager) HasAnyAcceptedChat() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.Status == StatusAccepted && hasScope(t.Scopes, ScopeChatDelivery) {
+			return true
+		}
+	}
+	return false
+}
+
+// ChatShareWeight returns the normalized percentage weight (0..100) for helperID's accepted
+// chat-delivery share (driving real Equal/Custom distribution, FR-049, FR-172).
+func (m *SystemBManager) ChatShareWeight(helperID string) float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	best := 0.0
+	for _, t := range m.tasks {
+		if t.HelperID == helperID && t.Status == StatusAccepted && hasScope(t.Scopes, ScopeChatDelivery) {
+			if pct := t.ScopeSharesPct[string(ScopeChatDelivery)]; pct > best {
+				best = pct
+			}
+		}
+	}
+	return best
+}
+
+// HasAcceptedExecutableScope reports whether helperID has any accepted relay or chat-delivery task.
+func (m *SystemBManager) HasAcceptedExecutableScope(helperID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.HelperID != helperID || t.Status != StatusAccepted {
+			continue
+		}
+		for _, sc := range t.Scopes {
+			if isExecutableSystemBScope(sc) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // HasAcceptedRelayScope reports whether helperID has an explicitly accepted System B task
@@ -617,7 +679,7 @@ func (m *SystemBManager) AcceptedRelayCommitment(helperID string) (SystemBCommit
 		}
 		has := false
 		for _, sc := range t.Scopes {
-			if isRelayScope(sc) {
+			if isExecutableSystemBScope(sc) {
 				has = true
 				break
 			}
@@ -801,7 +863,7 @@ func (m *SystemBManager) SnapshotWithRuntime(systemAEnabled, sysAWorkersRunning 
 	for _, t := range m.tasks {
 		if t.Status == StatusAccepted && liveRelayHelpers != nil && liveRelayHelpers[t.HelperID] {
 			for _, sc := range t.Scopes {
-				if isRelayScope(sc) {
+				if isExecutableSystemBScope(sc) {
 					anyBRunning = true
 					break
 				}
@@ -836,7 +898,7 @@ func (m *SystemBManager) SnapshotWithRuntime(systemAEnabled, sysAWorkersRunning 
 		cp := cloneTask(t)
 		if cp.Status == StatusAccepted && liveRelayHelpers != nil && liveRelayHelpers[cp.HelperID] {
 			for _, sc := range cp.Scopes {
-				if isRelayScope(sc) {
+				if isExecutableSystemBScope(sc) {
 					cp.WorkerRunning = true
 					break
 				}

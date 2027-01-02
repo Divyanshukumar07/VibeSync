@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vibesync/internal/helper"
@@ -29,7 +31,10 @@ var (
 type roomSnapshotMeta struct {
 	Status         string `json:"status"`
 	SystemAEnabled bool   `json:"systemAEnabled"`
-	SystemB        *struct {
+	Chat           *struct {
+		CanReceive bool `json:"canReceive"`
+	} `json:"chat"`
+	SystemB *struct {
 		SystemBTasks []struct {
 			Status             string   `json:"status"`
 			Scopes             []string `json:"scopes"`
@@ -53,13 +58,13 @@ type roomSnapshotMeta struct {
 	} `json:"movie"`
 }
 
-func acceptedSystemBRelay(snap roomSnapshotMeta) (bool, helper.ResourceCaps, []helper.ServiceScope) {
+func acceptedSystemBTask(snap roomSnapshotMeta) (active bool, needsMovie bool, hasChat bool, caps helper.ResourceCaps, scopes []helper.ServiceScope) {
 	if snap.SystemB == nil {
-		return false, helper.ResourceCaps{}, nil
+		return false, false, false, helper.ResourceCaps{}, nil
 	}
-	var caps helper.ResourceCaps
 	seen := make(map[helper.ServiceScope]bool)
 	found := false
+	hasRelay := false
 	for _, t := range snap.SystemB.SystemBTasks {
 		if t.Status != "accepted" {
 			continue
@@ -69,6 +74,11 @@ func acceptedSystemBRelay(snap roomSnapshotMeta) (bool, helper.ResourceCaps, []h
 			switch sc {
 			case string(helper.ScopeMovieRelay), string(helper.ScopeFullMovieRelay), string(helper.ScopePartialMovieRelay), string(helper.ScopeAudioRelay):
 				exec = true
+				hasRelay = true
+				seen[helper.ServiceScope(sc)] = true
+			case string(helper.ScopeChatDelivery):
+				exec = true
+				hasChat = true
 				seen[helper.ServiceScope(sc)] = true
 			}
 		}
@@ -91,13 +101,13 @@ func acceptedSystemBRelay(snap roomSnapshotMeta) (bool, helper.ResourceCaps, []h
 		}
 	}
 	if !found {
-		return false, helper.ResourceCaps{}, nil
+		return false, false, false, helper.ResourceCaps{}, nil
 	}
-	scopes := make([]helper.ServiceScope, 0, len(seen))
+	scopes = make([]helper.ServiceScope, 0, len(seen))
 	for sc := range seen {
 		scopes = append(scopes, sc)
 	}
-	return true, caps, scopes
+	return true, hasRelay && !hasChat, hasChat, caps, scopes
 }
 
 // workerLane supervises ONE isolated vibesync-helper.exe process inside its own dedicated
@@ -108,6 +118,7 @@ type workerLane struct {
 	mu                sync.Mutex
 	lane              string
 	systemB           bool
+	allowChat         atomic.Bool
 	workerBinOverride string
 	gen               uint64
 	starting          bool
@@ -261,6 +272,56 @@ func (l *workerLane) start(gen uint64, target, token, movieID, binOverride strin
 	relaySem := make(chan struct{}, 8)
 
 	relayMux := http.NewServeMux()
+	relayMux.HandleFunc("POST /relay-chat", func(w http.ResponseWriter, r *http.Request) {
+		// System A is strictly movie-only; chat delivery runs ONLY on accepted System B laneB
+		// while an explicit chat-delivery scope remains accepted.
+		if !l.systemB || !l.allowChat.Load() || r.Method != http.MethodPost || r.URL.RawQuery != "" {
+			http.Error(w, "invalid request", http.StatusForbidden)
+			return
+		}
+		peer, perr := netip.ParseAddrPort(r.RemoteAddr)
+		if perr != nil || peer.Addr().Unmap() != hostIP {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		gotAuth := strings.TrimSpace(r.Header.Get("X-VibeSync-Relay-Auth"))
+		if len(gotAuth) != len(relayAuth) || subtle.ConstantTimeCompare([]byte(gotAuth), []byte(relayAuth)) != 1 {
+			http.Error(w, "unauthorized", http.StatusForbidden)
+			return
+		}
+		select {
+		case relaySem <- struct{}{}:
+			defer func() { <-relaySem }()
+		default:
+			http.Error(w, "relay busy", http.StatusTooManyRequests)
+			return
+		}
+		var env helper.ChatRelayEnvelope
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&env); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			http.Error(w, "trailing data", http.StatusBadRequest)
+			return
+		}
+		rec, rerr := worker.RelayChat(r.Context(), env)
+		if rerr != nil {
+			code := http.StatusBadRequest
+			var se *helper.ChatRelayStatusError
+			if errors.As(rerr, &se) && (se.Code == http.StatusConflict || se.Code == http.StatusForbidden || se.Code == http.StatusTooManyRequests) {
+				code = se.Code
+			}
+			http.Error(w, "chat relay failed", code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(rec)
+	})
 	relayMux.HandleFunc("GET /relay/{movieId}/{gen}/{asset}", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.RawQuery != "" {
 			http.Error(w, "invalid request", http.StatusBadRequest)
@@ -469,6 +530,7 @@ func (l *workerLane) teardownActive(keepGen bool) {
 	}
 	if !l.active && l.worker == nil && l.relaySrv == nil {
 		if !keepGen {
+			l.allowChat.Store(false)
 			l.target = ""
 			l.token = ""
 			l.movieID = ""
@@ -485,6 +547,7 @@ func (l *workerLane) teardownActive(keepGen bool) {
 	worker := l.worker
 	l.active = false
 	if !keepGen {
+		l.allowChat.Store(false)
 		l.target = ""
 		l.token = ""
 		l.movieID = ""
@@ -603,8 +666,10 @@ func (p *participantHelper) sync(consentOK, exiting bool, target, token string, 
 		movieID = snap.Movie.ID
 	}
 	wantA := consentOK && !exiting && snap.Status == "admitted" && snap.SystemAEnabled && hasMovie
-	wantB, bCaps, bScopes := acceptedSystemBRelay(snap)
-	wantB = wantB && !exiting && snap.Status == "admitted" && hasMovie
+	hasB, needsMovie, hasChat, bCaps, bScopes := acceptedSystemBTask(snap)
+	wantB := hasB && !exiting && snap.Status == "admitted" && target != "" && token != "" && (!needsMovie || hasMovie)
+	canRecvChat := snap.Chat != nil && snap.Chat.CanReceive
+	p.laneB.allowChat.Store(wantB && hasChat && canRecvChat)
 
 	// System A lane ALWAYS enforces strict fixed SystemACaps (20% / 1,024 MiB / 50 Mbps).
 	p.laneA.ensure(wantA, target, token, movieID, helper.SystemACaps(), []helper.ServiceScope{helper.ScopeMovieRelay})

@@ -8,19 +8,21 @@ import (
 )
 
 type WorkerTelemetry struct {
-	PID             int     `json:"pid"`
-	InJobObject     bool    `json:"inJobObject"`
-	MemAllocBytes   uint64  `json:"memAllocBytes"`
-	MemSysBytes     uint64  `json:"memSysBytes"`
-	SegmentsCached  int     `json:"segmentsCached"`
-	CachedBytes     int64   `json:"cachedBytes"`
-	BytesFetched    int64   `json:"bytesFetched"`
-	BytesRelayed    int64   `json:"bytesRelayed"`
-	SegmentsRelayed int64   `json:"segmentsRelayed"`
-	LastLatencyMs   float64 `json:"lastLatencyMs"`
-	UploadCapMbps   int     `json:"uploadCapMbps"`
-	DiskWrites      int     `json:"diskWrites"`
-	UptimeSec       float64 `json:"uptimeSec"`
+	PID                 int     `json:"pid"`
+	InJobObject         bool    `json:"inJobObject"`
+	MemAllocBytes       uint64  `json:"memAllocBytes"`
+	MemSysBytes         uint64  `json:"memSysBytes"`
+	SegmentsCached      int     `json:"segmentsCached"`
+	CachedBytes         int64   `json:"cachedBytes"`
+	BytesFetched        int64   `json:"bytesFetched"`
+	BytesRelayed        int64   `json:"bytesRelayed"`
+	SegmentsRelayed     int64   `json:"segmentsRelayed"`
+	ChatMessagesRelayed int64   `json:"chatMessagesRelayed,omitempty"`
+	ChatBytesRelayed    int64   `json:"chatBytesRelayed,omitempty"`
+	LastLatencyMs       float64 `json:"lastLatencyMs"`
+	UploadCapMbps       int     `json:"uploadCapMbps"`
+	DiskWrites          int     `json:"diskWrites"`
+	UptimeSec           float64 `json:"uptimeSec"`
 }
 
 var errWorkerUnsupported = errors.New("managed helper worker process is only supported on Windows in this build")
@@ -44,6 +46,9 @@ func (*ManagedWorker) FetchAndCache(_ context.Context, _, _, _ string, _ uint64,
 }
 func (*ManagedWorker) RelayRead(_ context.Context, _ string, _ uint64, _ string) ([]byte, string, error) {
 	return nil, "", errWorkerUnsupported
+}
+func (*ManagedWorker) RelayChat(_ context.Context, _ ChatRelayEnvelope) (ChatRelayReceipt, error) {
+	return ChatRelayReceipt{}, errWorkerUnsupported
 }
 func (*ManagedWorker) Stats(_ context.Context) (WorkerTelemetry, error) {
 	return WorkerTelemetry{}, errWorkerUnsupported

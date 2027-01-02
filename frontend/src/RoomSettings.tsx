@@ -134,6 +134,7 @@ export function RoomSettingsPanel({
     sessionsCount: number
     segmentsRelayed: number
     bytesRelayed: number
+    chatRelayed: number
     inJobCount: number
   }>()
   useEffect(() => {
@@ -144,19 +145,29 @@ export function RoomSettingsPanel({
     void fetch('/api/helper/status').then(r => r.ok ? r.json() as Promise<{
       workersActive?: boolean
       helpers?: unknown[]
-      sessions?: { workerAttached?: boolean; inJobObject?: boolean; telemetry?: { segmentsRelayed?: number; bytesRelayed?: number } }[]
+      sessions?: {
+        workerAttached?: boolean
+        systemAActive?: boolean
+        systemBActive?: boolean
+        inJobObject?: boolean
+        telemetry?: { segmentsRelayed?: number; bytesRelayed?: number; chatMessagesRelayed?: number }
+        systemBTelemetry?: { segmentsRelayed?: number; bytesRelayed?: number; chatMessagesRelayed?: number }
+      }[]
       authority?: { ownerAuthority?: string }
     }> : undefined)
       .then(h => {
         if (active && h) {
           const sessions = h.sessions ?? []
+          // When only System B is active, backend mirrors systemBTelemetry into telemetry;
+          // gate telemetry on systemAActive so System B metrics are never double-counted.
           setHelperSummary({
             workersActive: !!h.workersActive,
             helpersCount: h.helpers?.length ?? 0,
             ownerAuthority: h.authority?.ownerAuthority ?? 'go-room-owner',
             sessionsCount: sessions.length,
-            segmentsRelayed: sessions.reduce((acc, s) => acc + (s.telemetry?.segmentsRelayed ?? 0), 0),
-            bytesRelayed: sessions.reduce((acc, s) => acc + (s.telemetry?.bytesRelayed ?? 0), 0),
+            segmentsRelayed: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.segmentsRelayed ?? 0) : 0) + (s.systemBTelemetry?.segmentsRelayed ?? 0), 0),
+            bytesRelayed: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.bytesRelayed ?? 0) : 0) + (s.systemBTelemetry?.bytesRelayed ?? 0), 0),
+            chatRelayed: sessions.reduce((acc, s) => acc + (s.systemAActive ? (s.telemetry?.chatMessagesRelayed ?? 0) : 0) + (s.systemBTelemetry?.chatMessagesRelayed ?? 0), 0),
             inJobCount: sessions.filter(s => s.inJobObject).length,
           })
         }
@@ -259,7 +270,7 @@ export function RoomSettingsPanel({
         <p className="settings-note" data-testid="helper-telemetry-summary">
           {helperSummary
             ? (helperSummary.workersActive
-                ? `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: ${helperSummary.inJobCount} (Job Object) · Relayed: ${helperSummary.segmentsRelayed} seg (${formatMiB(helperSummary.bytesRelayed)}).`
+                ? `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: ${helperSummary.inJobCount} (Job Object) · Relayed: ${helperSummary.segmentsRelayed} seg (${formatMiB(helperSummary.bytesRelayed)})${helperSummary.chatRelayed > 0 ? ` · Chat verified: ${helperSummary.chatRelayed}` : ''}.`
                 : `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: 0 · No active worker telemetry.`)
             : 'Loading helper status…'}
         </p>

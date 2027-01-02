@@ -104,6 +104,7 @@ type Store struct {
 	eventID         uint64
 	chat            []ChatMessage
 	chatID          uint64
+	chatRelayActive int
 	chatDisabled    bool
 	micDisabled     bool
 	camDisabled     bool

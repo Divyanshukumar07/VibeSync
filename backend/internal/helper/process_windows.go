@@ -25,19 +25,21 @@ import (
 
 // WorkerTelemetry holds real OS-measured runtime metrics emitted by vibesync-helper (FR-183).
 type WorkerTelemetry struct {
-	PID             int     `json:"pid"`
-	InJobObject     bool    `json:"inJobObject"`
-	MemAllocBytes   uint64  `json:"memAllocBytes"`
-	MemSysBytes     uint64  `json:"memSysBytes"`
-	SegmentsCached  int     `json:"segmentsCached"`
-	CachedBytes     int64   `json:"cachedBytes"`
-	BytesFetched    int64   `json:"bytesFetched"`
-	BytesRelayed    int64   `json:"bytesRelayed"`
-	SegmentsRelayed int64   `json:"segmentsRelayed"`
-	LastLatencyMs   float64 `json:"lastLatencyMs"`
-	UploadCapMbps   int     `json:"uploadCapMbps"`
-	DiskWrites      int     `json:"diskWrites"`
-	UptimeSec       float64 `json:"uptimeSec"`
+	PID                 int     `json:"pid"`
+	InJobObject         bool    `json:"inJobObject"`
+	MemAllocBytes       uint64  `json:"memAllocBytes"`
+	MemSysBytes         uint64  `json:"memSysBytes"`
+	SegmentsCached      int     `json:"segmentsCached"`
+	CachedBytes         int64   `json:"cachedBytes"`
+	BytesFetched        int64   `json:"bytesFetched"`
+	BytesRelayed        int64   `json:"bytesRelayed"`
+	SegmentsRelayed     int64   `json:"segmentsRelayed"`
+	ChatMessagesRelayed int64   `json:"chatMessagesRelayed,omitempty"`
+	ChatBytesRelayed    int64   `json:"chatBytesRelayed,omitempty"`
+	LastLatencyMs       float64 `json:"lastLatencyMs"`
+	UploadCapMbps       int     `json:"uploadCapMbps"`
+	DiskWrites          int     `json:"diskWrites"`
+	UptimeSec           float64 `json:"uptimeSec"`
 }
 
 // ManagedWorker supervises one real isolated vibesync-helper child process inside
@@ -282,6 +284,34 @@ func (w *ManagedWorker) RelayRead(ctx context.Context, movieID string, gen uint6
 		return nil, "", err
 	}
 	return data, resp.Header.Get("X-VibeSync-SHA256"), nil
+}
+
+// RelayChat sends a canonical, digest-sealed chat envelope to the isolated worker's
+// System B chat-delivery endpoint (FR-049, FR-170).
+func (w *ManagedWorker) RelayChat(ctx context.Context, env ChatRelayEnvelope) (ChatRelayReceipt, error) {
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return ChatRelayReceipt{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+w.addr+"/relay-chat", bytes.NewReader(payload))
+	if err != nil {
+		return ChatRelayReceipt{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-VibeSync-Worker-Secret", w.secret)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return ChatRelayReceipt{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ChatRelayReceipt{}, &ChatRelayStatusError{Code: resp.StatusCode}
+	}
+	var rec ChatRelayReceipt
+	if err := json.NewDecoder(resp.Body).Decode(&rec); err != nil {
+		return ChatRelayReceipt{}, err
+	}
+	return rec, nil
 }
 
 // Stats queries real OS-measured runtime metrics directly from the child worker.

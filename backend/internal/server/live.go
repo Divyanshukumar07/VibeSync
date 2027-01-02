@@ -156,10 +156,11 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 				ack := chatAcknowledgment{ID: cmd.RequestID}
 				if !a.limits.allow(ip, "chat", 60, time.Now()) {
 					ack.Error = room.ErrChatRate.Error()
-				} else if _, err := sub.SendChat(cmd.Text); err != nil {
+				} else if msg, err := sub.SendChat(cmd.Text); err != nil {
 					ack.Error = err.Error()
 				} else {
 					ack.Accepted = true
+					a.rooms.DispatchChatRelayAsync(msg)
 				}
 				if cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
 					select {

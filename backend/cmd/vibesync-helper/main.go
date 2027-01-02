@@ -42,20 +42,24 @@ type cachedSeg struct {
 }
 
 type workerState struct {
-	mu              sync.Mutex
-	secret          string
-	maxRAMBytes     int64
-	cachedBytes     int64
-	order           []string
-	items           map[string]cachedSeg
-	bytesFetched    int64
-	bytesRelayed    int64
-	segmentsRelayed int64
-	lastLatencyMs   float64
-	startedAt       time.Time
-	limiter         *helper.UploadRateLimiter
-	client          *http.Client
-	shutdownFn      func()
+	mu                  sync.Mutex
+	secret              string
+	maxRAMBytes         int64
+	cachedBytes         int64
+	order               []string
+	items               map[string]cachedSeg
+	bytesFetched        int64
+	bytesRelayed        int64
+	segmentsRelayed     int64
+	chatSeen            map[string]string
+	chatOrder           []string
+	chatMessagesRelayed int64
+	chatBytesRelayed    int64
+	lastLatencyMs       float64
+	startedAt           time.Time
+	limiter             *helper.UploadRateLimiter
+	client              *http.Client
+	shutdownFn          func()
 }
 
 func (ws *workerState) authorize(r *http.Request) bool {
@@ -153,6 +157,7 @@ func main() {
 		secret:      secret,
 		maxRAMBytes: int64(*maxRAMMiB) * 1024 * 1024,
 		items:       make(map[string]cachedSeg),
+		chatSeen:    make(map[string]string),
 		startedAt:   time.Now(),
 		limiter:     helper.NewUploadRateLimiter(*maxUploadMbps),
 		client: &http.Client{
@@ -313,6 +318,71 @@ func main() {
 		ws.mu.Unlock()
 	})
 
+	mux.HandleFunc("POST /relay-chat", func(w http.ResponseWriter, r *http.Request) {
+		if !ws.authorize(r) {
+			http.Error(w, "unauthorized", http.StatusForbidden)
+			return
+		}
+		var env helper.ChatRelayEnvelope
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&env); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			http.Error(w, "trailing data", http.StatusBadRequest)
+			return
+		}
+		if env.MsgID == 0 || env.PayloadBytes <= 0 || env.PayloadBytes > helper.MaxChatPayloadBytes || env.AtUnixMs <= 0 || len(env.PayloadSHA256) != 64 || len(env.SHA256) != 64 {
+			http.Error(w, "invalid chat envelope", http.StatusBadRequest)
+			return
+		}
+		canonical, wantSHA := helper.ComputeChatEnvelopeDigest(env)
+		if err := helper.VerifySHA256(env.SHA256, wantSHA); err != nil {
+			http.Error(w, "digest mismatch", http.StatusBadRequest)
+			return
+		}
+		start := time.Now()
+		// Pace digest envelope bytes through the worker's System B UploadRateLimiter ceiling.
+		if err := ws.limiter.Wait(r.Context(), len(canonical)); err != nil {
+			http.Error(w, "cancelled", http.StatusRequestTimeout)
+			return
+		}
+		ws.mu.Lock()
+		seenKey := fmt.Sprintf("%d:%d", env.RoomEpoch, env.MsgID)
+		prevSHA, dup := ws.chatSeen[seenKey]
+		if dup && helper.VerifySHA256(prevSHA, wantSHA) != nil {
+			ws.mu.Unlock()
+			http.Error(w, "conflicting chat message id", http.StatusConflict)
+			return
+		}
+		if !dup {
+			// Bounded 512-entry non-authoritative verification ring; host remains sole sequence/history owner.
+			if len(ws.chatOrder) >= 512 {
+				evict := ws.chatOrder[0]
+				ws.chatOrder = ws.chatOrder[1:]
+				delete(ws.chatSeen, evict)
+			}
+			ws.chatSeen[seenKey] = wantSHA
+			ws.chatOrder = append(ws.chatOrder, seenKey)
+			ws.chatMessagesRelayed++
+			ws.chatBytesRelayed += int64(len(canonical))
+		}
+		lat := float64(time.Since(start).Microseconds()) / 1000.0
+		ws.lastLatencyMs = lat
+		ws.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(helper.ChatRelayReceipt{
+			OK:        true,
+			MsgID:     env.MsgID,
+			SHA256:    wantSHA,
+			Duplicate: dup,
+			LatencyMs: lat,
+		})
+	})
+
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
 		if !ws.authorize(r) {
 			http.Error(w, "unauthorized", http.StatusForbidden)
@@ -322,18 +392,20 @@ func main() {
 		runtime.ReadMemStats(&ms)
 		ws.mu.Lock()
 		rep := helper.WorkerTelemetry{
-			PID:             os.Getpid(),
-			MemAllocBytes:   ms.Alloc,
-			MemSysBytes:     ms.Sys,
-			SegmentsCached:  len(ws.items),
-			CachedBytes:     ws.cachedBytes,
-			BytesFetched:    ws.bytesFetched,
-			BytesRelayed:    ws.bytesRelayed,
-			SegmentsRelayed: ws.segmentsRelayed,
-			LastLatencyMs:   ws.lastLatencyMs,
-			UploadCapMbps:   *maxUploadMbps,
-			DiskWrites:      0,
-			UptimeSec:       time.Since(ws.startedAt).Seconds(),
+			PID:                 os.Getpid(),
+			MemAllocBytes:       ms.Alloc,
+			MemSysBytes:         ms.Sys,
+			SegmentsCached:      len(ws.items),
+			CachedBytes:         ws.cachedBytes,
+			BytesFetched:        ws.bytesFetched,
+			BytesRelayed:        ws.bytesRelayed,
+			SegmentsRelayed:     ws.segmentsRelayed,
+			ChatMessagesRelayed: ws.chatMessagesRelayed,
+			ChatBytesRelayed:    ws.chatBytesRelayed,
+			LastLatencyMs:       ws.lastLatencyMs,
+			UploadCapMbps:       *maxUploadMbps,
+			DiskWrites:          0,
+			UptimeSec:           time.Since(ws.startedAt).Seconds(),
 		}
 		ws.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")

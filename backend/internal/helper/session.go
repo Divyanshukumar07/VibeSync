@@ -1,9 +1,11 @@
 package helper
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -165,7 +167,8 @@ func IsSafeLANPeerEndpoint(raw string) bool {
 
 func validTelemetry(t WorkerTelemetry) bool {
 	return t.CachedBytes >= 0 && t.BytesFetched >= 0 && t.BytesRelayed >= 0 &&
-		t.SegmentsRelayed >= 0 && t.DiskWrites >= 0 && t.SegmentsCached >= 0 &&
+		t.SegmentsRelayed >= 0 && t.ChatMessagesRelayed >= 0 && t.ChatBytesRelayed >= 0 &&
+		t.DiskWrites >= 0 && t.SegmentsCached >= 0 &&
 		validNonNegFinite(t.LastLatencyMs) && validNonNegFinite(t.UptimeSec)
 }
 
@@ -880,6 +883,131 @@ func (m *HelperSessionManager) PickAndRelaySegment(
 		return pickedID, sourceMode, data, shaHex, failover || len(exclude) > 0, nil
 	}
 	return "", "", nil, "", true, ErrNoActiveWorker
+}
+
+// RelayChatMessage sends one host-sealed, digest-only chat verification envelope through an
+// explicitly accepted, allowHelper-permitted System B chat-delivery helper (laneB only),
+// weighted by Equal/Custom shares (FR-049, FR-050, FR-170, FR-176). Plaintext chat never leaves
+// the host over this lane. Validation/permission rejections (400/403/409/429) skip only chat for
+// that helper so a healthy System B movie-relay laneB is never torn down collaterally.
+func (m *HelperSessionManager) RelayChatMessage(
+	ctx context.Context,
+	sb *SystemBManager,
+	env ChatRelayEnvelope,
+	allowHelper func(string) bool,
+) (helperID string, receipt ChatRelayReceipt, failover bool, err error) {
+	if sb == nil || env.MsgID == 0 || env.PayloadBytes <= 0 || env.PayloadBytes > MaxChatPayloadBytes || len(env.PayloadSHA256) != 64 {
+		return "", ChatRelayReceipt{}, false, ErrNoActiveWorker
+	}
+	_, wantSHA := ComputeChatEnvelopeDigest(env)
+	env.SHA256 = wantSHA
+	payload, merr := json.Marshal(env)
+	if merr != nil {
+		return "", ChatRelayReceipt{}, false, merr
+	}
+	exclude := make(map[string]bool)
+	for attempt := 0; attempt < 4; attempt++ {
+		pickedID := m.pickSystemBChatLocked(sb, exclude, allowHelper)
+		if pickedID == "" {
+			return "", ChatRelayReceipt{}, failover || len(exclude) > 0, ErrNoActiveWorker
+		}
+		m.mu.Lock()
+		hs := m.sessions[pickedID]
+		var w *ManagedWorker
+		var ep, rAuth string
+		var cli *http.Client
+		if hs != nil && hs.sysB.usable() {
+			w = hs.sysB.worker
+			ep = hs.sysB.endpoint
+			rAuth = hs.sysB.relayAuth
+			cli = m.peerClient
+		}
+		m.mu.Unlock()
+		if w == nil && (ep == "" || rAuth == "" || cli == nil) {
+			exclude[pickedID] = true
+			failover = true
+			continue
+		}
+		start := time.Now()
+		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var rec ChatRelayReceipt
+		var rerr error
+		if w != nil {
+			rec, rerr = w.RelayChat(callCtx, env)
+		} else {
+			hreq, hErr := http.NewRequestWithContext(callCtx, http.MethodPost, ep+"/relay-chat", bytes.NewReader(payload))
+			if hErr != nil {
+				rerr = hErr
+			} else {
+				hreq.Header.Set("Content-Type", "application/json")
+				hreq.Header.Set("X-VibeSync-Relay-Auth", rAuth)
+				resp, derr := cli.Do(hreq)
+				if derr != nil {
+					rerr = derr
+				} else {
+					func() {
+						defer resp.Body.Close()
+						if resp.StatusCode != http.StatusOK {
+							rerr = &ChatRelayStatusError{Code: resp.StatusCode}
+							return
+						}
+						if derr := json.NewDecoder(io.LimitReader(resp.Body, 2048)).Decode(&rec); derr != nil {
+							rerr = derr
+						}
+					}()
+				}
+			}
+		}
+		cancel()
+		if rerr != nil || !rec.OK || rec.MsgID != env.MsgID || VerifySHA256(wantSHA, rec.SHA256) != nil {
+			// Do NOT kill healthy laneB movie-relay on 400/403/409/429 chat-scoped rejections.
+			var se *ChatRelayStatusError
+			if !errors.As(rerr, &se) || (se.Code != http.StatusBadRequest && se.Code != http.StatusForbidden && se.Code != http.StatusConflict && se.Code != http.StatusTooManyRequests) {
+				m.DisconnectLane(pickedID, LaneSystemB)
+			}
+			exclude[pickedID] = true
+			failover = true
+			continue
+		}
+		latMs := rec.LatencyMs
+		if latMs <= 0 {
+			latMs = float64(time.Since(start).Microseconds()) / 1000.0
+		}
+		m.mu.Lock()
+		if cur := m.sessions[pickedID]; cur != nil {
+			cur.lastHeartbeat = time.Now()
+			if !rec.Duplicate {
+				cur.sysB.telemetry.ChatMessagesRelayed++
+				cur.sysB.telemetry.ChatBytesRelayed += int64(len(payload))
+			}
+			cur.sysB.telemetry.LastLatencyMs = latMs
+		}
+		m.mu.Unlock()
+		return pickedID, rec, failover || len(exclude) > 0, nil
+	}
+	return "", ChatRelayReceipt{}, true, ErrNoActiveWorker
+}
+
+func (m *HelperSessionManager) pickSystemBChatLocked(sb *SystemBManager, exclude map[string]bool, allowHelper func(string) bool) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bestID := ""
+	bestScore := -1.0
+	for id, hs := range m.sessions {
+		if exclude[id] || !hs.sysB.usable() || !sb.HasAcceptedChatScope(id) || (allowHelper != nil && !allowHelper(id)) {
+			continue
+		}
+		share := sb.ChatShareWeight(id)
+		if share <= 0 {
+			share = 1.0
+		}
+		score := share / float64(1+hs.sysB.telemetry.ChatMessagesRelayed)
+		if score > bestScore || (score == bestScore && (bestID == "" || id < bestID)) {
+			bestScore = score
+			bestID = id
+		}
+	}
+	return bestID
 }
 
 func (m *HelperSessionManager) pickSystemBRelayLocked(sb *SystemBManager, asset string, exclude map[string]bool) string {

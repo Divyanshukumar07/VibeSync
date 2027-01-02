@@ -118,7 +118,7 @@ func (s *Store) RegisterHelperSession(memberToken string, req helper.SessionRegi
 	}
 	req.Lane = lane
 	if lane == helper.LaneSystemB {
-		if s.systemB == nil {
+		if s.systemB == nil || !s.systemB.HasAcceptedExecutableScope(member.ID) {
 			s.mu.Unlock()
 			return helper.HelperSessionSnapshot{}, ErrDenied
 		}
@@ -184,7 +184,7 @@ func (s *Store) HeartbeatHelperSession(memberToken, rawLane string, tel helper.W
 		}
 	}
 	sysA := s.systemAEnabled
-	sysBRelay := memberID != "" && s.systemB != nil && s.systemB.HasAcceptedRelayScope(memberID, "seg-00001.m4s")
+	sysBExec := memberID != "" && s.systemB != nil && s.systemB.HasAcceptedExecutableScope(memberID)
 	reg := s.ensureHelperRegistryLocked()
 	sessions := s.ensureHelperSessionsLocked()
 	s.mu.Unlock()
@@ -195,9 +195,68 @@ func (s *Store) HeartbeatHelperSession(memberToken, rawLane string, tel helper.W
 	_ = reg.Heartbeat(memberID, now)
 	snap, err := sessions.HeartbeatLane(memberID, rawLane, tel, now)
 	if err != nil {
-		return helper.HelperSessionSnapshot{}, sysA || sysBRelay, err
+		return helper.HelperSessionSnapshot{}, sysA || sysBExec, err
 	}
-	return snap, sysA || sysBRelay, nil
+	return snap, sysA || sysBExec, nil
+}
+
+// DispatchChatRelaySync sends a digest-only, zero-PII verification envelope for a host-accepted
+// ChatMessage to an explicitly accepted, chat-receive-permitted System B helper.
+// Authoritative recipient delivery and chat history remain strictly at the room host.
+func (s *Store) DispatchChatRelaySync(ctx context.Context, msg ChatMessage) (string, helper.ChatRelayReceipt, bool, bool) {
+	s.mu.Lock()
+	if s.systemB == nil || !s.systemB.HasAnyAcceptedChat() || s.helperSessions == nil || !s.helperSessions.WorkersActive() {
+		s.mu.Unlock()
+		return "", helper.ChatRelayReceipt{}, false, false
+	}
+	allowed := make(map[string]bool, len(s.people))
+	for _, p := range s.people {
+		if p.status == "admitted" && !p.Host && p.connections > 0 && s.canChatReceive(p) {
+			allowed[p.ID] = true
+		}
+	}
+	epoch := s.helperEpoch
+	sessions := s.helperSessions
+	sb := s.systemB
+	s.mu.Unlock()
+	if len(allowed) == 0 {
+		return "", helper.ChatRelayReceipt{}, false, false
+	}
+
+	env := helper.SealChatEnvelope(epoch, msg.ID, msg.SenderID, msg.Name, msg.Text, msg.At)
+	hid, rec, fo, err := sessions.RelayChatMessage(ctx, sb, env, func(id string) bool {
+		return allowed[id]
+	})
+	if err != nil {
+		return "", helper.ChatRelayReceipt{}, true, false
+	}
+	return hid, rec, fo, true
+}
+
+const maxAsyncChatRelayInFlight = 4
+
+// DispatchChatRelayAsync opportunistically sends a digest-only verification envelope through
+// an accepted System B helper with bounded concurrency (never blocking chat or playback sync).
+func (s *Store) DispatchChatRelayAsync(msg ChatMessage) {
+	s.mu.Lock()
+	active := s.systemB != nil && s.systemB.HasAnyAcceptedChat() && s.helperSessions != nil && s.helperSessions.WorkersActive() && s.chatRelayActive < maxAsyncChatRelayInFlight
+	if active {
+		s.chatRelayActive++
+	}
+	s.mu.Unlock()
+	if !active {
+		return
+	}
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.chatRelayActive--
+			s.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _, _, _ = s.DispatchChatRelaySync(ctx, msg)
+	}()
 }
 
 // UnregisterHelperSession cleanly removes memberToken's requested lane ("system-a", "system-b",
@@ -220,7 +279,7 @@ func (s *Store) UnregisterHelperSession(memberToken, rawLane string) error {
 	if lane == "" && s.helperRegistry != nil {
 		_, _ = s.helperRegistry.HandleDisconnect(memberID, time.Now(), helper.DefaultDisconnectGrace)
 	}
-	if (lane == "" || lane == helper.LaneSystemB) && s.systemB != nil && s.systemB.HasAcceptedRelayScope(memberID, "seg-00001.m4s") {
+	if (lane == "" || lane == helper.LaneSystemB) && s.systemB != nil && s.systemB.HasAcceptedExecutableScope(memberID) {
 		s.systemB.RedistributeOnDisconnect(memberID, s.onlineAdmittedIDsLocked(memberID), nil, "Helper unregistered; attempted redistribution across already-accepting helpers.", time.Now())
 		s.notify()
 	}
