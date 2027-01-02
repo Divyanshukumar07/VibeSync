@@ -5,6 +5,8 @@ const SCOPE_OPTIONS = [
   { value: 'camera-forward', label: 'Camera forwarding' },
   { value: 'mic-forward', label: 'Microphone forwarding' },
   { value: 'movie-relay', label: 'Movie relay' },
+  { value: 'full-movie-relay', label: 'Full movie relay' },
+  { value: 'partial-movie-relay', label: 'Partial movie relay' },
   { value: 'audio-relay', label: 'Audio relay' },
   { value: 'chat-delivery', label: 'Chat delivery' },
   { value: 'ffmpeg-compat', label: 'FFmpeg compat' },
@@ -43,16 +45,20 @@ export function SystemBSettingsSection({
 
   const effectiveTarget = guests.some(g => g.id === targetId) ? targetId : (guests[0]?.id ?? '')
   const acceptedForScope = tasks.filter(t => t.status === 'accepted' && t.scopes.includes(distScope))
+  const serviceAlerts = (systemB?.services ?? []).filter(s => s.state === 'degraded' || s.state === 'unavailable')
 
-  if (!isHost && tasks.length === 0) {
+  if (!isHost && tasks.length === 0 && serviceAlerts.length === 0) {
     return null
   }
 
   return <section className="settings-section" aria-label="System B manual helper tasks" data-testid="systemb-section">
     <h3>System B tasks (manual consent)</h3>
     <p className="settings-note" data-testid="systemb-independence-note">
-      System A: <strong>{systemAEnabled ? 'Host ON' : 'OFF'}</strong> (20% / 1,024 MB / 50 Mbps) · System B agreements are independent (no live relay worker runs yet in this build).
+      System A: <strong>{systemAEnabled ? 'Host ON' : 'OFF'}</strong> (20% / 1,024 MB / 50 Mbps) · System B agreements are independent ({systemB?.systemBWorkersRunning ? 'worker active' : 'no live relay worker running yet in this build'}).
     </p>
+    {serviceAlerts.map(s => <p key={s.scope} className="error" role="status" data-testid={`systemb-service-alert-${s.scope}`}>
+      {scopeLabel(s.scope)} ({s.state}{s.coveredPct > 0 ? `, ${s.coveredPct}%` : ''}): {s.notice || 'Affected feeds unavailable. Movie playback continues.'}
+    </p>)}
     {systemBAck && !systemBAck.accepted && systemBAck.error && <p className="error" role="alert" data-testid="systemb-error">{systemBAck.error}</p>}
 
     {isHost && guests.length > 0 && <div className="log-location" data-testid="systemb-propose-form">
@@ -133,7 +139,7 @@ export function SystemBSettingsSection({
         {tasks.map(t => <li key={t.id} className="log-location" data-testid={`systemb-task-${t.id}`} data-status={t.status}>
           <strong><bdi>{t.helperName}</bdi> · {t.status.toUpperCase()}</strong>
           <small>{t.scopes.map(scopeLabel).join(', ')} · {t.commitment.maxCpuPercent}% CPU / {Math.round(t.commitment.maxRamBytes / (1024 * 1024))} MiB / {t.commitment.maxUploadMbps} Mbps</small>
-          {t.status === 'accepted' && <small data-testid={`systemb-share-${t.id}`}>Assigned share: {(t.normalizedSharePct ?? 0).toFixed(2)}% · Worker: not running</small>}
+          {t.status === 'accepted' && <small data-testid={`systemb-share-${t.id}`}>Assigned share: {(t.normalizedSharePct ?? 0).toFixed(2)}% · Worker: {t.workerRunning ? 'running' : 'not running'}</small>}
           {t.requiresFreshConsent && <small className="error">Expanded scope or limit requires fresh acceptance.</small>}
           <div className="actions" style={{ flexWrap: 'wrap' }}>
             {!isHost && t.status === 'proposed' && <>

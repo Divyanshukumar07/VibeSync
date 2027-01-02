@@ -1,6 +1,7 @@
 package room
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -17,17 +18,25 @@ func (s *Store) ensureHelperRegistryLocked() *helper.HelperRegistry {
 	return s.helperRegistry
 }
 
-// HelperStatusView returns truthful, path-free, secret-free host helper status (FR-165, FR-178, FR-180, FR-187, BR-031).
-type HelperStatusView struct {
-	SystemAEnabled  bool                        `json:"systemAEnabled"`
-	WorkersActive   bool                        `json:"workersActive"` // honest: no relay workers run yet
-	Authority       helper.AuthoritySummary     `json:"authority"`
-	Helpers         []helper.HelperRecord       `json:"helpers,omitempty"`
-	Capacity        helper.SystemBCapacityReport `json:"capacity"`
-	EnforcementNote string                      `json:"enforcementNote"`
+func (s *Store) ensureHelperSessionsLocked() *helper.HelperSessionManager {
+	if s.helperSessions == nil {
+		s.helperSessions = helper.NewHelperSessionManager()
+	}
+	return s.helperSessions
 }
 
-// HelperStatus returns the host-only helper authority, lifecycle, and capacity summary.
+// HelperStatusView returns truthful, path-free, secret-free host helper status (FR-165, FR-178, FR-180, FR-183, FR-187, BR-031).
+type HelperStatusView struct {
+	SystemAEnabled  bool                           `json:"systemAEnabled"`
+	WorkersActive   bool                           `json:"workersActive"`
+	Authority       helper.AuthoritySummary        `json:"authority"`
+	Helpers         []helper.HelperRecord          `json:"helpers,omitempty"`
+	Sessions        []helper.HelperSessionSnapshot `json:"sessions,omitempty"`
+	Capacity        helper.SystemBCapacityReport   `json:"capacity"`
+	EnforcementNote string                         `json:"enforcementNote"`
+}
+
+// HelperStatus returns the host-only helper authority, lifecycle, live worker telemetry, and capacity summary.
 func (s *Store) HelperStatus(ownerToken string) (HelperStatusView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -35,6 +44,12 @@ func (s *Store) HelperStatus(ownerToken string) (HelperStatusView, error) {
 		return HelperStatusView{}, ErrDenied
 	}
 	reg := s.ensureHelperRegistryLocked()
+	sessions := s.ensureHelperSessionsLocked()
+	workersActive := sessions.WorkersActive()
+	note := "No active helper worker processes attached; System A stays OFF until host enables it."
+	if workersActive {
+		note = "Live helper worker process(es) active inside Windows Job Object containment (upload pacing in-process)."
+	}
 	capRep := helper.EvaluateSystemBCapacity(helper.SystemBCapacityInput{
 		DemandMbps:           0,
 		SystemBAcceptedMbps:  0,
@@ -43,11 +58,12 @@ func (s *Store) HelperStatus(ownerToken string) (HelperStatusView, error) {
 	})
 	return HelperStatusView{
 		SystemAEnabled:  s.systemAEnabled,
-		WorkersActive:   false,
+		WorkersActive:   workersActive,
 		Authority:       helper.HostAuthoritySummary(),
 		Helpers:         reg.Snapshot(),
+		Sessions:        sessions.Snapshot(),
 		Capacity:        capRep,
-		EnforcementNote: "No multi-PC relay workers run in this build; System A stays OFF until host enables it.",
+		EnforcementNote: note,
 	}, nil
 }
 
@@ -70,9 +86,228 @@ func (s *Store) setSystemAEnabledLocked(enabled bool) {
 	s.systemAEnabled = enabled
 	if !enabled {
 		s.ensureHelperRegistryLocked().HandleMovieTransition("host-disable-system-a", "")
+		if s.helperSessions != nil {
+			s.helperSessions.DisableSystemA()
+		}
 	}
 	s.event(logs.PermissionChanged, "System A automatic helpers", "")
 	s.notify()
+}
+
+// RegisterHelperSession authenticates an admitted, connected non-host member's native helper session (FR-056).
+// Member identity is derived strictly from memberToken — never client-supplied IDs.
+func (s *Store) RegisterHelperSession(memberToken string, req helper.SessionRegisterRequest) (helper.HelperSessionSnapshot, error) {
+	s.mu.Lock()
+	var member *participant
+	for _, p := range s.people {
+		if p.status == "admitted" && !p.Host && p.connections > 0 && EqualSecret(p.token, memberToken) {
+			member = p
+			break
+		}
+	}
+	if member == nil {
+		s.mu.Unlock()
+		return helper.HelperSessionSnapshot{}, ErrDenied
+	}
+	req.Client.ID = member.ID
+	req.Client.ActiveRoom = true
+	req.Client.JoinedAsParticipant = true
+	reg := s.ensureHelperRegistryLocked()
+	sessions := s.ensureHelperSessionsLocked()
+	s.mu.Unlock()
+
+	now := time.Now()
+	snap, err := sessions.Register(req, now)
+	if err != nil {
+		return helper.HelperSessionSnapshot{}, err
+	}
+	if _, err := reg.Register(req.Client, now); err != nil {
+		sessions.Remove(member.ID)
+		return helper.HelperSessionSnapshot{}, err
+	}
+	return snap, nil
+}
+
+// AttachHelperWorker attaches a host-supervised ManagedWorker child to an admitted helper session.
+func (s *Store) AttachHelperWorker(ownerToken, helperID string, w *helper.ManagedWorker) error {
+	s.mu.Lock()
+	if !s.isOwner(ownerToken) {
+		s.mu.Unlock()
+		return ErrDenied
+	}
+	sessions := s.ensureHelperSessionsLocked()
+	s.mu.Unlock()
+	return sessions.AttachWorker(helperID, w)
+}
+
+// HeartbeatHelperSession updates live OS telemetry for memberToken's registered helper session.
+func (s *Store) HeartbeatHelperSession(memberToken string, tel helper.WorkerTelemetry) (helper.HelperSessionSnapshot, bool, error) {
+	s.mu.Lock()
+	var memberID string
+	for _, p := range s.people {
+		if p.status == "admitted" && !p.Host && EqualSecret(p.token, memberToken) {
+			memberID = p.ID
+			break
+		}
+	}
+	sysA := s.systemAEnabled
+	reg := s.ensureHelperRegistryLocked()
+	sessions := s.ensureHelperSessionsLocked()
+	s.mu.Unlock()
+	if memberID == "" {
+		return helper.HelperSessionSnapshot{}, false, ErrDenied
+	}
+	now := time.Now()
+	_ = reg.Heartbeat(memberID, now)
+	snap, err := sessions.Heartbeat(memberID, tel, now)
+	if err != nil {
+		return helper.HelperSessionSnapshot{}, sysA, err
+	}
+	return snap, sysA, nil
+}
+
+// UnregisterHelperSession cleanly removes a member's helper session, migrating System A work
+// and redistributing System B work across already-accepting helpers only (FR-050, FR-176, FR-177).
+func (s *Store) UnregisterHelperSession(memberToken string) error {
+	s.mu.Lock()
+	var memberID string
+	for _, p := range s.people {
+		if p.status == "admitted" && !p.Host && EqualSecret(p.token, memberToken) {
+			memberID = p.ID
+			break
+		}
+	}
+	if memberID == "" {
+		s.mu.Unlock()
+		return ErrDenied
+	}
+	sessions := s.helperSessions
+	if s.helperRegistry != nil {
+		_, _ = s.helperRegistry.HandleDisconnect(memberID, time.Now(), helper.DefaultDisconnectGrace)
+	}
+	if s.systemB != nil {
+		s.systemB.RedistributeOnDisconnect(memberID, s.onlineAdmittedIDsLocked(memberID), nil, "Helper unregistered; attempted redistribution across already-accepting helpers.", time.Now())
+		s.notify()
+	}
+	s.mu.Unlock()
+	if sessions != nil {
+		sessions.Remove(memberID)
+	}
+	return nil
+}
+
+// RouteMovieSegment computes the safe, mixed-content-free Stage 6 route decision for one viewer (FR-050, FR-168).
+func (s *Store) RouteMovieSegment(viewerToken, movieID, genToken, asset string, isTLS bool, excludeID string) (helper.SegmentRouteDecision, error) {
+	gm := compat.GenPattern.FindStringSubmatch(genToken)
+	if gm == nil || !compat.AssetPattern.MatchString(asset) || strings.HasSuffix(asset, ".m3u8") {
+		return helper.SegmentRouteDecision{}, compat.ErrInvalid
+	}
+	if !s.MediaAllowed(viewerToken) {
+		return helper.SegmentRouteDecision{}, ErrDenied
+	}
+	genID, _ := strconv.ParseUint(gm[1], 10, 64)
+	fallbackURL := fmt.Sprintf("/api/movie/%s/compat/%s/%s", movieID, genToken, asset)
+
+	s.mu.Lock()
+	if s.movie == nil || s.movie.ID != movieID || s.movie.compat == nil {
+		s.mu.Unlock()
+		return helper.SegmentRouteDecision{}, compat.ErrNotFound
+	}
+	if k, isAudio := compat.ParseAudioTrackAsset(asset); isAudio && !s.audioPolicyLocked().Allows(k) {
+		s.mu.Unlock()
+		return helper.SegmentRouteDecision{}, compat.ErrForbidden
+	}
+	sysA := s.systemAEnabled
+	sess := s.movie.compat
+	sessions := s.ensureHelperSessionsLocked()
+	sb := s.systemB
+	s.mu.Unlock()
+
+	activeGen, _ := sess.ActiveStatus()
+	req := helper.SegmentAllocRequest{
+		HostSystemAEnabled: sysA,
+		MovieID:            movieID,
+		ActiveGeneration:   activeGen,
+		AssetGeneration:    genID,
+		AssetName:          asset,
+		DemandMbps:         5.0,
+		CacheCovered:       activeGen != 0 && genID == activeGen,
+	}
+	if strings.TrimSpace(excludeID) != "" {
+		req.ExcludeHelperIDs = map[string]bool{strings.TrimSpace(excludeID): true}
+	}
+	return sessions.ResolveRoute(req, sb, isTLS, fallbackURL), nil
+}
+
+// ServeCompatSegmentViaHelper routes a Stage 6 segment request through a healthy consented
+// attached ManagedWorker when host System A is ON, returning (helperID, data, sha256, failover, true)
+// on success or failover=true, handled=false when the caller must fall back to direct host.
+func (s *Store) ServeCompatSegmentViaHelper(ctx context.Context, viewerToken, movieID, genToken, asset, localBaseURL string) (helperID string, data []byte, sha string, failover, handled bool) {
+	if localBaseURL == "" || !s.MediaAllowed(viewerToken) {
+		return "", nil, "", false, false
+	}
+	gm := compat.GenPattern.FindStringSubmatch(genToken)
+	if gm == nil || !compat.AssetPattern.MatchString(asset) || strings.HasSuffix(asset, ".m3u8") {
+		return "", nil, "", false, false
+	}
+	genID, _ := strconv.ParseUint(gm[1], 10, 64)
+
+	s.mu.Lock()
+	if !s.systemAEnabled || s.helperSessions == nil || !s.helperSessions.WorkersActive() || s.helperSigner == nil || s.movie == nil || s.movie.ID != movieID || s.movie.compat == nil {
+		s.mu.Unlock()
+		return "", nil, "", false, false
+	}
+	if k, isAudio := compat.ParseAudioTrackAsset(asset); isAudio && !s.audioPolicyLocked().Allows(k) {
+		s.mu.Unlock()
+		return "", nil, "", false, false
+	}
+	signer := s.helperSigner
+	epoch := s.helperEpoch
+	sess := s.movie.compat
+	sessions := s.helperSessions
+	sb := s.systemB
+	s.mu.Unlock()
+
+	activeGen, _ := sess.ActiveStatus()
+	if activeGen == 0 || genID != activeGen {
+		return "", nil, "", true, false
+	}
+	srcURL := fmt.Sprintf("%s/api/helper/segment/%s/g%d/%s", strings.TrimRight(localBaseURL, "/"), movieID, genID, asset)
+	hid, body, digest, fo, err := sessions.PickAndRelaySegment(
+		ctx,
+		sb,
+		helper.SegmentAllocRequest{
+			HostSystemAEnabled: true,
+			MovieID:            movieID,
+			ActiveGeneration:   activeGen,
+			AssetGeneration:    genID,
+			AssetName:          asset,
+			DemandMbps:         5.0,
+			CacheCovered:       true,
+		},
+		srcURL,
+		func(targetHelperID string) (string, error) {
+			s.mu.Lock()
+			ok := s.systemAEnabled && s.helperEpoch == epoch && s.movie != nil && s.movie.ID == movieID && s.helperMemberAdmittedLocked(targetHelperID)
+			s.mu.Unlock()
+			if !ok {
+				return "", ErrDenied
+			}
+			return signer.Sign(helper.SourceTokenClaims{
+				RoomEpoch:  epoch,
+				HelperID:   targetHelperID,
+				MovieID:    movieID,
+				Generation: genID,
+				AssetName:  asset,
+				ExpiresAt:  time.Now().Add(30 * time.Second).Unix(),
+			})
+		},
+		"",
+	)
+	if err != nil {
+		return "", nil, "", true, false
+	}
+	return hid, body, digest, fo, true
 }
 
 // SystemAEnabled returns the current host-controlled System A policy (defaults false).

@@ -112,6 +112,7 @@ type Store struct {
 	helperEpoch     uint64
 	helperSigner    *helper.TokenSigner
 	helperRegistry  *helper.HelperRegistry
+	helperSessions  *helper.HelperSessionManager
 	systemB         *helper.SystemBManager
 	subs            []*Subscription
 	playback        Playback
@@ -198,6 +199,7 @@ func (s *Store) Create(name string, approval bool) (string, error) {
 	s.helperEpoch++
 	s.helperSigner = signer
 	s.helperRegistry = helper.NewHelperRegistry()
+	s.helperSessions = helper.NewHelperSessionManager()
 	s.systemB = helper.NewSystemBManager()
 	s.Record(logs.RoomCreated)
 	s.notify()
@@ -231,6 +233,31 @@ func (s *Store) Join(code, name string) (string, error) {
 	return p.token, nil
 }
 
+// VerifyMemberToken validates an admitted member token without granting host authority.
+func (s *Store) VerifyMemberToken(token string) (id, name string, isHost, ok bool) {
+	if token == "" {
+		return "", "", false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.people {
+		if p.status == "admitted" && EqualSecret(p.token, token) {
+			return p.ID, p.Name, p.Host, true
+		}
+	}
+	return "", "", false, false
+}
+
+func (s *Store) onlineAdmittedIDsLocked(excludeID string) map[string]bool {
+	out := make(map[string]bool, len(s.people))
+	for _, p := range s.people {
+		if p.ID != excludeID && p.status == "admitted" && p.Online {
+			out[p.ID] = true
+		}
+	}
+	return out
+}
+
 func (s *Store) remove(p *participant, status string) {
 	audience := ""
 	if p.status == "pending" {
@@ -247,12 +274,17 @@ func (s *Store) remove(p *participant, status string) {
 	if s.helperRegistry != nil {
 		s.helperRegistry.Remove(p.ID)
 	}
-	if s.systemB != nil {
-		reason := "Participant disconnected or left; assignment cancelled."
-		if status == "kicked" {
-			reason = "Participant removed by host."
+	if s.helperSessions != nil {
+		if w := s.helperSessions.Detach(p.ID); w != nil {
+			go func() { _ = w.Close() }()
 		}
-		s.systemB.OnMemberRemoved(p.ID, reason, time.Now())
+	}
+	if s.systemB != nil {
+		reason := "Participant disconnected or left; assignment unavailable (no unconsenting PC recruited)."
+		if status == "kicked" {
+			reason = "Participant removed by host; attempted redistribution across already-accepting helpers."
+		}
+		s.systemB.RedistributeOnDisconnect(p.ID, s.onlineAdmittedIDsLocked(p.ID), nil, reason, time.Now())
 	}
 	p.status = status
 	i := slices.Index(s.people, p)
@@ -337,6 +369,8 @@ func (s *Store) Admin(token string, c Command) error {
 		if s.helperRegistry != nil {
 			s.helperRegistry.HandleMovieTransition("room-shutdown", "")
 		}
+		oldSessions := s.helperSessions
+		s.helperSessions = nil
 		if s.systemB != nil {
 			s.systemB.Clear()
 		}
@@ -353,8 +387,11 @@ func (s *Store) Admin(token string, c Command) error {
 		}
 		s.code, s.people, s.approval, s.locked = "", nil, false, false
 		s.notify()
-		// Close FFmpeg & caches outside s.mu so departing guests receive room-ended immediately.
+		// Close FFmpeg, helper workers & caches outside s.mu so departing guests receive room-ended immediately.
 		s.mu.Unlock()
+		if oldSessions != nil {
+			oldSessions.Clear()
+		}
 		if old != nil {
 			if old.compat != nil {
 				old.compat.Close()
@@ -542,8 +579,9 @@ func (s *Store) Subscribe(token string, host bool, devices ...Device) (*Subscrip
 func (sub *Subscription) Close() {
 	sub.once.Do(func() {
 		s, p := sub.store, sub.person
+		var discSessions *helper.HelperSessionManager
+		var discID string
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p.connections--
 		sub.closed = true
 		if idx := slices.Index(s.subs, sub); idx >= 0 {
@@ -553,6 +591,13 @@ func (sub *Subscription) Close() {
 			p.Online = false
 			p.micActive = false
 			p.camActive = false
+			if s.helperSessions != nil {
+				discSessions = s.helperSessions
+				discID = p.ID
+			}
+			if s.systemB != nil {
+				s.systemB.RedistributeOnDisconnect(p.ID, s.onlineAdmittedIDsLocked(p.ID), nil, "Helper disconnected; attempted redistribution across already-accepting helpers.", time.Now())
+			}
 			audience := ""
 			if p.status == "pending" {
 				audience = "host"
@@ -562,6 +607,10 @@ func (sub *Subscription) Close() {
 				s.expireLater(p)
 			}
 			s.notify()
+		}
+		s.mu.Unlock()
+		if discSessions != nil {
+			discSessions.Disconnect(discID)
 		}
 	})
 }
@@ -593,8 +642,9 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 		if p.Host {
 			forMember = ""
 		}
-		sb := s.systemB.Snapshot(s.systemAEnabled, forMember)
-		if len(sb.SystemBTasks) > 0 {
+		workersActive := s.helperSessions != nil && s.helperSessions.WorkersActive()
+		sb := s.systemB.SnapshotWithRuntime(s.systemAEnabled, s.systemAEnabled && workersActive, false, forMember)
+		if len(sb.SystemBTasks) > 0 || len(sb.Services) > 0 {
 			v.SystemB = &sb
 		}
 	}

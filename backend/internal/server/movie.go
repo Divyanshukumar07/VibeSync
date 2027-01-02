@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -65,6 +67,29 @@ func (a api) movie(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, m.Name, time.Time{}, reader)
 }
 
+func (a api) movieRoute(w http.ResponseWriter, r *http.Request) {
+	viewer := r.URL.Query().Get("viewer")
+	token := owner(r)
+	if token == "" && viewer != "" {
+		if c, e := r.Cookie("vs_media_" + viewer); e == nil {
+			token = c.Value
+		}
+	}
+	if token == "" {
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	if a.rooms.IsOwner(token) && !room.EqualSecret(owner(r), token) {
+		http.Error(w, "Session unavailable", 403)
+		return
+	}
+	dec, err := a.rooms.RouteMovieSegment(token, r.PathValue("id"), r.PathValue("gen"), r.PathValue("asset"), r.TLS != nil, r.URL.Query().Get("exclude"))
+	if err != nil {
+		writeCompatErr(w, err)
+		return
+	}
+	respond(w, 200, dec)
+}
+
 func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 	viewer := r.URL.Query().Get("viewer")
 	token := owner(r)
@@ -109,6 +134,38 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 		_, _ = (&movieWriter{ResponseWriter: w, request: r}).Write(body)
 		return
 	}
+	// When host System A is ON and a consented native helper worker child is attached,
+	// route HTTP LAN Stage 6 segments through the isolated worker and fall back transparently
+	// to the authoritative host file on any error/timeout/disconnect (FR-050, FR-168, AC-079).
+	// HTTPS listeners never cross to plain HTTP peer URLs (zero mixed content).
+	if r.TLS == nil && r.Method != http.MethodHead && !strings.HasSuffix(asset, ".m3u8") {
+		localBase := ""
+		if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+			if _, port, err := net.SplitHostPort(local.String()); err == nil && port != "" {
+				localBase = "http://127.0.0.1:" + port
+			}
+		}
+		if localBase != "" {
+			hid, body, digest, fo, handled := a.rooms.ServeCompatSegmentViaHelper(r.Context(), token, r.PathValue("id"), r.PathValue("gen"), asset, localBase)
+			if handled {
+				w.Header().Set("Content-Type", "video/mp4")
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("X-VibeSync-Source", "helper-peer")
+				w.Header().Set("X-VibeSync-Helper", hid)
+				if digest != "" {
+					w.Header().Set("X-VibeSync-SHA256", digest)
+				}
+				if fo {
+					w.Header().Set("X-VibeSync-Failover", "1")
+				}
+				http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, asset, time.Time{}, bytes.NewReader(body))
+				return
+			}
+			if fo {
+				w.Header().Set("X-VibeSync-Failover", "1")
+			}
+		}
+	}
 	handle, err := a.rooms.AcquireCompatAsset(token, r.PathValue("id"), r.PathValue("gen"), asset)
 	if err != nil {
 		writeCompatErr(w, err)
@@ -117,6 +174,7 @@ func (a api) movieCompat(w http.ResponseWriter, r *http.Request) {
 	defer handle.Close()
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-VibeSync-Source", "direct-host")
 	http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, asset, time.Time{}, handle.File)
 }
 

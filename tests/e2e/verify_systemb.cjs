@@ -54,7 +54,7 @@ async function main() {
 
     // 1. Host proposes Camera + Movie task with caps exceeding System A (40% CPU / 2048 MiB / 80 Mbps).
     await hostPage.getByTestId('systemb-propose-form').waitFor({ timeout: 5000 })
-    await hostPage.getByLabel('Movie relay').check()
+    await hostPage.getByLabel('Movie relay', { exact: true }).check()
     await hostPage.getByTestId('systemb-propose-btn').click()
     await guestPage.getByTestId('systemb-accept-btn').waitFor({ timeout: 5000 })
     const guestText = await guestPage.getByTestId('systemb-section').innerText()

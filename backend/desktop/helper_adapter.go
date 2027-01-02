@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 
@@ -12,7 +14,7 @@ import (
 )
 
 // DesktopHelperStatus reports the truthful System A eligibility, consent, idle,
-// and resource-enforcement status for this native Windows app launch (FR-164, FR-166).
+// worker-binary discovery, and resource-enforcement status for this native Windows app launch (FR-056, FR-164, FR-166).
 type DesktopHelperStatus struct {
 	Platform              helper.Platform          `json:"platform"`
 	Runtime               helper.RuntimeKind       `json:"runtime"`
@@ -20,10 +22,30 @@ type DesktopHelperStatus struct {
 	ConsentSource         string                   `json:"consentSource,omitempty"`
 	Eligible              bool                     `json:"eligible"`
 	ParticipantCanDisable bool                     `json:"participantCanDisable"` // false after acceptance (FR-164, BR-029)
-	WorkersRunning        bool                     `json:"workersRunning"`        // honest: false when no relay worker is spawned
+	WorkerBinaryPresent   bool                     `json:"workerBinaryPresent"`
+	WorkerBinaryNote      string                   `json:"workerBinaryNote,omitempty"`
+	WorkersRunning        bool                     `json:"workersRunning"` // honest: false when no relay worker is spawned
 	Decision              helper.SystemADecision   `json:"decision"`
 	Enforcement           helper.EnforcementReport `json:"enforcement"`
 	ExitNote              string                   `json:"exitNote"`
+}
+
+// discoverHelperWorkerBinary locates vibesync-helper.exe beside the running app binary
+// without launching it (never starts workers without consent & authorization, FR-056).
+func discoverHelperWorkerBinary() (string, bool, string) {
+	if runtime.GOOS != "windows" {
+		return "", false, "Native helper worker binary is packaged for Windows in this build."
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", false, "Could not locate application directory for vibesync-helper.exe."
+	}
+	candidate := filepath.Join(filepath.Dir(exe), "vibesync-helper.exe")
+	info, err := os.Stat(candidate)
+	if err != nil || info.IsDir() {
+		return "", false, "vibesync-helper.exe not present beside app binary; playback safely uses direct host."
+	}
+	return candidate, true, "vibesync-helper.exe found (idle until consented room authorization)."
 }
 
 type desktopConsentAdapter struct{ consent *ConsentStore }
@@ -172,6 +194,7 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 		ProtocolVersion: helper.ProtocolVersion,
 		SystemAConsent:  consentSt.Accepted,
 	})
+	_, workerPresent, workerNote := discoverHelperWorkerBinary()
 	return DesktopHelperStatus{
 		Platform:              platform,
 		Runtime:               helper.RuntimeNative,
@@ -179,6 +202,8 @@ func (d *Desktop) helperStatus(rooms *room.Store) DesktopHelperStatus {
 		ConsentSource:         consentSt.Source,
 		Eligible:              el.SystemAEligible,
 		ParticipantCanDisable: false,
+		WorkerBinaryPresent:   workerPresent,
+		WorkerBinaryNote:      workerNote,
 		WorkersRunning:        running,
 		Decision:              dec,
 		Enforcement:           enf,

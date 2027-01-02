@@ -89,12 +89,24 @@ export type SystemBTask = {
   requiresFreshConsent?: boolean
   notice?: string
 }
+export type SystemBServiceStatus = {
+  scope: string
+  state: 'available' | 'degraded' | 'unavailable'
+  coveredPct: number
+  acceptedHelpers: number
+  remainingMbps: number
+  fallbackToHost?: boolean
+  movieInterrupted: boolean
+  notice?: string
+}
 export type SystemBView = {
   systemAEnabled: boolean
   systemAWorkersRunning: boolean
   systemBTasks?: SystemBTask[]
   systemBWorkersRunning: boolean
   distributions?: Record<string, { scope: string; mode: 'equal' | 'custom'; sharesPct?: Record<string, number>; totalPct: number }>
+  services?: SystemBServiceStatus[]
+  notices?: string[]
   independentControl: boolean
   independentCaps: boolean
 }

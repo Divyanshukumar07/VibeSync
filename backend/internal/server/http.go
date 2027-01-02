@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -55,6 +56,7 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/media-session", a.mediaSession)
+	mux.HandleFunc("GET /api/movie/{id}/route/{gen}/{asset}", a.movieRoute)
 	mux.HandleFunc("GET /api/movie/{id}/compat/{gen}/{asset}", a.movieCompat)
 	mux.HandleFunc("GET /api/movie/{id}/subtitle/{file}", a.movieSubtitle)
 	mux.HandleFunc("GET /api/movie/{id}", a.movie)
@@ -161,6 +163,93 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		w.Header().Set("X-VibeSync-SHA256", desc.SHA256)
 		http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, desc.AssetName, time.Time{}, h.File)
 	})
+	mux.HandleFunc("POST /api/helper/session/register", func(w http.ResponseWriter, r *http.Request) {
+		if !localPrivateLAN(r) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		tok := helperMemberToken(r)
+		if tok == "" {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		var req helper.SessionRegisterRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if strings.TrimSpace(req.Endpoint) != "" {
+			u, uerr := url.Parse(strings.TrimSpace(req.Endpoint))
+			if uerr != nil {
+				fail(w, 400, helper.ErrSessionEndpoint)
+				return
+			}
+			epIP, perr := netip.ParseAddr(u.Hostname())
+			if perr != nil {
+				fail(w, 400, helper.ErrSessionEndpoint)
+				return
+			}
+			epIP = epIP.Unmap()
+			remoteIP := endpoint(r.RemoteAddr)
+			// Prevent a LAN peer from advertising loopback or another device's IP (peer SSRF guard).
+			if !remoteIP.IsLoopback() && epIP != remoteIP {
+				fail(w, 400, helper.ErrSessionEndpoint)
+				return
+			}
+		}
+		snap, err := a.rooms.RegisterHelperSession(tok, req)
+		if err != nil {
+			status := 403
+			if errors.Is(err, helper.ErrIncompatibleVersion) || errors.Is(err, helper.ErrSessionEndpoint) || errors.Is(err, helper.ErrSessionInvalid) || errors.Is(err, helper.ErrInvalidScope) {
+				status = 400
+			}
+			fail(w, status, err)
+			return
+		}
+		respond(w, 200, snap)
+	})
+	mux.HandleFunc("POST /api/helper/session/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		if !localPrivateLAN(r) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		tok := helperMemberToken(r)
+		if tok == "" {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		var tel helper.WorkerTelemetry
+		if !decode(w, r, &tel) {
+			return
+		}
+		snap, sysA, err := a.rooms.HeartbeatHelperSession(tok, tel)
+		if err != nil {
+			status := 403
+			if errors.Is(err, helper.ErrSessionInvalid) {
+				status = 400
+			} else if errors.Is(err, helper.ErrHelperNotFound) {
+				status = 404
+			}
+			fail(w, status, err)
+			return
+		}
+		respond(w, 200, map[string]any{"session": snap, "systemAEnabled": sysA})
+	})
+	mux.HandleFunc("POST /api/helper/session/unregister", func(w http.ResponseWriter, r *http.Request) {
+		if !localPrivateLAN(r) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		tok := helperMemberToken(r)
+		if tok == "" {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		if err := a.rooms.UnregisterHelperSession(tok); err != nil {
+			fail(w, 403, err)
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("POST /api/helper/capacity-check", func(w http.ResponseWriter, r *http.Request) {
 		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
 			fail(w, 403, room.ErrDenied)
@@ -253,7 +342,8 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if !a.localRequest(r) || (r.TLS != nil && !isGuestHTTPSPath(r.URL.Path)) ||
-			(r.Method == "POST" && !sameOrigin(r)) ||
+			(r.Method == "POST" && !strings.HasPrefix(r.URL.Path, "/api/helper/session/") && !sameOrigin(r)) ||
+			(r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/helper/session/") && !sameOriginRead(r)) ||
 			((r.URL.Path == "/api/live" || r.URL.Path == "/api/probe") && (!sameOrigin(r) || !sameOriginRead(r))) ||
 			((r.URL.Path == "/api/cache" || strings.HasPrefix(r.URL.Path, "/api/helper/") || strings.HasPrefix(r.URL.Path, "/api/secure/") || strings.HasPrefix(r.URL.Path, "/api/update/") || strings.HasPrefix(r.URL.Path, "/api/movie/") || strings.HasPrefix(r.URL.Path, "/api/desktop/movie/")) && !sameOriginRead(r)) {
 			fail(w, 403, room.ErrDenied)
@@ -267,6 +357,8 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 				category, maximum = "entry", 20
 			} else if strings.HasPrefix(r.URL.Path, "/api/helper/segment/") {
 				category, maximum = "helper-data", 1200
+			} else if strings.HasPrefix(r.URL.Path, "/api/helper/session/") {
+				category, maximum = "helper-session", 240
 			} else if strings.HasPrefix(r.URL.Path, "/api/helper/") {
 				category, maximum = "helper-catalog", 60
 			} else if strings.HasPrefix(r.URL.Path, "/api/update/pair/request") {
@@ -380,6 +472,22 @@ func isLocalHost(r *http.Request) bool {
 	}
 	host, _, _ := net.SplitHostPort(r.Host)
 	return endpoint(r.RemoteAddr).IsLoopback() && (host == "localhost" || host == "127.0.0.1")
+}
+
+// localPrivateLAN restricts native helper session endpoints to non-TLS loopback or private LAN peers.
+func localPrivateLAN(r *http.Request) bool {
+	if r.TLS != nil {
+		return false
+	}
+	remote := endpoint(r.RemoteAddr)
+	return remote.IsLoopback() || (remote.Is4() && (remote.IsPrivate() || remote.IsLinkLocalUnicast()))
+}
+
+func helperMemberToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-VibeSync-Member-Token")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 }
 
 func owner(r *http.Request) string {

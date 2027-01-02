@@ -7,6 +7,8 @@ if ($Install -or -not (Test-Path (Join-Path $Frontend 'node_modules\.bin\vite.cm
 Invoke-VibeBuildStep 'npm.cmd' @('--prefix', $Frontend, 'run', 'build')
 $Binary = Join-Path $Root 'bin\vibesync-server.exe'
 Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-o', $Binary, './cmd/vibesync')
+$HelperBinary = Join-Path $Root 'bin\vibesync-helper.exe'
+Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-o', $HelperBinary, './cmd/vibesync-helper')
 $WebAssets = Join-Path $Backend 'desktop\web'
 # This directory contains generated frontend assets only. Check the resolved
 # absolute target before deleting it, so old bundles are not embedded forever.
@@ -23,4 +25,4 @@ Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-tags', 'produ
 if ($TestDesktop) {
     Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-tags', 'production', '-ldflags', '-H windowsgui -X main.testMode=true', '-o', (Join-Path $Root 'bin\VibeSync-test.exe'), './desktop')
 }
-Write-Host "Built $DesktopBinary and $Binary"
+Write-Host "Built $DesktopBinary, $Binary and $HelperBinary"

@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -92,6 +93,7 @@ func SpawnManagedWorker(ctx context.Context, binPath string, caps ResourceCaps, 
 		"-max-upload-mbps", strconv.Itoa(caps.MaxUploadMbps),
 	)
 	cmd.Env = minimalWorkerEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		_ = limiter.Release()

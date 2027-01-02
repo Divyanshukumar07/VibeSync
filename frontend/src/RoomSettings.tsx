@@ -127,19 +127,37 @@ export function RoomSettingsPanel({
   const [cacheStats, setCacheStats] = useState<CacheStats>()
   const [cacheBusy, setCacheBusy] = useState(false)
   const [cacheNote, setCacheNote] = useState('')
-  const [helperSummary, setHelperSummary] = useState<{ workersActive: boolean; helpersCount: number; ownerAuthority: string }>()
+  const [helperSummary, setHelperSummary] = useState<{
+    workersActive: boolean
+    helpersCount: number
+    ownerAuthority: string
+    sessionsCount: number
+    segmentsRelayed: number
+    bytesRelayed: number
+    inJobCount: number
+  }>()
   useEffect(() => {
     if (!session.host) return
     let active = true
     void fetch('/api/cache').then(r => r.ok ? r.json() as Promise<CacheStats> : undefined)
       .then(s => { if (active && s) setCacheStats(s) }).catch(() => {})
-    void fetch('/api/helper/status').then(r => r.ok ? r.json() as Promise<{ workersActive?: boolean; helpers?: unknown[]; authority?: { ownerAuthority?: string } }> : undefined)
+    void fetch('/api/helper/status').then(r => r.ok ? r.json() as Promise<{
+      workersActive?: boolean
+      helpers?: unknown[]
+      sessions?: { workerAttached?: boolean; inJobObject?: boolean; telemetry?: { segmentsRelayed?: number; bytesRelayed?: number } }[]
+      authority?: { ownerAuthority?: string }
+    }> : undefined)
       .then(h => {
         if (active && h) {
+          const sessions = h.sessions ?? []
           setHelperSummary({
             workersActive: !!h.workersActive,
             helpersCount: h.helpers?.length ?? 0,
             ownerAuthority: h.authority?.ownerAuthority ?? 'go-room-owner',
+            sessionsCount: sessions.length,
+            segmentsRelayed: sessions.reduce((acc, s) => acc + (s.telemetry?.segmentsRelayed ?? 0), 0),
+            bytesRelayed: sessions.reduce((acc, s) => acc + (s.telemetry?.bytesRelayed ?? 0), 0),
+            inJobCount: sessions.filter(s => s.inJobObject).length,
           })
         }
       }).catch(() => {})
@@ -240,7 +258,9 @@ export function RoomSettingsPanel({
         </p>
         <p className="settings-note" data-testid="helper-telemetry-summary">
           {helperSummary
-            ? `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: ${helperSummary.workersActive ? 'yes' : '0'} · ${helperSummary.workersActive ? 'Live telemetry active' : 'No active worker telemetry'}.`
+            ? (helperSummary.workersActive
+                ? `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: ${helperSummary.inJobCount} (Job Object) · Relayed: ${helperSummary.segmentsRelayed} seg (${formatMiB(helperSummary.bytesRelayed)}).`
+                : `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: 0 · No active worker telemetry.`)
             : 'Loading helper status…'}
         </p>
       </section>}

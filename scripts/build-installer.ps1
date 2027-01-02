@@ -57,9 +57,13 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
 $AppExe = Join-Path $StageDir 'VibeSync.exe'
 $HelperExe = Join-Path $StageDir 'vibesync-updater.exe'
+$WorkerExe = Join-Path $StageDir 'vibesync-helper.exe'
 
 Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-tags', 'production', '-ldflags', "-H windowsgui $LdFlagsBase", '-o', $AppExe, './desktop')
 Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-ldflags', "-H windowsgui $LdFlagsBase", '-o', $HelperExe, './cmd/vibesync-updater')
+# Keep console subsystem for vibesync-helper.exe so stdin/stdout pipes remain deterministic;
+# supervisor sets HideWindow: true so no console window flashes on Windows.
+Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-ldflags', $LdFlagsBase, '-o', $WorkerExe, './cmd/vibesync-helper')
 
 $NoticeText = @"
 VibeSync $Version (Windows amd64)
@@ -93,6 +97,7 @@ function Invoke-AuthenticodeSign([string]$Path) {
 if ($Sign) {
     Invoke-AuthenticodeSign $AppExe
     Invoke-AuthenticodeSign $HelperExe
+    Invoke-AuthenticodeSign $WorkerExe
 } else {
     Write-Host 'NOTE: UNSIGNED DEV/TEST BUILD - Authenticode certificate not supplied.'
 }

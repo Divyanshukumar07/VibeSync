@@ -54,6 +54,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 [Files]
 Source: "{#SourceDir}\VibeSync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\vibesync-updater.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\vibesync-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]

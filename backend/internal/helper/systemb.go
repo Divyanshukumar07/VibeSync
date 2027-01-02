@@ -16,7 +16,7 @@ const (
 	MaxSystemBWeight       = 10000.0
 	MaxSystemBRAMBytes     = int64(64) * 1024 * 1024 * 1024 // 64 GiB sanity bound
 	MaxSystemBUploadMbps   = 10000
-	MaxSystemBScopesPerReq = 6
+	MaxSystemBScopesPerReq = 8
 )
 
 var (
@@ -34,20 +34,33 @@ var (
 type ServiceScope string
 
 const (
-	ScopeMovieRelay    ServiceScope = "movie-relay"
-	ScopeAudioRelay    ServiceScope = "audio-relay"
-	ScopeFFmpegCompat  ServiceScope = "ffmpeg-compat"
-	ScopeCameraForward ServiceScope = "camera-forward"
-	ScopeMicForward    ServiceScope = "mic-forward"
-	ScopeChatDelivery  ServiceScope = "chat-delivery"
+	ScopeMovieRelay        ServiceScope = "movie-relay"
+	ScopeFullMovieRelay    ServiceScope = "full-movie-relay"
+	ScopePartialMovieRelay ServiceScope = "partial-movie-relay"
+	ScopeAudioRelay        ServiceScope = "audio-relay"
+	ScopeFFmpegCompat      ServiceScope = "ffmpeg-compat"
+	ScopeCameraForward     ServiceScope = "camera-forward"
+	ScopeMicForward        ServiceScope = "mic-forward"
+	ScopeChatDelivery      ServiceScope = "chat-delivery"
 )
 
 func ValidServiceScope(s ServiceScope) bool {
 	switch s {
-	case ScopeMovieRelay, ScopeAudioRelay, ScopeFFmpegCompat, ScopeCameraForward, ScopeMicForward, ScopeChatDelivery:
+	case ScopeMovieRelay, ScopeFullMovieRelay, ScopePartialMovieRelay, ScopeAudioRelay, ScopeFFmpegCompat, ScopeCameraForward, ScopeMicForward, ScopeChatDelivery:
 		return true
 	}
 	return false
+}
+
+var allServiceScopes = []ServiceScope{
+	ScopeMovieRelay,
+	ScopeFullMovieRelay,
+	ScopePartialMovieRelay,
+	ScopeAudioRelay,
+	ScopeFFmpegCompat,
+	ScopeCameraForward,
+	ScopeMicForward,
+	ScopeChatDelivery,
 }
 
 // TaskStatus truthfully tracks each System B agreement lifecycle (never fabricates active workers).
@@ -119,16 +132,31 @@ type ScopeDistribution struct {
 	TotalPct  float64            `json:"totalPct"`
 }
 
+// ServiceStatus reports honest post-disconnect/runtime availability for one System B scope (FR-176, FR-177).
+// MovieInterrupted is always false: camera/mic helper loss never stops movie playback.
+type ServiceStatus struct {
+	Scope            ServiceScope `json:"scope"`
+	State            string       `json:"state"` // "available" | "degraded" | "unavailable"
+	CoveredPct       float64      `json:"coveredPct"`
+	AcceptedHelpers  int          `json:"acceptedHelpers"`
+	RemainingMbps    int          `json:"remainingMbps"`
+	FallbackToHost   bool         `json:"fallbackToHost,omitempty"`
+	MovieInterrupted bool         `json:"movieInterrupted"` // always false invariant (FR-177)
+	Notice           string       `json:"notice,omitempty"`
+}
+
 // ConcurrentHelperView exposes System A and System B separately with independence invariants (FR-179).
 type ConcurrentHelperView struct {
-	SystemAEnabled        bool                          `json:"systemAEnabled"`
-	SystemACaps           ResourceCaps                  `json:"systemACaps"`
-	SystemAWorkersRunning bool                          `json:"systemAWorkersRunning"`
-	SystemBTasks          []SystemBTask                 `json:"systemBTasks,omitempty"`
-	SystemBWorkersRunning bool                          `json:"systemBWorkersRunning"`
-	Distributions         map[string]ScopeDistribution  `json:"distributions,omitempty"`
-	IndependentControl    bool                          `json:"independentControl"` // true: toggling A never stops B
-	IndependentCaps       bool                          `json:"independentCaps"`    // true: A caps never cap B
+	SystemAEnabled        bool                         `json:"systemAEnabled"`
+	SystemACaps           ResourceCaps                 `json:"systemACaps"`
+	SystemAWorkersRunning bool                         `json:"systemAWorkersRunning"`
+	SystemBTasks          []SystemBTask                `json:"systemBTasks,omitempty"`
+	SystemBWorkersRunning bool                         `json:"systemBWorkersRunning"`
+	Distributions         map[string]ScopeDistribution `json:"distributions,omitempty"`
+	Services              []ServiceStatus              `json:"services,omitempty"`
+	Notices               []string                     `json:"notices,omitempty"`
+	IndependentControl    bool                         `json:"independentControl"` // true: toggling A never stops B
+	IndependentCaps       bool                         `json:"independentCaps"`    // true: A caps never cap B
 }
 
 type scopeDistConfig struct {
@@ -137,18 +165,21 @@ type scopeDistConfig struct {
 }
 
 // SystemBManager owns explicit consent-based System B tasks, Equal/Custom weight
-// normalization, dynamic scope/share adjustments, and strict System A independence.
+// normalization, dynamic scope/share adjustments, disconnect redistribution,
+// and strict System A independence.
 type SystemBManager struct {
-	mu      sync.Mutex
-	tasks   map[string]*SystemBTask
-	dists   map[ServiceScope]scopeDistConfig
-	nextVer uint64
+	mu       sync.Mutex
+	tasks    map[string]*SystemBTask
+	dists    map[ServiceScope]scopeDistConfig
+	services map[ServiceScope]ServiceStatus
+	nextVer  uint64
 }
 
 func NewSystemBManager() *SystemBManager {
 	return &SystemBManager{
-		tasks: make(map[string]*SystemBTask),
-		dists: make(map[ServiceScope]scopeDistConfig),
+		tasks:    make(map[string]*SystemBTask),
+		dists:    make(map[ServiceScope]scopeDistConfig),
+		services: make(map[ServiceScope]ServiceStatus),
 	}
 }
 
@@ -293,6 +324,9 @@ func (m *SystemBManager) RespondTask(actorID, taskID string, accept bool, now ti
 		t.AcceptedScopes = append([]ServiceScope(nil), t.Scopes...)
 		t.AcceptedCommitment = t.Commitment
 		t.Notice = "Accepted; awaiting worker runtime (no live relay process runs in this build)."
+		for _, sc := range t.Scopes {
+			delete(m.services, sc)
+		}
 	} else {
 		t.Status = StatusRejected
 		t.AcceptedScopes = nil
@@ -514,36 +548,171 @@ func (m *SystemBManager) OnMemberRemoved(helperID, reason string, now time.Time)
 	}
 }
 
-// Clear resets all System B tasks and distributions on room end/shutdown.
+// AcceptedHelperCommitments returns the summed accepted System B resource commitments
+// for helperID so combined A+B accounting prevents oversubscription (FR-175, BR-032).
+func (m *SystemBManager) AcceptedHelperCommitments(helperID string) (cpu float64, ram int64, mbps float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.HelperID == helperID && t.Status == StatusAccepted {
+			cpu += float64(t.AcceptedCommitment.MaxCPUPercent)
+			ram += t.AcceptedCommitment.MaxRAMBytes
+			mbps += float64(t.AcceptedCommitment.MaxUploadMbps)
+		}
+	}
+	return cpu, ram, mbps
+}
+
+// RedistributeOnDisconnect marks helperID's active/proposed tasks unavailable and attempts
+// to rebalance affected scopes strictly across remaining already-accepting online helpers
+// within their accepted capacity — NEVER recruiting an unconsenting PC (FR-050, FR-176, FR-177).
+// Affected camera/mic services that cannot be sustained report explicit "unavailable" / "degraded"
+// status while guaranteeing MovieInterrupted == false.
+func (m *SystemBManager) RedistributeOnDisconnect(helperID string, onlineEligible map[string]bool, hostFallbackMbps map[ServiceScope]int, reason string, now time.Time) []ServiceStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.TrimSpace(reason) == "" {
+		reason = "Helper disconnected; attempted redistribution across already-accepting helpers only."
+	}
+	affectedLostMbps := make(map[ServiceScope]int)
+	affected := make(map[ServiceScope]bool)
+	for _, t := range m.tasks {
+		if t.HelperID != helperID || (t.Status != StatusProposed && t.Status != StatusAccepted) {
+			continue
+		}
+		wasAccepted := t.Status == StatusAccepted
+		m.nextVer++
+		t.Version = m.nextVer
+		t.UpdatedAtUnix = now.Unix()
+		t.Status = StatusUnavailable
+		t.NormalizedSharePct = 0
+		t.ScopeSharesPct = nil
+		t.RequiresFreshConsent = false
+		t.Notice = reason
+		if wasAccepted {
+			for _, sc := range t.Scopes {
+				affected[sc] = true
+				affectedLostMbps[sc] += t.AcceptedCommitment.MaxUploadMbps
+			}
+		}
+	}
+	if len(affected) == 0 {
+		return nil
+	}
+	m.recomputeAllLocked()
+
+	var updates []ServiceStatus
+	for _, sc := range allServiceScopes {
+		if !affected[sc] {
+			continue
+		}
+		remaining := m.acceptedForScopeLocked(sc)
+		usable := 0
+		remMbps := 0
+		for _, rt := range remaining {
+			if onlineEligible != nil && !onlineEligible[rt.HelperID] {
+				continue
+			}
+			usable++
+			remMbps += rt.AcceptedCommitment.MaxUploadMbps
+		}
+		hostMbps := 0
+		if hostFallbackMbps != nil {
+			hostMbps = max(0, hostFallbackMbps[sc])
+		}
+		lost := max(1, affectedLostMbps[sc])
+		totalCap := remMbps + hostMbps
+		st := ServiceStatus{
+			Scope:            sc,
+			AcceptedHelpers:  usable,
+			RemainingMbps:    remMbps,
+			FallbackToHost:   hostMbps > 0 && usable == 0,
+			MovieInterrupted: false,
+		}
+		switch {
+		case totalCap >= lost && (usable > 0 || hostMbps >= lost):
+			st.State = "available"
+			st.CoveredPct = 100
+			if usable > 0 {
+				st.Notice = "Redistributed across remaining already-accepting helpers within capacity. Movie playback continues."
+			} else {
+				st.FallbackToHost = true
+				st.Notice = "Helper lost; service sustained on safe host capacity. Movie playback continues."
+			}
+		case totalCap > 0:
+			st.State = "degraded"
+			st.CoveredPct = math.Round(math.Min(99.9, (float64(totalCap)/float64(lost))*1000)) / 10
+			if sc == ScopeCameraForward || sc == ScopeMicForward {
+				st.Notice = "Helper loss reduced camera/mic forwarding capacity; some feeds may be unavailable. Movie playback continues."
+			} else {
+				st.Notice = "Helper loss reduced capacity; remaining accepting helpers cover partial load. Movie playback continues."
+			}
+		default:
+			st.State = "unavailable"
+			st.CoveredPct = 0
+			if sc == ScopeCameraForward || sc == ScopeMicForward {
+				st.Notice = "Camera/microphone forwarding is unavailable due to helper loss or overload (no unconsenting PC recruited). Movie playback continues."
+			} else {
+				st.Notice = "Service is unavailable: no remaining accepting helpers and insufficient host capacity (no unconsenting PC recruited). Movie playback continues."
+			}
+		}
+		m.services[sc] = st
+		updates = append(updates, st)
+	}
+	return updates
+}
+
+// Clear resets all System B tasks, distributions, and service statuses on room end/shutdown.
 func (m *SystemBManager) Clear() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.tasks = make(map[string]*SystemBTask)
 	m.dists = make(map[ServiceScope]scopeDistConfig)
+	m.services = make(map[ServiceScope]ServiceStatus)
 }
 
 // Snapshot returns the concurrent System A + System B view (FR-179).
-// If forMemberID != "", only tasks belonging to that member are returned (least privilege).
+// If forMemberID != "", only tasks belonging to that member are returned (least privilege),
+// while aggregate service-loss notices (FR-177) stay visible so affected viewers are informed.
 func (m *SystemBManager) Snapshot(systemAEnabled bool, forMemberID string) ConcurrentHelperView {
+	return m.SnapshotWithRuntime(systemAEnabled, false, false, forMemberID)
+}
+
+// SnapshotWithRuntime includes truthful live worker flags when supervised workers are active.
+func (m *SystemBManager) SnapshotWithRuntime(systemAEnabled, sysAWorkersRunning, sysBWorkersRunning bool, forMemberID string) ConcurrentHelperView {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	dists := m.recomputeAllLocked()
 	out := ConcurrentHelperView{
 		SystemAEnabled:        systemAEnabled,
 		SystemACaps:           SystemACaps(),
-		SystemAWorkersRunning: false,
-		SystemBWorkersRunning: false,
+		SystemAWorkersRunning: sysAWorkersRunning,
+		SystemBWorkersRunning: sysBWorkersRunning,
 		IndependentControl:    true,
 		IndependentCaps:       true,
 	}
 	if forMemberID == "" && len(dists) > 0 {
 		out.Distributions = dists
 	}
+	for _, sc := range allServiceScopes {
+		if st, ok := m.services[sc]; ok {
+			out.Services = append(out.Services, st)
+			if st.State == "degraded" || st.State == "unavailable" {
+				if st.Notice != "" {
+					out.Notices = append(out.Notices, st.Notice)
+				}
+			}
+		}
+	}
 	for _, t := range m.tasks {
 		if forMemberID != "" && t.HelperID != forMemberID {
 			continue
 		}
-		out.SystemBTasks = append(out.SystemBTasks, cloneTask(t))
+		cp := cloneTask(t)
+		if sysBWorkersRunning && cp.Status == StatusAccepted {
+			cp.WorkerRunning = true
+		}
+		out.SystemBTasks = append(out.SystemBTasks, cp)
 	}
 	sort.Slice(out.SystemBTasks, func(i, j int) bool {
 		if out.SystemBTasks[i].HelperID != out.SystemBTasks[j].HelperID {
@@ -570,9 +739,8 @@ func (m *SystemBManager) recomputeAllLocked() map[string]ScopeDistribution {
 		t.ScopeSharesPct = nil
 		t.NormalizedSharePct = 0
 	}
-	allScopes := []ServiceScope{ScopeMovieRelay, ScopeAudioRelay, ScopeFFmpegCompat, ScopeCameraForward, ScopeMicForward, ScopeChatDelivery}
 	out := make(map[string]ScopeDistribution)
-	for _, sc := range allScopes {
+	for _, sc := range allServiceScopes {
 		eligible := m.acceptedForScopeLocked(sc)
 		if len(eligible) == 0 {
 			continue

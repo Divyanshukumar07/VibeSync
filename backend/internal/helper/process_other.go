@@ -23,8 +23,25 @@ type WorkerTelemetry struct {
 	UptimeSec       float64 `json:"uptimeSec"`
 }
 
+var errWorkerUnsupported = errors.New("managed helper worker process is only supported on Windows in this build")
+
 type ManagedWorker struct{}
 
 func SpawnManagedWorker(_ context.Context, _ string, _ ResourceCaps, _ int) (*ManagedWorker, error) {
-	return nil, errors.New("managed helper worker process is only supported on Windows in this build")
+	return nil, errWorkerUnsupported
 }
+
+func (*ManagedWorker) PID() int                           { return 0 }
+func (*ManagedWorker) InJobObject() bool                  { return false }
+func (*ManagedWorker) Addr() string                       { return "" }
+func (*ManagedWorker) EnforcementReport() EnforcementReport { return EnforcementReport{} }
+func (*ManagedWorker) FetchAndCache(_ context.Context, _, _, _ string, _ uint64, _, _ string) (int, string, float64, error) {
+	return 0, "", 0, errWorkerUnsupported
+}
+func (*ManagedWorker) RelayRead(_ context.Context, _ string, _ uint64, _ string) ([]byte, string, error) {
+	return nil, "", errWorkerUnsupported
+}
+func (*ManagedWorker) Stats(_ context.Context) (WorkerTelemetry, error) {
+	return WorkerTelemetry{}, errWorkerUnsupported
+}
+func (*ManagedWorker) Close() error { return nil }
