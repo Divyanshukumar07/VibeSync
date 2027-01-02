@@ -1,6 +1,6 @@
 # VibeSync v1.3 Release Readiness Report (SRS v2.7.2 Audit)
 
-- **Branch**: `stable` | **Commit**: `5eb9d5b762887cd926360c0007f84716e5b9f75d` (+ uncommitted Phase 3 sprint: `FR-064`, `FR-068`, `FR-069`, `FR-070`, `[Proposed] FR-073`)
+- **Branch**: `stable` | **Commit**: `9cc276d2e6196c38898004153851b2a6ac402df6` (+ uncommitted Phase 3 hardening sprint: `[Open] FR-057`, `FR-175`, `FR-180`, `FR-187`, `FR-205`)
 - **Master SRS**: `DOCUMENTATION/VibeSync_SRS_v2.7.2.docx` (`459` requirements: `FR-001..220`, `NFR-001..064`, `BR-001..047`, `AC-001..128`)
 - **Companion tracker**: `DOCUMENTATION/VibeSync_SRS_Implementation_Tracker.md`
 - **AppVersion metadata**: `0.1.0` (`Channel = "stable"`, untouched during this read-only audit)
@@ -11,19 +11,19 @@
 
 | Metric | Formula | Result |
 |---|---|---:|
-| **Strict Completion** | `IMPLEMENTED_AND_TESTED / 459` | **277 / 459 (60.3%)** |
-| **Code-Complete Progress** | `(IT + INT) / 459` | **397 / 459 (86.5%)** *(incl. `[Proposed]` `FR-055`, `FR-073`)* |
-| **Any Implementation Started** | `(IT + INT + PI) / 459` | **425 / 459 (92.6%)** |
+| **Strict Completion** | `IMPLEMENTED_AND_TESTED / 459` | **278 / 459 (60.6%)** |
+| **Code-Complete Progress** | `(IT + INT) / 459` | **398 / 459 (86.7%)** *(incl. `[Proposed]` `FR-055`, `FR-073`)* |
+| **Any Implementation Started** | `(IT + INT + PI) / 459` | **426 / 459 (92.8%)** |
 | **Core Non-Helper Strict** *(excl. 82 Systems A/B items)* | `IT_core / 377` | **274 / 377 (72.7%)** |
 | **Core Non-Helper Code-Complete** | `(IT_core + INT_core) / 377` | **361 / 377 (95.8%)** |
-| **Helper-Specific Progress** *(82 Systems A/B items)* | `(IT_h + INT_h) / 82` | **36 / 82 (43.9%)** *(3 IT + 33 INT; +17 PI = 64.6% started)* |
+| **Helper-Specific Progress** *(82 Systems A/B items)* | `(IT_h + INT_h) / 82` | **37 / 82 (45.1%)** *(4 IT + 33 INT; +17 PI = 65.9% started)* |
 
 | Status | Count | % of 459 |
 |---|---:|---:|
-| `IMPLEMENTED_AND_TESTED` | 277 | 60.3% |
+| `IMPLEMENTED_AND_TESTED` | 278 | 60.6% |
 | `IMPLEMENTED_BUT_NOT_FULLY_TESTED` | 120 | 26.1% |
 | `PARTIALLY_IMPLEMENTED` | 28 | 6.1% |
-| `NOT_IMPLEMENTED` | 33 | 7.2% |
+| `NOT_IMPLEMENTED` | 32 | 7.0% |
 | `BLOCKED` | 1 | 0.2% |
 | `NOT_APPLICABLE` | 0 | 0.0% |
 
@@ -51,7 +51,8 @@
 - **Real System B Movie/Audio-Relay Execution Sprint (`FR-048`, `FR-053`, `FR-171`, `FR-174`, `FR-179`, hardened & committed/pushed at `6796591`)**: Fixes concurrent isolation (`SB-HIGH-1`) by running System A (`laneA`, strictly clamped to `20% / 1,024 MiB / 50 Mbps`) and System B (`laneB`, accepted `bCaps` via `ApplySystemBCaps`) in **two separate `vibesync-helper.exe` processes & Windows Job Objects** with separate `relayAuth` tokens, listeners, and `SourceTokenClaims.Lane`. Turning System A OFF never stops `laneB`, and withdrawing System B preserves `laneA`'s exact PID. **Verified live** by `TestRealSystemBMovieRelayExecution` (`REAL_SYSTEMB_EXEC_PASS caps=40%/2048MiB/80Mbps survivedSysAOff=true withdrawClean=true`) and `TestHTTPSHelperProxyZeroMixedContent` (`HTTPS_HELPER_PROXY_PASS tlsHostProxied=true crashFailover=true`).
 - **Phase 1 Hardened System B Digest-Only Chat Verification (`FR-049`, `FR-050`, `FR-170`, `FR-176`, `FR-177`, committed & pushed at `cd5fbcc`)**: Re-architected `POST /relay-chat` (`chat_relay.go`) after security audit caught plaintext chat exposure & `chat-receive` bypass (`CHAT-HIGH-1`): envelopes are now **digest-only zero-PII commitments** (`SealChatEnvelope` keeps chat text, sender ID, and display name strictly at the host), `canChatReceive` is enforced at both host and participant `laneB` fail-closed `allowChat` gate (`403` immediately on revoke), async dispatch is bounded to 4 in-flight goroutines, trailing JSON / oversized `payloadBytes` / zero `MsgID` return `400`, conflicting `(RoomEpoch, MsgID)` returns `409`, `400`/`403`/`409`/`429` rejections never tear down healthy `laneB` movie-relay workers (`ChatRelayStatusError`), and UI honestly labels metrics `Chat verified: N` (with `systemAActive` dedup guard). Note: this worker performs digest verification & pacing only — **direct host remains sole authoritative recipient chat delivery**. `FR-176` remains honestly `PARTIALLY_IMPLEMENTED`. **Verified live** by `TestRealSystemBChatDeliveryWorkerAndFailover` (`REAL_SYSTEMB_CHAT_PASS zeroPII=true receiveRevoke403=true replayDedup=true ringEvict512=true conflict409=true badReq400=true unauth403=true laneBSurvivedReject=true failover=true`) and `P1_E2E_SUMMARY pass=8 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`.
 - **Hardened Real OS Telemetry, Admission-Time Combined Budget, Overload Preference, Loss Continuity & Host Reactivation (`FR-033`, `FR-050`, `FR-051`, `FR-054`, `[Proposed] FR-055`, committed & pushed at `5eb9d5b`)**: Adds Win32 `GetProcessTimes` delta CPU% + `K32GetProcessMemoryInfo` WorkingSet RAM (`metrics_windows.go`, honest `nil`/`0` on `!windows`), rolling outbound Mbps, separate `lastSegmentLatencyMs` / `lastChatLatencyMs`, and `measuredAtUnixMs` (validated against `CPU>100`, `NaN`, `Inf`, negative); adds `>=90%`-cap overload preference (`pickSystemBRelayLocked`), `HelperLossSummary` honestly admitting buffering on direct-host fallback (`movieInterrupted: false`), admission-time `ErrCombinedBudgetExceeded` (`409`) enforcement across `laneA` + `laneB` (CPU/RAM/upload overflow rejected without killing active lanes), `CapacityStates` device `100%` CPU check, `TelemetrySource` (`local-worker` vs `peer-reported`) & `TelemetryStale` deprioritization, `curCPU < s.prevCPU` wrap reset, `ReactivateHelper` live admission/connection/expiry/consent guard, explicit `[Proposed]` classification for `FR-055`, collapsible `<details data-testid="systemb-advanced-limits">` hiding raw CPU% from the primary System B assignment form, and host-only `POST /api/helper/reactivate` (guest `403`, incompatible/ineligible `400`). **Verified live** by `TestPhase3RealMetricsOverloadBudgetLossAndReactivation` (`FR055_REAL_METRICS_PASS pid=12964 inJob=true cpuPct=0.74 workingSetMiB=10.96 uploadMbps=11.91 segLatMs=1.23 chatLatMs=0.00 diskWrites=0`, `PHASE3_FR033_FR050_FR051_FR054_FR055_PASS`) and `P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`. *(`FR-182` camera/mic forwarding remains deferred — requires DTLS-SRTP/SFU or E2EE SFrame + publisher-consent tokens; remote `ffmpeg-compat` deferred to avoid exposing movie bytes or duplicating Stage 6.)*
-- **Phase 3 Native Helper Eligibility, Service-Terms Clarity & Cross-Task Isolation (`FR-064`, `FR-068`, `FR-069`, `FR-070`, `[Proposed] FR-073`, uncommitted on `stable`)**: Adds server-derived host-only `Member.HelperEligible`/`Member.HelperActive` (`store.go`, `helper.go`, `client.ts`), `[Native active]`/`[Native eligible]`/`[Browser / view-only]` participant selector labels + browser warning hint (`SystemBPanel.tsx`), and plain-language `scopeDescription` terms shown on `proposed` tasks before Accept/Reject. **Verified live** by `TestPhase3NativeEligibilityPriorTaskAndStayInRoom` (`PHASE3_FR064_FR068_FR069_FR070_FR073_PASS bytes=34761 sha=8d8eff7c1463 priorTaskIsolated=true browserForge403=true guestHidden=true rejectSafe=true discCleared=true stayedInRoom=true`) and `P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`. Only 2 FRs remain `NOT_IMPLEMENTED` (`FR-057 [Open]`, `FR-182 [Confirmed]`).
+- **Native Helper Eligibility, Forgery Guard & Cross-Task Isolation (`FR-064`, `FR-068`, `FR-069`, `FR-070`, `[Proposed] FR-073`, committed & pushed at `9cc276d`)**: Adds server-derived host-only `Member.HelperEligible`/`Member.HelperActive` (`store.go`, `helper.go`, `client.ts`), `[Native active]`/`[Native eligible]`/`[Browser / view-only]` participant selector labels + browser warning hint (`SystemBPanel.tsx`), and plain-language `scopeDescription` terms shown on `proposed` tasks before Accept/Reject. **Verified live** by `TestPhase3NativeEligibilityPriorTaskAndStayInRoom` (`PHASE3_FR064_FR068_FR069_FR070_FR073_PASS bytes=34761 sha=8d8eff7c1463 priorTaskIsolated=true browserForge403=true guestHidden=true rejectSafe=true discCleared=true stayedInRoom=true`) and `P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`. Includes `isBrowserFetchRequest` `403` guard & `other.Online` eligibility cleanup.
+- **Phase 3 Chunk Isolation, Multi-Audio Relay, Host Authority & Shutdown Hardening (`[Open] FR-057`, `FR-175`, `FR-180`, `FR-187`, `FR-205`, uncommitted on `stable`)**: Fixed **`CHUNK-HIGH-1`** in `backend/internal/room/helper.go` (`IssueHelperSegmentToken` now binds explicit `claims.Lane`; `OpenHelperSegment` fails closed on empty lane). Verified live on a real H.264 stream-copy dual-AAC (`eng`/`hin`) MKV in `TestPhase3ChunkIsolationMultiAudioAuthorityAndCleanup` (`PHASE3_HARDENING_PASS multiAudio=true mediaPerm403=true laneBound403=true hostOnly403=true crashFallback200=true roomEndClean=true`) and `P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`. Only 1 FR remains `NOT_IMPLEMENTED` (`FR-182 [Confirmed — SFU/E2EE blocker]`).
 
 ## 3. Partially Completed Capabilities (Code Gaps Remaining)
 
@@ -95,9 +96,9 @@
 |---|---|---|
 | Host/guest/pending/rejected/cross-room auth | **PASS (automated)** | `v2_7_phase1_hardening_results.md`, `server/auth_audit_test.go`, `desktop/auth_audit_test.go`, `verify_client_trust.cjs` |
 | XSS / invite / secret redaction | **PASS (automated)** | `xss_and_invite_security.test.mjs` (`3/3`), `dns_check_test.go`, `secure_test.go` |
-| Go race detector (`-race`) | **PASS (rerun)** | `go -C backend vet ./...` (`0`): `helper` (`4.001s`), `room` (`5.711s`), `server` (`23.743s` incl. `HTTPS_HELPER_PROXY_PASS`, `INTEGRATED_DUAL_HELPER_PASS`, `REAL_HELPER_RELAY_PASS`), `desktop` (all existing + `TestPhase3NativeEligibilityPriorTaskAndStayInRoom` PASS `5.223s`) |
-| Frontend unit & build | **PASS (rerun)** | `110/110` unit tests PASS (`2759.24ms`), `tsc --noEmit && vite build` PASS (`801ms`), `scripts\build.ps1 -TestDesktop` `0` (4 binaries) |
-| Phase 3 native eligibility/lifecycle & full regressions E2E | **PASS (uncommitted)** | **15/15** PASS on first run (`P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`) |
+| Go race detector (`-race`) | **PASS (rerun)** | `go -C backend vet ./...` (`0`): `room` (`2.923s`), `server` (`15.319s` incl. `HTTPS_HELPER_PROXY_PASS`, `INTEGRATED_DUAL_HELPER_PASS`, `REAL_HELPER_RELAY_PASS`), `desktop` (all existing + `TestPhase3ChunkIsolationMultiAudioAuthorityAndCleanup` PASS `3.325s`), `helper`/`compat`/`secure`/`logs` cached pass |
+| Frontend unit & build | **PASS (rerun)** | `110/110` unit tests PASS (`1007.68ms`), `tsc --noEmit && vite build` PASS (`384ms`), `scripts\build.ps1 -TestDesktop` `0` (4 binaries) |
+| Phase 3 hardening & full regressions E2E | **PASS (uncommitted)** | **15/15** PASS on first run (`P4_E2E_SUMMARY pass=15 fail=0 STRAY_HELPERS=0 STRAY_APPS=0`) |
 | High-bitrate Stage 6 cache stress (`256/512/1024 MiB`) | **PARTIAL** | `p2_22m.mkv` (`22.4 Mbps`) PASS; `45/70 Mbps` multi-rendition fixtures missing on disk |
 | Full 2–3-hour real-time endurance | **BLOCKED / NOT TESTED** | Only `181s` bounded run executed (`maxSyncSpreadSec: 0`, `leftoverCacheBytes: 0`) |
 | 10/20/50-participant physical LAN benchmark | **NOT TESTED** | Simulated HTTP rate-limit test only |

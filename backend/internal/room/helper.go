@@ -596,6 +596,10 @@ func (s *Store) IssueHelperSegmentToken(ownerToken, helperID, asset string, ttl 
 		s.mu.Unlock()
 		return "", helper.SourceTokenClaims{}, helper.ErrSystemADisabled
 	}
+	lane := helper.LaneSystemA
+	if !s.systemAEnabled {
+		lane = helper.LaneSystemB
+	}
 	if !s.helperMemberAdmittedLocked(helperID) {
 		s.mu.Unlock()
 		return "", helper.SourceTokenClaims{}, ErrDenied
@@ -621,6 +625,7 @@ func (s *Store) IssueHelperSegmentToken(ownerToken, helperID, asset string, ttl 
 	claims := helper.SourceTokenClaims{
 		RoomEpoch:  epoch,
 		HelperID:   helperID,
+		Lane:       lane,
 		MovieID:    movieID,
 		Generation: genID,
 		AssetName:  asset,
@@ -668,13 +673,15 @@ func (s *Store) OpenHelperSegment(token, movieID, genToken, asset string) (*comp
 	}
 	s.mu.Lock()
 	laneAuthorized := func(lane string) bool {
+		// Fail closed: require an explicit lane claim so System A tokens can never
+		// cross over and authorize System B (or vice versa) after a toggle change (FR-057).
 		if lane == helper.LaneSystemB {
 			return s.systemB != nil && s.systemB.HasAcceptedRelayScope(claims.HelperID, asset)
 		}
 		if lane == helper.LaneSystemA {
 			return s.systemAEnabled
 		}
-		return s.systemAEnabled || (s.systemB != nil && s.systemB.HasAcceptedRelayScope(claims.HelperID, asset))
+		return false
 	}
 	memberOK := laneAuthorized(claims.Lane) && s.helperEpoch == epoch && s.movie != nil && s.movie.compat == sess && s.helperMemberAdmittedLocked(claims.HelperID)
 	s.mu.Unlock()
