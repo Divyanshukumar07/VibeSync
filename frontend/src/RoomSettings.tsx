@@ -127,11 +127,22 @@ export function RoomSettingsPanel({
   const [cacheStats, setCacheStats] = useState<CacheStats>()
   const [cacheBusy, setCacheBusy] = useState(false)
   const [cacheNote, setCacheNote] = useState('')
+  const [helperSummary, setHelperSummary] = useState<{ workersActive: boolean; helpersCount: number; ownerAuthority: string }>()
   useEffect(() => {
     if (!session.host) return
     let active = true
     void fetch('/api/cache').then(r => r.ok ? r.json() as Promise<CacheStats> : undefined)
       .then(s => { if (active && s) setCacheStats(s) }).catch(() => {})
+    void fetch('/api/helper/status').then(r => r.ok ? r.json() as Promise<{ workersActive?: boolean; helpers?: unknown[]; authority?: { ownerAuthority?: string } }> : undefined)
+      .then(h => {
+        if (active && h) {
+          setHelperSummary({
+            workersActive: !!h.workersActive,
+            helpersCount: h.helpers?.length ?? 0,
+            ownerAuthority: h.authority?.ownerAuthority ?? 'go-room-owner',
+          })
+        }
+      }).catch(() => {})
     return () => { active = false }
   }, [session.host])
   async function updateCacheLimit(mib: number) {
@@ -226,6 +237,11 @@ export function RoomSettingsPanel({
         </label>
         <p className="settings-note" data-testid="helper-authority-note">
           Host authority: Go room owner. No active System A/B relay workers run in this build; Windows System A eligibility cannot be switched off individually while participating (leave or close to stop).
+        </p>
+        <p className="settings-note" data-testid="helper-telemetry-summary">
+          {helperSummary
+            ? `Tracked helpers: ${helperSummary.helpersCount} · Active relay workers: ${helperSummary.workersActive ? 'yes' : '0'} · ${helperSummary.workersActive ? 'Live telemetry active' : 'No active worker telemetry'}.`
+            : 'Loading helper status…'}
         </p>
       </section>}
 

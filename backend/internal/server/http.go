@@ -13,6 +13,7 @@ import (
 
 	"time"
 
+	"vibesync/internal/compat"
 	"vibesync/internal/helper"
 	"vibesync/internal/room"
 	"vibesync/internal/secure"
@@ -109,6 +110,56 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 			return
 		}
 		respond(w, 200, st)
+	})
+	mux.HandleFunc("POST /api/helper/token", func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		var body struct {
+			HelperID string `json:"helperId"`
+			Asset    string `json:"asset"`
+			TTLSec   int    `json:"ttlSec,omitempty"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		ttl := time.Duration(body.TTLSec) * time.Second
+		tok, claims, err := a.rooms.IssueHelperSegmentToken(owner(r), body.HelperID, body.Asset, ttl)
+		if err != nil {
+			status := 403
+			if errors.Is(err, compat.ErrInvalid) {
+				status = 400
+			} else if errors.Is(err, compat.ErrNotFound) || errors.Is(err, compat.ErrNotReady) {
+				status = 404
+			}
+			fail(w, status, err)
+			return
+		}
+		respond(w, 200, map[string]any{"token": tok, "claims": claims})
+	})
+	mux.HandleFunc("GET /api/helper/segment/{movieId}/{gen}/{asset}", func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimSpace(r.Header.Get("X-VibeSync-Helper-Token"))
+		if tok == "" {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		h, desc, err := a.rooms.OpenHelperSegment(tok, r.PathValue("movieId"), r.PathValue("gen"), r.PathValue("asset"))
+		if err != nil {
+			status := 403
+			if errors.Is(err, compat.ErrInvalid) {
+				status = 400
+			} else if errors.Is(err, compat.ErrNotFound) || errors.Is(err, compat.ErrNotReady) {
+				status = 404
+			}
+			fail(w, status, err)
+			return
+		}
+		defer h.Close()
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-VibeSync-SHA256", desc.SHA256)
+		http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, desc.AssetName, time.Time{}, h.File)
 	})
 	mux.HandleFunc("POST /api/helper/capacity-check", func(w http.ResponseWriter, r *http.Request) {
 		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
@@ -214,6 +265,8 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 				category = "host-admin"
 			} else if r.URL.Path == "/api/join" || r.URL.Path == "/api/create" {
 				category, maximum = "entry", 20
+			} else if strings.HasPrefix(r.URL.Path, "/api/helper/segment/") {
+				category, maximum = "helper-data", 1200
 			} else if strings.HasPrefix(r.URL.Path, "/api/helper/") {
 				category, maximum = "helper-catalog", 60
 			} else if strings.HasPrefix(r.URL.Path, "/api/update/pair/request") {
