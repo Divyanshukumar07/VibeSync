@@ -74,6 +74,31 @@ export type SubtitleTrack = {
   unsupported?: boolean
 }
 
+export type SystemBCommitment = { maxCpuPercent: number; maxRamBytes: number; maxUploadMbps: number }
+export type SystemBTask = {
+  id: string
+  helperId: string
+  helperName: string
+  scopes: string[]
+  commitment: SystemBCommitment
+  status: 'proposed' | 'accepted' | 'rejected' | 'withdrawn' | 'cancelled' | 'unavailable'
+  weight?: number
+  normalizedSharePct?: number
+  scopeSharesPct?: Record<string, number>
+  workerRunning: boolean
+  requiresFreshConsent?: boolean
+  notice?: string
+}
+export type SystemBView = {
+  systemAEnabled: boolean
+  systemAWorkersRunning: boolean
+  systemBTasks?: SystemBTask[]
+  systemBWorkersRunning: boolean
+  distributions?: Record<string, { scope: string; mode: 'equal' | 'custom'; sharesPct?: Record<string, number>; totalPct: number }>
+  independentControl: boolean
+  independentCaps: boolean
+}
+
 export type View = {
   notifications?: RoomNotification[]
   playback?: Playback
@@ -84,6 +109,7 @@ export type View = {
   camera?: CameraState
   mediaPermissions?: MediaPermissions
   systemAEnabled?: boolean
+  systemB?: SystemBView
   movie?: { id: string; name: string; size: number; type: string; tracks?: string[]; compat?: MovieCompat; subtitles?: SubtitleTrack[] }
   status: 'pending' | 'admitted' | 'expired' | 'ended' | 'rejected' | 'kicked'
   self?: string
@@ -98,6 +124,11 @@ export type PlaybackCommand =
   | { action: 'play' | 'pause' | 'toggle' | 'seek' | 'skip'; movieId: string; position?: number; requestId?: string }
   | { action: 'control-all' | 'chat-all' | 'voice-all' | 'camera-all'; allowed: boolean }
   | { action: 'system-a'; enabled: boolean }
+  | { action: 'systemb-propose'; id: string; scopes: string[]; commitment: SystemBCommitment; requestId?: string }
+  | { action: 'systemb-respond'; taskId: string; accept: boolean; requestId?: string }
+  | { action: 'systemb-withdraw' | 'systemb-cancel'; taskId: string; requestId?: string }
+  | { action: 'systemb-distribute'; scope: string; mode: 'equal' | 'custom'; weights?: Record<string, number>; requestId?: string }
+  | { action: 'systemb-adjust'; taskId: string; scopes?: string[]; commitment?: SystemBCommitment; weight?: number; requestId?: string }
   | { action: 'media-mode'; mode: MediaPermissions }
   | { action: 'default-audio'; movieId: string; id: string }
   | { action: 'control-member' | 'chat-member' | 'chat-receive' | 'voice-member' | 'voice-receive' | 'camera-member' | 'camera-receive'; id: string; allowed: boolean | null }
@@ -163,6 +194,7 @@ export function useLive(session: Session) {
   const [voiceAck, setVoiceAck] = useState<VoiceAck>()
   const cameraSignal = useRef<CameraHandler | null>(null)
   const [cameraAck, setCameraAck] = useState<CameraAck>()
+  const [systemBAck, setSystemBAck] = useState<{ id: string; accepted: boolean; error?: string }>()
   const chatSeq = useRef(0)
   const active = useRef<WebSocket | null>(null)
   const latest = useRef<View | undefined>(undefined)
@@ -228,6 +260,7 @@ export function useLive(session: Session) {
           voiceSignal?: VoiceSignal
           cameraAck?: CameraAck
           cameraSignal?: CameraSignal
+          systemBAck?: { id: string; accepted: boolean; error?: string }
         } = JSON.parse(event.data)
         if (message.clock) {
           if (message.clock === String(probes) && message.serverTime !== undefined) {
@@ -246,6 +279,7 @@ export function useLive(session: Session) {
           return
         }
         if (message.cameraAck) { setCameraAck(message.cameraAck); return }
+        if (message.systemBAck) { setSystemBAck(message.systemBAck); return }
         if (message.cameraSignal) {
           if (active.current === current && latest.current?.status === 'admitted') {
             cameraSignal.current?.(message.cameraSignal, latest.current)
@@ -309,5 +343,5 @@ export function useLive(session: Session) {
       socket.close()
     }
   }, [session])
-  return { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal, cameraSignal, cameraAck, sendCameraState, sendCameraSignal }
+  return { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal, cameraSignal, cameraAck, sendCameraState, sendCameraSignal, systemBAck }
 }

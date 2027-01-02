@@ -252,7 +252,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
   headerExitEl: HTMLDivElement | null
   updates: ReturnType<typeof useDesktopUpdates>
 }) {
-  const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal, cameraSignal, cameraAck, sendCameraState, sendCameraSignal } = useLive(session)
+  const { view, connected, clockOffset, sendPlayback, seekAck, chatFeed, chatAck, sendChat, voiceSignal, voiceAck, sendVoiceState, sendVoiceSignal, cameraSignal, cameraAck, sendCameraState, sendCameraSignal, systemBAck } = useLive(session)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -396,6 +396,7 @@ function Room({ session, exit, headerCodeEl, headerExitEl, updates }: {
       secureSettingsSlot={session.host ? <SecureGuestAccessSection status={secure.status} onStatusChange={secure.setStatus} /> : undefined}
       indicatorPrefs={indicatorPrefs}
       onIndicatorPrefsChange={updateIndicatorPrefs}
+      systemBAck={systemBAck}
     />}
   </>
 

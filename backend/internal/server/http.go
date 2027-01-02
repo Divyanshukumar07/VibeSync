@@ -98,6 +98,18 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		}
 		respond(w, 200, st)
 	})
+	mux.HandleFunc("GET /api/helper/systemb", func(w http.ResponseWriter, r *http.Request) {
+		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
+			fail(w, 403, room.ErrDenied)
+			return
+		}
+		st, err := a.rooms.SystemBStatus(owner(r))
+		if err != nil {
+			fail(w, 403, err)
+			return
+		}
+		respond(w, 200, st)
+	})
 	mux.HandleFunc("POST /api/helper/capacity-check", func(w http.ResponseWriter, r *http.Request) {
 		if !isLocalHost(r) || !a.rooms.IsOwner(owner(r)) {
 			fail(w, 403, room.ErrDenied)

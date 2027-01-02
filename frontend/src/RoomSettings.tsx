@@ -4,6 +4,7 @@ import type { IndicatorPrefs } from './indicator'
 import { MEDIA_PERMISSION_OPTIONS, mediaPermissionLabel, normalizeMediaPermissions } from './mediaPermissions'
 import { defaultAudioTrack, formatAudioTrackOption } from './audioTracks'
 import { preferredInviteLinks, type ConnectionMode } from './secureUtils'
+import { SystemBSettingsSection } from './SystemBPanel'
 
 function formatMiB(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MiB`
@@ -97,6 +98,7 @@ export function RoomSettingsPanel({
   secureSettingsSlot,
   indicatorPrefs,
   onIndicatorPrefsChange,
+  systemBAck,
 }: {
   session: Session
   view: View
@@ -116,6 +118,7 @@ export function RoomSettingsPanel({
   secureSettingsSlot?: ReactNode
   indicatorPrefs?: IndicatorPrefs
   onIndicatorPrefsChange?: (prefs: IndicatorPrefs) => void
+  systemBAck?: { id: string; accepted: boolean; error?: string }
 }) {
   const waiting = view.waiting ?? []
   const audio = view.movie?.compat
@@ -312,6 +315,16 @@ export function RoomSettingsPanel({
           {cameraSettingsSlot}
         </> : <p className="settings-note">Voice and camera controls are planned for Milestones 3B and 3C.</p>}
       </section>
+
+      <SystemBSettingsSection
+        isHost={session.host}
+        members={view.members ?? []}
+        systemAEnabled={!!view.systemAEnabled}
+        systemB={view.systemB}
+        systemBAck={systemBAck}
+        disabled={disabled}
+        onSendPlayback={onSendPlayback}
+      />
 
       {indicatorPrefs && onIndicatorPrefsChange && <section className="settings-section" aria-label="Player display">
         <h3>Player display</h3>

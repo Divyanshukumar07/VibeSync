@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"vibesync/internal/helper"
 	"vibesync/internal/room"
 )
 
@@ -82,27 +83,40 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 		Accepted bool   `json:"accepted"`
 		Error    string `json:"error,omitempty"`
 	}
+	type systemBAcknowledgment struct {
+		ID       string `json:"id"`
+		Accepted bool   `json:"accepted"`
+		Error    string `json:"error,omitempty"`
+	}
 	type socketCommand struct {
-		RequestID string          `json:"requestId,omitempty"`
-		Action    string          `json:"action"`
-		MovieID   string          `json:"movieId,omitempty"`
-		Position  *float64        `json:"position,omitempty"`
-		ID        string          `json:"id,omitempty"`
-		Allowed   *bool           `json:"allowed,omitempty"`
-		Enabled   *bool           `json:"enabled,omitempty"`
-		Text      string          `json:"text,omitempty"`
-		Active    *bool           `json:"active,omitempty"`
-		To        string          `json:"to,omitempty"`
-		Kind      string          `json:"kind,omitempty"`
-		Role      string          `json:"role,omitempty"`
-		Mode      string          `json:"mode,omitempty"`
-		Data      json.RawMessage `json:"data,omitempty"`
+		RequestID  string                    `json:"requestId,omitempty"`
+		Action     string                    `json:"action"`
+		MovieID    string                    `json:"movieId,omitempty"`
+		Position   *float64                  `json:"position,omitempty"`
+		ID         string                    `json:"id,omitempty"`
+		Allowed    *bool                     `json:"allowed,omitempty"`
+		Enabled    *bool                     `json:"enabled,omitempty"`
+		Accept     *bool                     `json:"accept,omitempty"`
+		TaskID     string                    `json:"taskId,omitempty"`
+		Scope      string                    `json:"scope,omitempty"`
+		Scopes     []string                  `json:"scopes,omitempty"`
+		Commitment *helper.SystemBCommitment `json:"commitment,omitempty"`
+		Weights    map[string]float64        `json:"weights,omitempty"`
+		Weight     *float64                  `json:"weight,omitempty"`
+		Text       string                    `json:"text,omitempty"`
+		Active     *bool                     `json:"active,omitempty"`
+		To         string                    `json:"to,omitempty"`
+		Kind       string                    `json:"kind,omitempty"`
+		Role       string                    `json:"role,omitempty"`
+		Mode       string                    `json:"mode,omitempty"`
+		Data       json.RawMessage           `json:"data,omitempty"`
 	}
 	acks := make(chan acknowledgment, 16)
 	clocks := make(chan string, 1)
 	chatAcks := make(chan chatAcknowledgment, 16)
 	voiceAcks := make(chan voiceAcknowledgment, 16)
 	cameraAcks := make(chan cameraAcknowledgment, 16)
+	systemBAcks := make(chan systemBAcknowledgment, 16)
 	refresh := func(string) error { return conn.SetReadDeadline(time.Now().Add(3 * heartbeat)) }
 	_ = refresh("")
 	conn.SetPongHandler(refresh)
@@ -185,6 +199,87 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				_ = a.limits.allow(ip, "system-a-perm", 120, time.Now()) && sub.ApplySystemA(cmd.Enabled) == nil
+			case "systemb-propose", "systemb-cancel", "systemb-distribute", "systemb-adjust":
+				if !sub.IsHost() {
+					continue
+				}
+				ack := systemBAcknowledgment{ID: cmd.RequestID}
+				if !a.limits.allow(ip, "systemb-perm", 120, time.Now()) {
+					ack.Error = room.ErrChatRate.Error()
+				} else {
+					var berr error
+					switch cmd.Action {
+					case "systemb-propose":
+						if cmd.Commitment == nil {
+							berr = room.ErrAction
+						} else {
+							scopes := make([]helper.ServiceScope, len(cmd.Scopes))
+							for i, sc := range cmd.Scopes {
+								scopes[i] = helper.ServiceScope(sc)
+							}
+							_, berr = sub.ProposeSystemB(cmd.ID, scopes, *cmd.Commitment)
+						}
+					case "systemb-cancel":
+						_, berr = sub.CancelSystemB(cmd.TaskID)
+					case "systemb-distribute":
+						if len(cmd.Weights) > helper.MaxSystemBTasks {
+							berr = room.ErrAction
+						} else {
+							_, berr = sub.DistributeSystemB(helper.ServiceScope(cmd.Scope), helper.DistributionMode(cmd.Mode), cmd.Weights)
+						}
+					case "systemb-adjust":
+						var scopes []helper.ServiceScope
+						if len(cmd.Scopes) > 0 {
+							scopes = make([]helper.ServiceScope, len(cmd.Scopes))
+							for i, sc := range cmd.Scopes {
+								scopes[i] = helper.ServiceScope(sc)
+							}
+						}
+						_, berr = sub.AdjustSystemB(cmd.TaskID, scopes, cmd.Commitment, cmd.Weight)
+					}
+					if berr != nil {
+						ack.Error = berr.Error()
+					} else {
+						ack.Accepted = true
+					}
+				}
+				if cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case systemBAcks <- ack:
+					case <-stop:
+						return
+					default:
+					}
+				}
+			case "systemb-respond", "systemb-withdraw":
+				ack := systemBAcknowledgment{ID: cmd.RequestID}
+				if !a.limits.allow(ip, "systemb-actor", 60, time.Now()) {
+					ack.Error = room.ErrChatRate.Error()
+				} else {
+					var berr error
+					if cmd.Action == "systemb-respond" {
+						if cmd.Accept == nil {
+							berr = room.ErrAction
+						} else {
+							_, berr = sub.RespondSystemB(cmd.TaskID, *cmd.Accept)
+						}
+					} else {
+						_, berr = sub.WithdrawSystemB(cmd.TaskID)
+					}
+					if berr != nil {
+						ack.Error = berr.Error()
+					} else {
+						ack.Accepted = true
+					}
+				}
+				if cmd.RequestID != "" && len(cmd.RequestID) <= 64 {
+					select {
+					case systemBAcks <- ack:
+					case <-stop:
+						return
+					default:
+					}
+				}
 			case "voice-state":
 				ack := voiceAcknowledgment{ID: cmd.RequestID}
 				if cmd.Active == nil {
@@ -392,6 +487,13 @@ func (a api) live(w http.ResponseWriter, r *http.Request) {
 			if conn.WriteJSON(struct {
 				CameraSignal room.CameraSignal `json:"cameraSignal"`
 			}{csig}) != nil {
+				return
+			}
+		case sback := <-systemBAcks:
+			conn.SetWriteDeadline(time.Now().Add(timeout))
+			if conn.WriteJSON(struct {
+				SystemBAck systemBAcknowledgment `json:"systemBAck"`
+			}{sback}) != nil {
 				return
 			}
 		case <-ticker.C:

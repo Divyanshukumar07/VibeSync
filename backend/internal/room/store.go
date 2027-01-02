@@ -46,9 +46,10 @@ type View struct {
 	Chat             *ChatState       `json:"chat,omitempty"`
 	Voice            *VoiceState      `json:"voice,omitempty"`
 	Camera           *CameraState     `json:"camera,omitempty"`
-	MediaPermissions MediaPermissions `json:"mediaPermissions,omitempty"`
-	SystemAEnabled   bool             `json:"systemAEnabled,omitempty"`
-	Movie            *Movie           `json:"movie,omitempty"`
+	MediaPermissions MediaPermissions             `json:"mediaPermissions,omitempty"`
+	SystemAEnabled   bool                         `json:"systemAEnabled,omitempty"`
+	SystemB          *helper.ConcurrentHelperView `json:"systemB,omitempty"`
+	Movie            *Movie                       `json:"movie,omitempty"`
 	Status           string           `json:"status"`
 	Self             string           `json:"self,omitempty"`
 	Members          []Member         `json:"members,omitempty"`
@@ -111,6 +112,7 @@ type Store struct {
 	helperEpoch     uint64
 	helperSigner    *helper.TokenSigner
 	helperRegistry  *helper.HelperRegistry
+	systemB         *helper.SystemBManager
 	subs            []*Subscription
 	playback        Playback
 	controlEveryone bool
@@ -196,6 +198,7 @@ func (s *Store) Create(name string, approval bool) (string, error) {
 	s.helperEpoch++
 	s.helperSigner = signer
 	s.helperRegistry = helper.NewHelperRegistry()
+	s.systemB = helper.NewSystemBManager()
 	s.Record(logs.RoomCreated)
 	s.notify()
 	return p.token, nil
@@ -240,6 +243,16 @@ func (s *Store) remove(p *participant, status string) {
 	}
 	if p.expiry != nil {
 		p.expiry.Stop()
+	}
+	if s.helperRegistry != nil {
+		s.helperRegistry.Remove(p.ID)
+	}
+	if s.systemB != nil {
+		reason := "Participant disconnected or left; assignment cancelled."
+		if status == "kicked" {
+			reason = "Participant removed by host."
+		}
+		s.systemB.OnMemberRemoved(p.ID, reason, time.Now())
 	}
 	p.status = status
 	i := slices.Index(s.people, p)
@@ -324,6 +337,9 @@ func (s *Store) Admin(token string, c Command) error {
 		if s.helperRegistry != nil {
 			s.helperRegistry.HandleMovieTransition("room-shutdown", "")
 		}
+		if s.systemB != nil {
+			s.systemB.Clear()
+		}
 		s.subs = nil
 		s.playback = Playback{}
 		s.controlEveryone = false
@@ -369,7 +385,6 @@ func (s *Store) Admin(token string, c Command) error {
 			if p.ID == c.ID && !p.Host && p.status == "admitted" {
 				p.micActive = false
 				p.camActive = false
-				s.ensureHelperRegistryLocked().Remove(p.ID)
 				s.remove(p, "kicked")
 				return nil
 			}
@@ -573,6 +588,16 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 	v.Camera = &CameraState{Enabled: !s.camDisabled, CanSend: s.canCamSend(p), CanReceive: s.canCamReceive(p)}
 	v.MediaPermissions = s.effectiveMediaMode()
 	v.SystemAEnabled = s.systemAEnabled
+	if s.systemB != nil {
+		forMember := p.ID
+		if p.Host {
+			forMember = ""
+		}
+		sb := s.systemB.Snapshot(s.systemAEnabled, forMember)
+		if len(sb.SystemBTasks) > 0 {
+			v.SystemB = &sb
+		}
+	}
 	for _, other := range s.people {
 		if other.status == "admitted" && other.Online && other.micActive && s.canMicSend(other) {
 			v.Voice.Active = append(v.Voice.Active, other.ID)
