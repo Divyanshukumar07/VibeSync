@@ -42,6 +42,8 @@ if (-not $SkipFrontend) {
     }
     New-Item -ItemType Directory -Force -Path $WebAssets | Out-Null
     Copy-Item -Path (Join-Path $Frontend 'dist\*') -Destination $WebAssets -Recurse -Force
+} elseif (-not (Test-Path -LiteralPath (Join-Path $Backend 'desktop\web\index.html'))) {
+    throw 'Embedded web assets missing in backend/desktop/web/index.html; run without -SkipFrontend.'
 }
 
 $BuildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -75,6 +77,19 @@ repository. See DOCUMENTATION/MILESTONE_3D_2B.md for the minimal LGPLv3
 redistribution plan and open codec/patent obligations before bundling FFmpeg.
 "@
 Set-Content -LiteralPath (Join-Path $StageDir 'NOTICE.txt') -Value $NoticeText -Encoding UTF8
+
+# Fail-closed staging verification: all required executables & notices must exist,
+# and vibesync-helper.exe must report the exact installer SemVer.
+foreach ($Required in @($AppExe, $HelperExe, $WorkerExe, (Join-Path $StageDir 'NOTICE.txt'))) {
+    if (-not (Test-Path -LiteralPath $Required) -or (Get-Item -LiteralPath $Required).Length -le 0) {
+        throw "Staged installer artifact missing or empty: $Required"
+    }
+}
+$WorkerVer = (& $WorkerExe -version).Trim()
+if ($LASTEXITCODE -ne 0 -or $WorkerVer -ne $Version) {
+    throw "Staged vibesync-helper.exe version mismatch: got '$WorkerVer', expected '$Version'"
+}
+Write-Host "Verified staged worker version: $WorkerVer"
 
 function Invoke-AuthenticodeSign([string]$Path) {
     if (-not $Sign) { return }

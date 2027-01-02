@@ -39,6 +39,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
 RestartApplications=no
 WizardStyle=modern
 DisableProgramGroupPage=yes

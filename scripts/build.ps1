@@ -23,6 +23,6 @@ Copy-Item -Path (Join-Path $Frontend 'dist\*') -Destination $WebAssets -Recurse 
 $DesktopBinary = Join-Path $Root 'bin\VibeSync.exe'
 Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-tags', 'production', '-ldflags', '-H windowsgui', '-o', $DesktopBinary, './desktop')
 if ($TestDesktop) {
-    Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-tags', 'production', '-ldflags', '-H windowsgui -X main.testMode=true', '-o', (Join-Path $Root 'bin\VibeSync-test.exe'), './desktop')
+    Invoke-VibeBuildStep $Go @('-C', $Backend, 'build', '-trimpath', '-tags', 'production', '-ldflags', '-H windowsgui -X main.testMode=true', '-o', (Join-Path $Root 'bin\VibeSync-test.exe'), './desktop')
 }
 Write-Host "Built $DesktopBinary, $Binary and $HelperBinary"

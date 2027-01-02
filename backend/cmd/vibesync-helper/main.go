@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"vibesync/internal/helper"
+	"vibesync/internal/version"
 )
 
 var (
@@ -126,9 +127,14 @@ func (ws *workerState) storeSegment(key string, data []byte, digest string) {
 }
 
 func main() {
+	showVersion := flag.Bool("version", false, "Print version and exit")
 	maxRAMMiB := flag.Int("max-ram-mb", 32, "Maximum in-RAM segment cache in MiB (zero disk writes)")
 	maxUploadMbps := flag.Int("max-upload-mbps", helper.SystemAMaxUploadMbps, "Upload token-bucket ceiling in Mbps")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version.AppVersion)
+		return
+	}
 
 	// W-1 / W-2: Receive ephemeral secret over stdin ONLY after supervisor attaches Job Object.
 	// Zero secrets in CLI flags or environment variables; zero listening/work before containment.
