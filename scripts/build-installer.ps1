@@ -131,7 +131,7 @@ if ($FFmpegRuntimeDir) {
     $LicenseCandidates = @()
     foreach ($SearchDir in @($FFBinDir, $ResolvedFFRoot)) {
         $LicenseCandidates += Get-ChildItem -LiteralPath $SearchDir -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|BUILD_CONFIG|SHA256SUMS)' }
+            Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|BUILD_CONFIG|TOOLCHAIN_MANIFEST|SHA256SUMS)' }
     }
     $LicenseFiles = $LicenseCandidates | Sort-Object FullName -Unique
     if (-not ($LicenseFiles | Where-Object { $_.Name -match '^(LICENSE|COPYING)' })) {
@@ -172,11 +172,11 @@ if ($FFmpegRuntimeDir) {
         if ($CfgRaw -match 'vibesync-lgpl') { $IsMinimalBuild = $true }
     }
     if (-not $IsMinimalBuild) {
-        $FFmpegDevWarning = "WARNING: Bundled FFmpeg runtime ($($FFInfo.Version)) is an UNREVIEWED DEV/TEST STAGING runtime — NOT cleared for public redistribution! Complete minimal LGPLv3 build, source offer, and patent review first."
+        $FFmpegDevWarning = "WARNING: Bundled FFmpeg runtime ($($FFInfo.Version)) is an UNREVIEWED DEV/TEST STAGING runtime -- NOT cleared for public redistribution! Complete minimal LGPLv3 build, source offer, and patent review first."
         Write-Host $FFmpegDevWarning
-        $FFmpegSummary = "DEV/TEST STAGING ONLY ($($FFInfo.Version), libavformat $($FFInfo.Major).$($FFInfo.Minor)) — NOT CLEARED FOR PUBLIC REDISTRIBUTION"
+        $FFmpegSummary = "DEV/TEST STAGING ONLY ($($FFInfo.Version), libavformat $($FFInfo.Major).$($FFInfo.Minor)) -- NOT CLEARED FOR PUBLIC REDISTRIBUTION"
     } else {
-        $FFmpegSummary = "minimal LGPLv3 build ($($FFInfo.Version), libavformat $($FFInfo.Major).$($FFInfo.Minor)) — legal/source-offer/patent review still required before public release"
+        $FFmpegSummary = "minimal LGPLv3 build ($($FFInfo.Version), libavformat $($FFInfo.Major).$($FFInfo.Minor)) -- legal/source-offer/patent review still required before public release"
     }
 
     $RuntimeHashes = Get-ChildItem -LiteralPath $DestFFDir -File | Sort-Object Name | ForEach-Object {

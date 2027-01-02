@@ -240,7 +240,13 @@ func TestDeterministicBFrameSeekAndPromoLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	mkv := filepath.Join(dir, "bframe_promo.mkv")
-	cmd := exec.Command(eng.ffmpeg,
+	// Minimal runtime omits the unused matroska muxer; allow a separate fixture-authoring binary
+	// while all VibeSync ProbeMedia/ProbeSubtitles/HLS/seek calls execute on eng (the runtime under test).
+	fixtureFF := strings.TrimSpace(os.Getenv("VIBESYNC_FIXTURE_FFMPEG"))
+	if fixtureFF == "" {
+		fixtureFF = eng.ffmpeg
+	}
+	cmd := exec.Command(fixtureFF,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-i", src,
 		"-i", srt,

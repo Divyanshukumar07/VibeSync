@@ -1,114 +1,102 @@
 # VibeSync FFmpeg Runtime Packaging & Redistribution Specification
 
-> **Status:** **SPECIFICATION + OPT-IN DEV PACKAGING READY — PUBLIC REDISTRIBUTION BLOCKED**
+> **Status:** **MINIMAL LGPLv3 RUNTIME BUILT, VERIFIED & DEV-PACKAGED — PUBLIC REDISTRIBUTION STILL BLOCKED BY LEGAL, SOURCE-OFFER, PATENT, CLEAN-VM & SIGNING REVIEWS**
 >
-> **Important:** The existing `.tools/ffmpeg/` directory on the developer machine is a miscellaneous **BtbN LGPLv3 dev build** (`n8.1.4-43-gfc652537fd-20261223`, `179.44 MB` in `bin/` with dozens of unneeded third-party libraries and `ffplay.exe`). It MUST **NOT** be redistributed as a production-ready runtime. An LGPL configure flag alone is **not** proof of complete legal or patent compliance.
+> **Important:** Software license flags (`--disable-gpl --disable-nonfree --enable-version3`) are **NOT** proof of complete legal or codec-patent compliance. The old developer `.tools/ffmpeg/` bundle (`179.44 MB` BtbN snapshot with ~40+ excess third-party libraries) remains **NOT approved for public redistribution**.
 
-## 1. Exact Runtime Requirements (Audited Against VibeSync Source)
+## 1. Exact Runtime Requirements (Audited Against Source & Reconciled With FFmpeg 8.1.4 Build)
 
-Audited directly against `backend/internal/compat/ffmpeg.go`, `backend/internal/compat/audio.go`, and `backend/internal/compat/subtitles.go`:
+Audited directly against `backend/internal/compat/ffmpeg.go`, `backend/internal/compat/audio.go`, and `backend/internal/compat/subtitles.go` and verified by compiling and running the real binaries:
 
-| Category | Required Components | Where Used |
-|---|---|---|
-| **Executables** | `ffmpeg.exe`, `ffprobe.exe` (Windows x64) | `compat.Open()` (never searches `PATH`; skips reparse points) |
-| **Excluded executable** | `ffplay.exe` | **Never used** — must be excluded from packaged runtime |
-| **Shared DLLs** | FFmpeg `avcodec-*.dll`, `avformat-*.dll`, `avfilter-*.dll`, `avutil-*.dll`, `swresample-*.dll` *(plus `swscale-*.dll` if emitted)* | Dynamically linked so DLLs stay replaceable under LGPLv3 |
-| **OS / CRT dependencies** | Windows UCRT (`api-ms-win-crt-*.dll`), `KERNEL32.dll`, `SHELL32.dll`, standard Win32 DLLs | Built into Windows 10/11; no non-OS external DLLs |
-| **Demuxers** | `matroska` (MKV/WebM), `mov` (MP4/M4V/QuickTime), `srt`, `ass`, `webvtt` | `ProbeMedia`, `Probe`, `ProbeSubtitles`, `findKeyframe`, `runBatch`, `SubtitleCache.extract` |
-| **Video decoder** | `h264` *(stream-copy only — zero video transcoding or encoding)* | `probeActualSeekPTS` (`-c:v copy -f framemd5`), `runBatch` (`-c:v copy`) |
-| **Audio decoders** | `eac3`, `ac3`, `dca` (`dts`), `aac`, `mp3`, `mp3float`, `opus` *(all native LGPL FFmpeg decoders; no `libmp3lame` / `libopus` needed)* | `SupportedAudioCodecs` (`ffmpeg.go:49`) & `SupportedMultiAudioCodec` (`audio.go:120`) |
-| **Subtitle decoders** | `subrip`, `srt`, `ass`, `ssa`, `webvtt`, `mov_text`, `text` | `SupportedSubtitleCodecs` (`subtitles.go:30`) |
-| **Encoders** | `aac` *(stereo 48 kHz 192 kbps AAC-LC)*, `webvtt` *(subtitle extraction to `pipe:1`)* | `runBatch` (`-c:a aac -b:a 192k -ac 2 -ar 48000`), `SubtitleCache.extract` (`-c:s webvtt`) |
-| **Muxers** | `hls`, `mp4` *(fMP4 segments)*, `webvtt`, `framemd5` | `runBatch` (`-f hls -hls_segment_type fmp4`), `SubtitleCache.extract` (`-f webvtt`), `probeActualSeekPTS` (`-f framemd5 pipe:1`) |
-| **Protocols** | `file`, `pipe` *(strictly `-protocol_whitelist file`; zero network protocols)* | All FFmpeg/FFprobe commands |
-| **Parsers** | `h264`, `aac`, `ac3`, `dca`, `opus`, `mpegaudio` | Container parsing and stream-copy packetization |
-| **Bitstream filters** | `aac_adtstoasc`, `extract_extradata` | fMP4/AAC muxing & H.264 stream-copy extradata |
-| **Audio filters** | `aresample`, `aformat`, `anull` *(via `libavfilter` + `libswresample`)* | `-ac 2 -ar 48000` stereo resampling |
-| **FFprobe output formats** | `json`, `csv` | Built into `ffprobe` |
-| **Hardware acceleration** | **None assumed** (`cpu` stream-copy + audio-only AAC; no CUDA/AMF/QSV/Vulkan/OpenCL required) | Intentionally omitted to reduce attack surface and deps |
-| **FFmpeg version floor** | **FFmpeg >= 6.1** (`libavformat >= 60.16`, matching `ffmpeg` / `ffprobe` major) | Enforced by `compat.ValidateRuntime()` for `-readrate_initial_burst` |
+| Category | Required by VibeSync | Built in `8.1.4-vibesync-lgpl` | Notes |
+|---|---|---|---|
+| **Executables** | `ffmpeg.exe`, `ffprobe.exe` | **YES** (`464,896` B, `206,336` B) | `ffplay.exe` excluded (`CONFIG_FFPLAY 0`) |
+| **FFmpeg DLLs** | `avcodec`, `avformat`, `avfilter`, `avutil`, `swresample` | **YES** (+ `swscale-9.dll`) | Dynamically linked for LGPLv3 replaceability; `avdevice` disabled (`CONFIG_AVDEVICE 0`) |
+| **Compiler runtime DLL** | None assumed | `libwinpthread-1.dll` (`71,774` B) | Imported by `avutil-60.dll` via POSIX-threaded GCC `libgcc`; MIT license bundled (`COPYING.winpthreads.txt`) |
+| **OS / CRT dependencies** | Windows 10/11 system/UCRT | `KERNEL32`, `SHELL32`, `bcrypt`, `api-ms-win-crt-*`, `api-ms-win-core-synch-*` | Zero non-OS external DLLs beyond bundled FFmpeg + `libwinpthread-1.dll` |
+| **Demuxers** | `matroska`, `mov`, `srt`, `ass`, `webvtt` | **YES** | `hls` demuxer intentionally omitted (VibeSync probes source files and emitted fMP4 via `mov`, never `.m3u8`) |
+| **Decoders** | `h264`, `eac3`, `ac3`, `dca`, `aac`, `mp3`, `mp3float`, `opus`, `subrip`, `srt`, `ass`, `ssa`, `webvtt`, `movtext` (`mov_text`), `text` | **YES** (all 15!) | Configure symbol for MP4 `mov_text` is **`movtext`** (caught during Phase 3A verification!) |
+| **Encoders** | `aac`, `webvtt` | **YES** | Stereo 48 kHz 192 kbps AAC-LC; WebVTT subtitle extraction to `pipe:1` |
+| **Muxers** | `hls`, `mp4`, `webvtt`, `framemd5` | **YES** (+ auto-enabled `adts,latm,mov,mpegts`) | `matroska` muxer intentionally omitted; `audio_test.go` accepts `VIBESYNC_FIXTURE_FFMPEG` strictly for fixture authoring |
+| **Protocols** | `file`, `pipe` | **YES** | `CONFIG_NETWORK 0` — zero network protocols compiled in |
+| **Parsers** | `h264`, `aac`, `ac3`, `dca`, `opus`, `mpegaudio` | **YES** | |
+| **Bitstream filters** | `aac_adtstoasc`, `extract_extradata` | **YES** (+ auto-enabled `h264/hevc/vvc_mp4toannexb`, `vp9_superframe`) | |
+| **Audio filters** | `aresample`, `aformat`, `anull` | **YES** (+ auto-enabled `atrim,crop,format,hflip,null,rotate,transpose,trim,vflip`) | |
+| **External codec / HW libs** | None | **NONE** (`External libraries:` empty) | Zero `libopenh264`, `libx264`, `libass`, `libmp3lame`, `libopus`, CUDA, Vulkan, QSV, AMF, SDL2 |
+| **Version floor** | FFmpeg `>= 6.1` (`libavformat >= 60.16`) | `8.1.4-vibesync-lgpl` (`libavformat 62.12`) | Enforced by `compat.ValidateRuntime()` |
 
-> **Correction vs earlier `MILESTONE_3D_2B.md` draft:** Three components omitted from the earlier draft were caught in this audit and added to `scripts/build-ffmpeg-lgpl.sh`: **`framemd5` muxer** (`ffmpeg.go:760`), **`mp3`/`mp3float`/`opus` native decoders & `mpegaudio`/`opus` parsers** (`audio.go:122`), and **`aresample`/`aformat`/`anull` filters**.
+> **Optional `zlib` note:** Built with `ENABLE_ZLIB=0` (`CONFIG_ZLIB 0`). All verified repo fixtures passed without zlib. If real user MKVs with zlib-compressed headers/tracks are encountered later, test `ENABLE_ZLIB=1` and bundle zlib's permissive license and source provenance.
 
-> **Optional `zlib` note:** Matroska files with zlib-compressed headers/subtitles may require `--enable-zlib`. Test real compressed-header MKVs after compiling the minimal build; if enabled, bundle `zlib`'s permissive license text and source provenance.
+## 2. Newly Built Minimal LGPLv3 Runtime (Provenance, Config & Hashes)
 
-### Verified Fixture Codecs (`.tools/` Matrix)
-
-| Fixture | Container | Video | Audio | Subtitles |
-|---|---|---|---|---|
-| `av-ac3.mkv` | `matroska,webm` | `h264` | `ac3` (6 ch, 48 kHz) | — |
-| `av-dts.mkv` | `matroska,webm` | `h264` | `dts` (6 ch, 48 kHz) | — |
-| `av-eac3-10s.mkv` | `matroska,webm` | `h264` | `eac3` (6 ch, 48 kHz) | — |
-| `dual_eac3.mkv` | `matroska,webm` | `h264` | 2× `eac3` (2 ch, 48 kHz) | — |
-| `tri_mixed.mkv` | `matroska,webm` | `h264` | `aac`, `eac3`, `ac3` (2 ch, 48 kHz) | `subrip` |
-| `eac3-long-sub.mkv` | `matroska,webm` | `h264` | `eac3` (2 ch, 48 kHz) | `subrip`, `ass` |
-| `test5.mkv` | `matroska,webm` | `h264` | 2× `aac` (48 kHz / 22.05 kHz) | 8× `subrip` |
-| `ddp51.mp4` | `mov,mp4,...` | `h264` | `eac3` (6 ch, 48 kHz) | — |
-| `av-direct.webm` | `matroska,webm` | `vp9` *(direct play)* | `opus` (2 ch, 48 kHz) | — |
-
-## 2. Current Developer Runtime (`.tools/ffmpeg` — NOT Approved for Redistribution)
-
-- **Version string:** `ffmpeg version n8.1.4-43-gfc652537fd-20261223` (43 commits past official tag `n8.1.4`)
-- **Compiler:** `gcc 16.2.0 (crosstool-NG 1.29.0.36_fbb6372)`
-- **Libraries:** `libavutil 60.26.104`, `libavcodec 62.28.104`, `libavformat 62.12.104`, `libavdevice 62.3.104`, `libavfilter 11.14.104`, `libswscale 9.5.104`, `libswresample 6.3.104`
-- **Flags:** `--enable-version3 --enable-shared --disable-static` (no `--enable-gpl`, no `--enable-nonfree`), **plus ~40+ excess third-party/hardware libs** (`libopenh264`, `libopencore-amrnb/wb`, `libmp3lame`, `libopus`, `libvpx`, `libaom`, `libdav1d`, `librav1e`, `libsvtav1`, `libvvenc`, `libjxl`, `libwebp`, `libaribb24`, `libaribcaption`, `libass`, `libbluray`, `libplacebo`, `librsvg`, `libshaderc`, `libvmaf`, `libzmq`, `libssh`, `libsrt`, `librist`, `sdl2`, `vulkan`, `cuda-llvm`, `amf`, `opencl`, `libvpl`, `vaapi`, `openal`, `gmp`, `chromaprint`, `libsoxr`, `libsnappy`, etc.).
-- **Why NOT cleared for public release:** (1) Dev git snapshot rather than pinned official release tarball with verified PGP/SHA-256; (2) no matching source archive or third-party notice bundle for the ~40+ embedded static third-party libraries; (3) excess codecs/attack surface (`ffplay.exe`, network protocols, hardware stacks, unused encoders).
-- **Dev PE import check (`llvm-objdump -p`):** Zero non-OS external DLL imports; `ffmpeg.exe` & `ffprobe.exe` import only Windows system/UCRT DLLs and the 7 FFmpeg shared DLLs.
+- **Upstream source:** Official FFmpeg **`8.1.4`** (tag `n8.1.4`, released Nov 30, 2026) — `https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz` (`11,782,376` B)
+- **Verified source SHA-256:** `8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac`
+- **PGP signature check (`gpg --batch --verify`):** `Good signature from "FFmpeg release signing key <ffmpeg-devel@ffmpeg.org>"` (RSA key `FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8`, timestamp `Mon, Nov 30, 2026 11:18:20 PM IST`, fetched from `https://ffmpeg.org/ffmpeg-devel.asc`; User ID trust level `[unknown]` as expected without local web-of-trust signing).
+- **Isolated reproducible build env (no permanent Windows install):**
+  - Pinned official MSYS2 base archive: `msys2-base-x86_64-20261216.tar.xz` (`43,212,840` B, verified `SHA256: 4fc0648206189b7a97146dcd52ab305e26f64475910d7933f2e905d3d5c2b702`), extracted strictly in scratch storage and mounted on a temporary space-free `subst` drive.
+  - Toolchain (`TOOLCHAIN_MANIFEST.txt`): `gcc 16.2.0` (`mingw-w64-ucrt-x86_64-gcc 16.2.0-9`), `nasm 3.02-1`, `make 4.4.1-3`, `pkgconf 3.0.12-1`, `diffutils 3.12-1`, `binutils 2.47-6`, `headers/crt/winpthreads 14.0.0.r861.g1ab7bf398-1`.
+  - Build script: `scripts/build-ffmpeg-lgpl.sh` (`FFMPEG_BUILD_RC=0`, `9m01s`, UTC timestamp `2027-01-02T13:05:54Z`).
+- **`config.h` verified flags:** `CONFIG_GPL 0`, `CONFIG_NONFREE 0`, `CONFIG_VERSION3 1`, `CONFIG_NETWORK 0`, `CONFIG_ZLIB 0`, `CONFIG_AVDEVICE 0`, `CONFIG_FFPLAY 0`, `CONFIG_SWSCALE 1`.
+- **Total size:** **`8,388,196` bytes (`8.00 MiB`)** across 16 files (**`95.3%` smaller** than `.tools/ffmpeg/bin/` at `179.44 MB`!).
 
 | File | Size (Bytes) | SHA-256 |
 |---|---:|---|
-| `avcodec-62.dll` | 94,274,048 | `9ad7e2ee643e53d39d9898f5916488b6bbbbe4ba8e9ea287cc5a016572c9f0cc` |
-| `avdevice-62.dll` | 4,950,016 | `550fce8879672b3f57faeeebde535a5666282b9b82ba50de34f3305562b935d5` |
-| `avfilter-11.dll` | 32,148,480 | `102017835846202084e801efa5c1bbb310f8d12483902e24f30d3cd6fe8dfd6c` |
-| `avformat-62.dll` | 19,948,032 | `92c644ae42648175999774d5ec8af8ff7594edbc6fd7f77227b8c6d1d1571a5c` |
-| `avutil-60.dll` | 3,026,944 | `eaf963629a503ea2782e73af8146b6c1c94240744a39dce53a4a0b441bff42b5` |
-| `ffmpeg.exe` | 554,496 | `157af4b4b6a651e851141b442ca57edd118b5b05eb41572a9db2f3e7cff0cd1a` |
-| `ffplay.exe` *(excluded)* | 19,263,488 | `6b86801fc7ccad70ff7db8b7096a67ea0019b072a0335880f9c38db27299811e` |
-| `ffprobe.exe` | 268,800 | `9cdf1a3256994cab397862e376741b009b7f0db978c61758277e8b9edfa57b58` |
-| `swresample-6.dll` | 749,568 | `cf0ae299cc47d1e9d4bd0249fb7a4287a07207ef8bea4c2131278a54bfe6dac3` |
-| `swscale-9.dll` | 12,972,032 | `b4d4bfbf85b81f1a2fac2550f565c2e112f6a9d8c553263992ff37c258f71340` |
-| `LICENSE.txt` (LGPLv3) | 7,651 | `da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768` |
+| `avcodec-62.dll` | 3,165,184 | `82473be43d5377fc9420d181fb7d519e623afe606ae7c69682fc16d8e93f69eb` |
+| `avfilter-11.dll` | 211,456 | `6837ea0bf4b78ecb89ede63b8bf7d31c3cf6f306ca4bd5da452e2ef498e263f9` |
+| `avformat-62.dll` | 970,752 | `8697f4d3a9d070d28347c5f6789fb5539ba012d0a8252e54a11235afaac54f79` |
+| `avutil-60.dll` | 1,042,944 | `46f599faf1c8607e03e4dae90f04b37ad168b232faf9d9dda1f6d0cdf424be33` |
+| `swresample-6.dll` | 174,592 | `0128df3119f383546de16277ad2d2a32da98248742ad039c36d064b3b51fbfa0` |
+| `swscale-9.dll` | 2,030,080 | `6df4ddcc96bef47170b7f09d36d6c4b1a2d10bb3f76f8a97ec87e64dc64f5630` |
+| `libwinpthread-1.dll` | 71,774 | `80e0c11fc1faad0f179a8aa42fc60a59f67334e132e52b20cdf9dc04f7345ce6` |
+| `ffmpeg.exe` | 464,896 | `ff2374d1a466c3ef02076500b4cf5f3f60d2c8a787426721d859d73dd961882b` |
+| `ffprobe.exe` | 206,336 | `ba88999492f6625553033c69aeba20407dcb41d6530ddb0354b6009bc979a095` |
+| `BUILD_CONFIG.txt` | 1,560 | `4d926c15512cd0fd0d7dcbd35848d5cd9dd86cb38b038af71eb15526fe7b2ca2` |
+| `TOOLCHAIN_MANIFEST.txt` | 620 | `3ed746473ec236f64fd4ca7f2eb7300ce98fd77d6c8281abbd209b33dae9dafd` |
+| `COPYING.LGPLv3` | 7,651 | `da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768` |
+| `COPYING.GPLv3` *(LGPLv3 §0 ref)* | 35,147 | `8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903` |
+| `COPYING.winpthreads.txt` *(MIT)* | 2,883 | `63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177` |
+| `NOTICE.txt` | 1,092 | `f6d516fc1525a1bc5bfcbc7f16bc53907a365c35a27197c173e1a32b93d639d8` |
+| `SHA256SUMS.txt` | 1,229 | `305ed5b63cb4ae0ee97208376c76669ffd0e8229c06ca1ab583d58450efce168` |
 
-## 3. Minimal Reproducible LGPLv3 Build Strategy & Exact Blocker
+## 3. Verification Results (Run Against the NEW Minimal `8.1.4-vibesync-lgpl` Runtime)
 
-- **Pinned upstream release:** Official FFmpeg **`8.1.4`** (tag `n8.1.4`, released November 30, 2026) from `https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz` (verify official FFmpeg PGP signature and pass exact `FFMPEG_TARBALL_SHA256` at build time).
-- **Automated build script:** `scripts/build-ffmpeg-lgpl.sh` — uses `--enable-version3 --enable-shared --disable-static --disable-gpl --disable-nonfree --disable-network --disable-autodetect --disable-everything --disable-programs --enable-ffmpeg --enable-ffprobe`, emitting only the allowlisted components in Section 1 plus `COPYING.LGPLv3`, `BUILD_CONFIG.txt`, `NOTICE.txt`, and `SHA256SUMS.txt`.
-- **Expected third-party deps in minimal build:** **None** when `ENABLE_ZLIB=0` (only standard MinGW-w64 / Windows UCRT runtime libs). If `ENABLE_ZLIB=1` is needed after fixture testing, add `zlib`'s permissive license and exact source archive.
-- **EXACT BUILD BLOCKER on current Windows dev host (checked 2027-01-02):**
-  - `wsl -l -v`: **WSL is not installed** (`The Windows Subsystem for Linux is not installed`).
-  - `docker`: MISSING | `podman`: MISSING | `msys2` (`C:\msys64`): MISSING | `make`: MISSING | `nasm`: MISSING | `yasm`: MISSING | `pkg-config`: MISSING | `perl`: MISSING.
-  - Only `C:\Program Files\Git\bin\bash.exe`, `C:\MinGW\bin\gcc.exe`, and `.tools\llvm-mingw-20261215-ucrt-x86_64` exist — insufficient to run FFmpeg's POSIX configure + GNU `make` + `nasm` build cleanly.
-- **Path to unblock:** Run `scripts/build-ffmpeg-lgpl.sh` inside a pinned Ubuntu/Debian CI runner (e.g., GitHub Actions with `mingw-w64`, `make`, `nasm`, `xz-utils`), Docker container, or WSL2 VM; verify the resulting runtime passes all Stage 6, multi-audio, subtitle, and clean-environment tests; archive the exact `ffmpeg-8.1.4.tar.xz` + `BUILD_CONFIG.txt` + `SHA256SUMS.txt` alongside the release.
+- `tests/e2e/verify_minimal_ffmpeg.cjs` (`12/12` PASS, Windows-only `PATH`): version/LGPLv3 flags, all required decoders (incl. `movtext`, `mp3`, `opus`), encoders, muxers, demuxers, protocols (zero network), BSFs, filters; PE import audit across all 9 binaries/DLLs; E-AC-3 MKV (`20 segs`), AC-3 MKV (`20 segs`), DTS MKV (`20 segs`), E-AC-3 MP4 (`39 segs`); `tri_mixed.mkv` shared video + 3 audio renditions; AAC normalization (`22.05 kHz mono → 48 kHz stereo`) + native Opus→AAC; `framemd5` long-GOP & 65m seek to `35:00`; embedded SRT/ASS/interleaved stream `9` & external SRT/VTT; missing/corrupt/network inputs rejected.
+- `tests/e2e/verify_clean_runtime.cjs --runtime-dir <out-minimal>` (`11/11` PASS, **simulated clean-env outside repo, NOT a real clean Windows VM**): `-trimpath` clean, helper `-version=0.1.0`, updater `exit=2`, E-AC-3 (`w=640, rs=4`), `tri_mixed.mkv` (`English, Hindi, Japanese`), `eac3-long-sub.mkv` HTTP `200 WEBVTT`, clean shutdown, missing runtime warning + `/api/health 200`, incompatible FFmpeg `5.0` rejection, zero stray procs, zero `ffplay.exe` / `.tools/ffmpeg` dep.
+- `verify_multilingual_audio.cjs` (`MULTILANG_E2E_ALL_PASS`, rerun clean after 1 headless WebView2 `page.screenshot()` timeout): real decoded audio verified (`445/879 Hz`, `445/738/1043 Hz`, `maxSkewSec: 0.05`, `[445, 656, 996] Hz`, `maxFFmpeg: 1`, `afterCacheBytes: 0`).
+- Go `-race` (all 8 packages PASS with `VIBESYNC_FFMPEG_DIR=<out-minimal>`; `internal/compat` used `VIBESYNC_FIXTURE_FFMPEG=.tools/ffmpeg/bin/ffmpeg.exe` solely to author synthetic `bframe_promo.mkv` while all VibeSync calls ran on `out-minimal`).
+- All 15 existing E2E regression suites PASS on `out-minimal` (14/15 first run; `verify_mic_gain.cjs` exited `-1073740791` after 7/8 checks on run 1 and passed `8/8` clean on rerun).
 
-## 4. Runtime Discovery & Opt-In Installer Integration
+## 4. Unsigned Development Installer Comparison (Scratch Storage Only)
 
-- **Discovery (`backend/internal/compat/ffmpeg.go`):**
-  - `compat.Open()` checks `VIBESYNC_FFMPEG_DIR` (+ `/bin`) when explicitly set, else `<exeDir>/runtime/ffmpeg` (+ `/bin`). **Never searches `PATH`**; rejects symlinks/reparse points.
-  - `compat.ValidateRuntime()` launches `ffmpeg -hide_banner -version` and `ffprobe -hide_banner -version` (2s timeout, hidden window, 8 KiB cap), requires exit 0, valid version headers, `libavformat >= 60.16` (FFmpeg 6.1+), and matching `libavformat` major versions. Incompatible/broken/partial pairs fail closed with a clear stderr log (`compat: rejected FFmpeg runtime...`) and `compatEngine == nil`.
-  - If an explicit `VIBESYNC_FFMPEG_DIR` is invalid/incompatible/missing, `Open()` fails closed rather than silently falling back.
-- **Installer staging (`scripts/build-installer.ps1` + `scripts/windows/VibeSync.iss`):**
-  - **Default production mode (no `-FFmpegRuntimeDir`):** Does **NOT** bundle FFmpeg binaries; writes clear `NOTICE.txt` noting FFmpeg is not bundled.
-  - **Opt-in `-FFmpegRuntimeDir <path>`:** Validates `ffmpeg.exe` & `ffprobe.exe` (no reparse points, `-version` + `libavformat` major match & `>= 60.16`), requires a `LICENSE*`/`COPYING*` file, copies ONLY `ffmpeg.exe`, `ffprobe.exe`, `*.dll`, and license/notice/config/checksum docs into `bin\installer-stage\runtime\ffmpeg\` (excluding `ffplay.exe`, `doc/`, `include/`, `lib/`, `presets/`), generates `RUNTIME_SHA256SUMS.txt` and `ARTIFACT_INVENTORY.txt`, and passes `/DIncludeFFmpeg=1` to `ISCC.exe`.
-  - If `-FFmpegRuntimeDir` lacks a minimal-build provenance marker (e.g., `BUILD_CONFIG.txt` containing `vibesync-lgpl`), `NOTICE.txt` explicitly stamps **`DEV/TEST STAGING ONLY — NOT CLEARED FOR PUBLIC REDISTRIBUTION`**.
-  - Never downloads FFmpeg during install, never modifies system `PATH`, never touches global FFmpeg installations, and preserves offline operation.
+| Installer Variant | Size (Bytes) | Size (MiB) | Compressed Delta vs Unbundled | SHA-256 | Public Release Status |
+|---|---:|---:|---:|---|---|
+| Unbundled default (no `-FFmpegRuntimeDir`) | 22,826,528 | 21.77 | — | `f237673bfbb730597b5679fc97cf9a9f4f024527166e5d9f19a8a833790f273f` | Unsigned dev; requires external FFmpeg |
+| Old BtbN dev bundle (`-FFmpegRuntimeDir .tools\ffmpeg`) | 74,510,310 | 71.06 | `+51,683,782` B (`+49.29 MiB`) | `b2cfb75848bec4963f426b629060994511d0512512c5fef513cbbd83440e8bef` | **DO NOT REDISTRIBUTE** |
+| **New minimal LGPLv3 (`-FFmpegRuntimeDir out-minimal`)** | **25,394,982** | **24.22** | **`+2,568,454` B (`+2.45 MiB`)** | `19b52e093c3ee4cc736d3db5e626a57a441d0042b82918e92c4eaf95d941951b` | **Unsigned dev — `65.9%` smaller (`-49,115,328` B) than old dev bundle; legal/patent/VM/signing pending** |
 
-## 5. Redistribution, LGPLv3 & Patent Review Checklist (Legal Review Required)
+Staged `runtime\ffmpeg\` holds 17 files (validated by `scripts/build-installer.ps1` with a Windows-only `PATH` relaunch check; zero `ffplay.exe`, `doc/`, `include/`, `lib/`, `presets/`).
 
-> **Disclaimer:** This document is an engineering checklist, **NOT legal advice**. Qualified legal counsel must review all items below prior to any public or commercial distribution.
+## 5. Legacy Developer Runtime (`.tools/ffmpeg` — Retained for Fixture Authoring Only)
 
-1. **LGPLv3 Combined-Work Obligations** (when bundling FFmpeg DLLs):
-   - Provide `COPYING.LGPLv3` (and `COPYING.GPLv3` if referenced by LGPLv3 Section 0) with every copy of the installer/portable zip.
-   - Include a prominent notice that VibeSync uses FFmpeg under LGPLv3 and document the dynamic-linking design so end users can replace `avcodec-*.dll` / `avformat-*.dll` / etc. in `{app}\runtime\ffmpeg\`.
-   - Provide **Complete Corresponding Source** for the exact shipped FFmpeg revision, `scripts/build-ffmpeg-lgpl.sh`, exact configure flags (`BUILD_CONFIG.txt`), and any patches — either bundled or via a valid LGPLv3 written offer / hosted release asset matching the binary checksums.
-   - Do not apply technical/anti-modification restrictions preventing users from running modified LGPLv3 DLLs with VibeSync.
-2. **Third-Party Library Licenses:**
-   - Minimal build (`ENABLE_ZLIB=0`): audit MinGW-w64 runtime / `winpthreads` notices (if statically linked into DLLs by gcc, include GCC Runtime Library Exception & winpthreads BSD/MIT notice!).
-   - Dev BtbN build: **NOT audited** (~40+ external static libs) — do **not** ship publicly.
-3. **Codec Patent Review (Separate from Copyright/LGPL):**
-   - **H.264 / AVC** (demuxing, `h264` decoder/parser, stream-copy remuxing) — check AVC patent pool / territory rules.
-   - **AAC** (`aac` **encoder** and decoder) — check Via Licensing Alliance / AAC patent obligations.
-   - **Dolby AC-3 & E-AC-3** (`ac3` / `eac3` decoders) — check Dolby patent status by territory (AC-3 patents expired in several jurisdictions; E-AC-3 requires jurisdiction-specific review!).
-   - **DTS / DCA** (`dca` decoder) — check DTS/Xperi patent status by territory.
-   - **MP3** (decoder — core patents expired in major jurisdictions, confirm target territories) & **Opus** (royalty-free RFC 6716; confirm).
-4. **Inno Setup Compiler License Notice:**
-   - The local dev machine's `ISCC.exe` (`6.7.3`) displays `Inno Setup — Non-commercial use only` — confirm commercial/distribution licensing terms before shipping a commercial release.
+- Version `n8.1.4-43-gfc652537fd-20261223`, `179.44 MB` in `bin/`, ~40+ excess third-party/hardware libs, **NOT cleared for public redistribution**. Used in Phase 4 **only** via `VIBESYNC_FIXTURE_FFMPEG` to author synthetic `bframe_promo.mkv` inside `audio_test.go`.
+
+## 6. Supply-Chain, LGPLv3 & Patent Review Checklist (Legal Review Required — Not Legal Advice)
+
+1. **LGPLv3 obligations:** Ship `COPYING.LGPLv3` + `COPYING.GPLv3` (LGPLv3 §0 ref) + `NOTICE.txt` + replaceable shared DLL documentation + **complete corresponding source** (`ffmpeg-8.1.4.tar.xz` `SHA256: 8155bdaf...04bac` + `scripts/build-ffmpeg-lgpl.sh` + `BUILD_CONFIG.txt`) or compliant written offer matching shipped binary hashes.
+2. **Compiler / runtime deps:** `libwinpthread-1.dll` (`71,774` B, MIT — `COPYING.winpthreads.txt` bundled; verify `mingw-w64` source availability if shipping); `libgcc` statically linked under **GCC Runtime Library Exception 3.1**.
+3. **Codec patents (separate from LGPLv3):** H.264/AVC (demux/copy), AAC (encoder + decoder), Dolby AC-3 / E-AC-3, DTS/DCA, MP3, Opus (RFC 6716) — jurisdiction-specific legal review required before public/commercial distribution.
+4. **Inno Setup compiler license:** Local `ISCC.exe 6.7.3` displays `Non-commercial use only` — confirm commercial licensing before commercial distribution.
+5. **Reproducible CI build workflow (future):** Local build ran in isolated scratch MSYS2 (zero permanent Windows install); adding a manual-only `workflow_dispatch` GitHub Actions job when ready can re-produce binaries off-laptop with archived source + checksums.
+
+## 7. Granular FFmpeg Release-Blocker Status
+
+| Gate | Status | Notes |
+|---|---|---|
+| Build script written | **DONE** | `scripts/build-ffmpeg-lgpl.sh` (`FFMPEG_BUILD_RC=0`, fail-fast `config.h`/`config_components.h` assertions) |
+| Build actually compiled | **DONE** | Upstream `ffmpeg-8.1.4.tar.xz` (SHA-256 + GPG verified), `8.39 MB`, `0` external codec libs |
+| Binary runtime validated | **DONE** | `compat.ValidateRuntime()`, PE imports across 9 binaries/DLLs, Windows-only `PATH` |
+| Compatibility fixtures passed | **DONE** | `12/12` direct + `11/11` clean-env sim + `MULTILANG_E2E_ALL_PASS` + 8/8 Go `-race` + 15/15 E2E |
+| Installer packaged (unsigned dev) | **DONE** | `25,394,982` B (`-65.9%` vs `74.5 MB` old dev bundle), `21` files staged |
+| Clean Windows 10/11 VM tested | **PENDING** | Simulated clean-env only; real VM install/upgrade/uninstall required |
+| Legal / source-obligation review completed | **OPEN (Blocking)** | Corresponding-source hosting/offer, `mingw-w64`/GCC notice & Inno Setup license review |
+| Codec patent review completed | **OPEN (Blocking)** | H.264, AAC, E-AC-3, AC-3, DTS, MP3 territory review required |

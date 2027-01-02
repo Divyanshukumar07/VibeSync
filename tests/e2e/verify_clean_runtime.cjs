@@ -66,6 +66,14 @@ function selectFile(pid, file) {
   `], { env: { ...process.env, P: String(pid), F: file }, windowsHide: true, timeout: 60000 })
 }
 
+function parseRuntimeDirArg() {
+  const idx = process.argv.indexOf('--runtime-dir')
+  if (idx >= 0 && process.argv[idx + 1]) {
+    return path.resolve(process.argv[idx + 1])
+  }
+  return path.join(root, '.tools', 'ffmpeg')
+}
+
 function copyRuntimeNoFFPlay(srcFFRoot, destDir) {
   fs.mkdirSync(destDir, { recursive: true })
   const binDir = fs.existsSync(path.join(srcFFRoot, 'bin', 'ffmpeg.exe'))
@@ -78,8 +86,14 @@ function copyRuntimeNoFFPlay(srcFFRoot, destDir) {
       fs.copyFileSync(path.join(binDir, name), path.join(destDir, name))
     }
   }
-  const lic = path.join(srcFFRoot, 'LICENSE.txt')
-  if (fs.existsSync(lic)) fs.copyFileSync(lic, path.join(destDir, 'LICENSE.txt'))
+  for (const name of fs.readdirSync(srcFFRoot)) {
+    if (/^(LICENSE|COPYING|NOTICE|BUILD_CONFIG|TOOLCHAIN_MANIFEST|SHA256SUMS)/i.test(name)) {
+      const p = path.join(srcFFRoot, name)
+      if (fs.statSync(p).isFile()) {
+        fs.copyFileSync(p, path.join(destDir, name))
+      }
+    }
+  }
   assert(!fs.existsSync(path.join(destDir, 'ffplay.exe')), 'ffplay.exe must not be copied')
 }
 
@@ -141,7 +155,8 @@ func main() {
 async function main() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vibesync-clean-sim-'))
   const cleanEnv = sanitizedEnv()
-  const srcFF = path.join(root, '.tools', 'ffmpeg')
+  const srcFF = parseRuntimeDirArg()
+  console.log(`Using FFmpeg runtime source: ${srcFF}`)
   const goExe = path.join(root, '.tools', 'go', 'bin', 'go.exe')
   const appDir = path.join(tmpRoot, 'install-ok', 'VibeSync')
   const noFFDir = path.join(tmpRoot, 'install-noff', 'VibeSync')
