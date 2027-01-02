@@ -16,6 +16,25 @@ function scopeLabel(scope: string) {
   return SCOPE_OPTIONS.find(o => o.value === scope)?.label ?? scope
 }
 
+function scopeDescription(scope: string): string {
+  switch (scope) {
+    case 'movie-relay':
+    case 'full-movie-relay':
+    case 'partial-movie-relay':
+    case 'audio-relay':
+      return 'Caches authorized movie/audio chunks in RAM only (zero disk writes) and shares them with room viewers.'
+    case 'chat-delivery':
+      return 'Verifies digest-only SHA-256 chat commitments (zero chat text or sender names leave the host).'
+    case 'camera-forward':
+    case 'mic-forward':
+      return 'Control-plane reservation only; live camera/microphone forwarding workers are not active in this build.'
+    case 'ffmpeg-compat':
+      return 'Control-plane reservation only; remote FFmpeg conversion is not active in this build.'
+    default:
+      return 'Requires explicit acceptance before starting.'
+  }
+}
+
 export function SystemBSettingsSection({
   isHost,
   members,
@@ -44,6 +63,7 @@ export function SystemBSettingsSection({
   const [customDraft, setCustomDraft] = useState<Record<string, string>>({})
 
   const effectiveTarget = guests.some(g => g.id === targetId) ? targetId : (guests[0]?.id ?? '')
+  const targetMember = guests.find(g => g.id === effectiveTarget)
   const acceptedForScope = tasks.filter(t => t.status === 'accepted' && t.scopes.includes(distScope))
   const serviceAlerts = (systemB?.services ?? []).filter(s => s.state === 'degraded' || s.state === 'unavailable')
 
@@ -64,9 +84,14 @@ export function SystemBSettingsSection({
     {isHost && guests.length > 0 && <div className="log-location" data-testid="systemb-propose-form">
       <label className="member-control">Participant
         <select aria-label="System B participant" value={effectiveTarget} onChange={e => setTargetId(e.target.value)}>
-          {guests.map(g => <option key={g.id} value={g.id}>{g.name} (#{g.id.slice(0, 6)})</option>)}
+          {guests.map(g => <option key={g.id} value={g.id}>
+            {g.name} (#{g.id.slice(0, 6)}) · {g.helperEligible ? (g.helperActive ? 'Native active' : 'Native eligible') : 'Browser / view-only'}
+          </option>)}
         </select>
       </label>
+      {targetMember && !targetMember.helperEligible && <small className="settings-note" data-testid="systemb-browser-warning">
+        Not joined via a helper-eligible Windows app; relay tasks do not run on browser-only viewers.
+      </small>}
       <div className="actions" style={{ flexWrap: 'wrap', gap: 6 }}>
         {SCOPE_OPTIONS.map(o => {
           const checked = scopes.includes(o.value)
@@ -142,6 +167,9 @@ export function SystemBSettingsSection({
         {tasks.map(t => <li key={t.id} className="log-location" data-testid={`systemb-task-${t.id}`} data-status={t.status}>
           <strong><bdi>{t.helperName}</bdi> · {t.status.toUpperCase()}</strong>
           <small>{t.scopes.map(scopeLabel).join(', ')} · {t.commitment.maxCpuPercent}% CPU / {Math.round(t.commitment.maxRamBytes / (1024 * 1024))} MiB / {t.commitment.maxUploadMbps} Mbps</small>
+          {t.status === 'proposed' && <small data-testid={`systemb-terms-${t.id}`}>
+            {t.scopes.map(scopeDescription).join(' ')} Playback continues while you decide.
+          </small>}
           {t.status === 'accepted' && <small data-testid={`systemb-share-${t.id}`}>Assigned share: {(t.normalizedSharePct ?? 0).toFixed(2)}% · Worker: {t.workerRunning ? 'running' : 'not running'}</small>}
           {t.requiresFreshConsent && <small className="error">Expanded scope or limit requires fresh acceptance.</small>}
           <div className="actions" style={{ flexWrap: 'wrap' }}>

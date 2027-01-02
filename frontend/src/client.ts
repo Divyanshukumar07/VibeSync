@@ -23,7 +23,7 @@ export type ChatAck = { id: string; accepted: boolean; error?: string }
 export type ChatFeed = { kind: 'history' | 'live'; messages: ChatMessage[]; seq: number }
 
 export type Device = { connection: string; platform: string; browser?: string; verifiedLocal?: boolean }
-export type Member = { id: string; name: string; host: boolean; online: boolean; device?: Device }
+export type Member = { id: string; name: string; host: boolean; online: boolean; device?: Device; helperEligible?: boolean; helperActive?: boolean }
 export type RoomNotification = { id: number; kind: string; name?: string; at: number }
 export type Session =
   | { host: true; addresses: string[]; secureAddresses?: string[]; mode?: ConnectionMode }

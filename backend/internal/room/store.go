@@ -32,11 +32,13 @@ var (
 )
 
 type Member struct {
-	Device *Device `json:"device,omitempty"`
-	ID     string  `json:"id"`
-	Name   string  `json:"name"`
-	Host   bool    `json:"host"`
-	Online bool    `json:"online"`
+	Device         *Device `json:"device,omitempty"`
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Host           bool    `json:"host"`
+	Online         bool    `json:"online"`
+	HelperEligible bool    `json:"helperEligible,omitempty"`
+	HelperActive   bool    `json:"helperActive,omitempty"`
 }
 
 type View struct {
@@ -710,11 +712,24 @@ func (sub *Subscription) Snapshot() (View, <-chan struct{}) {
 	if p.Host {
 		v.Code, v.Approval, v.Locked = s.code, s.approval, s.locked
 	}
+	var helperMap map[string]helper.HelperSessionSnapshot
+	if p.Host && s.helperSessions != nil {
+		snaps := s.helperSessions.Snapshot()
+		if len(snaps) > 0 {
+			helperMap = make(map[string]helper.HelperSessionSnapshot, len(snaps))
+			for _, sn := range snaps {
+				helperMap[sn.HelperID] = sn
+			}
+		}
+	}
 	for _, other := range s.people {
 		if other.status == "admitted" {
 			member := other.Member
 			if !p.Host {
 				member.Device = nil
+			} else if sn, ok := helperMap[other.ID]; ok && other.Online {
+				member.HelperEligible = sn.Eligible && sn.Consented
+				member.HelperActive = sn.WorkerAttached
 			}
 			v.Members = append(v.Members, member)
 		} else if p.Host {

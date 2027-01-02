@@ -223,6 +223,10 @@ func (s *Store) RegisterHelperSession(memberToken string, req helper.SessionRegi
 		sessions.Remove(member.ID)
 		return helper.HelperSessionSnapshot{}, err
 	}
+	// Notify room host so Member.HelperEligible / HelperActive refresh immediately (FR-073).
+	s.mu.Lock()
+	s.notify()
+	s.mu.Unlock()
 	return snap, nil
 }
 

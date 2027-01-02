@@ -168,7 +168,7 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		http.ServeContent(&movieWriter{ResponseWriter: w, request: r}, r, desc.AssetName, time.Time{}, h.File)
 	})
 	mux.HandleFunc("POST /api/helper/session/register", func(w http.ResponseWriter, r *http.Request) {
-		if !localPrivateLAN(r) {
+		if !localPrivateLAN(r) || isBrowserFetchRequest(r) {
 			fail(w, 403, room.ErrDenied)
 			return
 		}
@@ -214,7 +214,7 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		respond(w, 200, snap)
 	})
 	mux.HandleFunc("POST /api/helper/session/heartbeat", func(w http.ResponseWriter, r *http.Request) {
-		if !localPrivateLAN(r) {
+		if !localPrivateLAN(r) || isBrowserFetchRequest(r) {
 			fail(w, 403, room.ErrDenied)
 			return
 		}
@@ -245,7 +245,7 @@ func NewSecure(rooms *room.Store, web http.Handler, addresses []string, secureMg
 		respond(w, 200, map[string]any{"session": snap, "systemAEnabled": a.rooms.SystemAEnabled(), "relayAuthorized": sysA})
 	})
 	mux.HandleFunc("POST /api/helper/session/unregister", func(w http.ResponseWriter, r *http.Request) {
-		if !localPrivateLAN(r) {
+		if !localPrivateLAN(r) || isBrowserFetchRequest(r) {
 			fail(w, 403, room.ErrDenied)
 			return
 		}
@@ -771,6 +771,15 @@ func Addresses(port int) []string {
 		}
 	}
 	return append(wifi, other...)
+}
+
+// isBrowserFetchRequest rejects requests carrying browser-managed forbidden headers
+// (Origin, Sec-Fetch-Site, Sec-Fetch-Mode) so browser tabs cannot forge native helper
+// session registration/heartbeat/unregister calls. Native Go clients never emit them.
+func isBrowserFetchRequest(r *http.Request) bool {
+	return r.Header.Get("Origin") != "" ||
+		r.Header.Get("Sec-Fetch-Site") != "" ||
+		r.Header.Get("Sec-Fetch-Mode") != ""
 }
 
 func HTTPServer(port int, h http.Handler) *http.Server {
